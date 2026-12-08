@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="5b2d6c1e-1111-4a5b-9c1d-000000000001" name="stefan@desktop 2026-12-08 21:00:00" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-08T21:00:00.0000000+01:00" queuing="2026-12-08T21:00:00.0000000+01:00" start="2026-12-08T21:00:00.0000000+01:00" finish="2026-12-08T21:00:09.0000000+01:00" />
+  <Results>
+    <UnitTestResult executionId="e1" testId="00000000-0000-0000-0000-000000000001" testName="Cloud.Tests.Media.UploadTests.Uploads_a_file" computerName="desktop" duration="00:00:01.5000000" startTime="2026-12-08T21:00:00.0000000+01:00" endTime="2026-12-08T21:00:01.5000000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e1" />
+    <UnitTestResult executionId="e2" testId="00000000-0000-0000-0000-000000000002" testName="Cloud.Tests.Media.UploadTests.Rejects_empty_file" computerName="desktop" duration="00:00:00.2500000" startTime="2026-12-08T21:00:01.0000000+01:00" endTime="2026-12-08T21:00:01.2500000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e2">
+      <Output>
+        <ErrorInfo>
+          <Message>Assert.Equal() Failure: Values differ
+Expected: 400
+Actual:   500</Message>
+          <StackTrace>   at Cloud.Tests.Media.UploadTests.Rejects_empty_file() in /src/UploadTests.cs:line 42</StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="e3" testId="00000000-0000-0000-0000-000000000003" testName="Cloud.Tests.Auth.LoginTests.Skipped_for_now" computerName="desktop" duration="00:00:00" startTime="2026-12-08T21:00:02.0000000+01:00" endTime="2026-12-08T21:00:02.0000000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="NotExecuted" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e3" />
+    <UnitTestResult executionId="e4" testId="00000000-0000-0000-0000-000000000004" testName="Cloud.Tests.Auth.LoginTests.Logs_in(user: &quot;a&quot;)" computerName="desktop" duration="00:00:02" startTime="2026-12-08T21:00:02.0000000+01:00" endTime="2026-12-08T21:00:04.0000000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e4" />
+    <UnitTestResult executionId="e5" testId="00000000-0000-0000-0000-000000000005" testName="Cloud.Tests.Auth.LoginTests.Logs_in(user: &quot;b&quot;)" computerName="desktop" duration="00:00:03.2500000" startTime="2026-12-08T21:00:04.0000000+01:00" endTime="2026-12-08T21:00:07.2500000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e5" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Cloud.Tests.Media.UploadTests.Uploads_a_file" storage="/src/bin/release/cloud.tests.dll" id="00000000-0000-0000-0000-000000000001">
+      <Execution id="e1" />
+      <TestMethod codeBase="/src/bin/Release/Cloud.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Cloud.Tests.Media.UploadTests" name="Uploads_a_file" />
+    </UnitTest>
+    <UnitTest name="Cloud.Tests.Media.UploadTests.Rejects_empty_file" storage="/src/bin/release/cloud.tests.dll" id="00000000-0000-0000-0000-000000000002">
+      <Execution id="e2" />
+      <TestMethod codeBase="/src/bin/Release/Cloud.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Cloud.Tests.Media.UploadTests" name="Rejects_empty_file" />
+    </UnitTest>
+    <UnitTest name="Cloud.Tests.Auth.LoginTests.Skipped_for_now" storage="/src/bin/release/cloud.tests.dll" id="00000000-0000-0000-0000-000000000003">
+      <Execution id="e3" />
+      <TestMethod codeBase="/src/bin/Release/Cloud.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Cloud.Tests.Auth.LoginTests" name="Skipped_for_now" />
+    </UnitTest>
+    <UnitTest name="Cloud.Tests.Auth.LoginTests.Logs_in(user: &quot;a&quot;)" storage="/src/bin/release/cloud.tests.dll" id="00000000-0000-0000-0000-000000000004">
+      <Execution id="e4" />
+      <TestMethod codeBase="/src/bin/Release/Cloud.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Cloud.Tests.Auth.LoginTests" name="Logs_in" />
+    </UnitTest>
+    <UnitTest name="Cloud.Tests.Auth.LoginTests.Logs_in(user: &quot;b&quot;)" storage="/src/bin/release/cloud.tests.dll" id="00000000-0000-0000-0000-000000000005">
+      <Execution id="e5" />
+      <TestMethod codeBase="/src/bin/Release/Cloud.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Cloud.Tests.Auth.LoginTests" name="Logs_in" />
+    </UnitTest>
+  </TestDefinitions>
+  <ResultSummary outcome="Failed">
+    <Counters total="5" executed="4" passed="3" failed="1" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="1" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+  </ResultSummary>
+</TestRun>

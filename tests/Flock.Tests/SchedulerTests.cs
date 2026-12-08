@@ -1,0 +1,275 @@
+using System.Collections.Concurrent;
+
+namespace Flock.Tests;
+
+public sealed class SchedulerTests
+{
+    private static Shard S(string id, double? estimate = 1) => new(id, "src/A/A.csproj", $"FullyQualifiedName=A.{id}", estimate);
+
+    private static readonly ShardExecution Pass = new(0, null, null);
+    private static readonly ShardExecution Fail = new(1, null, "boom");
+
+    private sealed class FakeHost(string name, int slots = 1) : IHostExecutor
+    {
+        public string Name => name;
+        public int Slots => slots;
+
+        public Func<CancellationToken, Task<bool>> Prepare { get; init; } = _ => Task.FromResult(true);
+        public Func<Shard, int, CancellationToken, Task<ShardExecution>> Run { get; init; } = (_, _, _) => Task.FromResult(Pass);
+
+        public ConcurrentQueue<(string Shard, int Attempt)> Started { get; } = new();
+        public ConcurrentQueue<string> CancelObserved { get; } = new();
+
+        public Task<bool> PrepareAsync(CancellationToken ct) => Prepare(ct);
+
+        public async Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct)
+        {
+            Started.Enqueue((shard.Id, attempt));
+            try
+            {
+                return await Run(shard, attempt, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                CancelObserved.Enqueue(shard.Id);
+                throw;
+            }
+        }
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Runs_longest_estimate_first_with_unknown_estimates_last()
+    {
+        var host = new FakeHost("a");
+        var shards = new[] { S("ten", 10), S("unknown", null), S("fifty", 50), S("thirty", 30), S("unknown2", null) };
+
+        var result = await new Scheduler([host]).RunAsync(shards, Ct);
+
+        Assert.Equal(["fifty", "thirty", "ten", "unknown", "unknown2"], host.Started.Select(s => s.Shard));
+        Assert.True(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Faster_host_steals_more_work_and_every_shard_runs_once()
+    {
+        var fast = new FakeHost("fast") { Run = async (_, _, ct) => { await Task.Delay(5, ct); return Pass; } };
+        var slow = new FakeHost("slow") { Run = async (_, _, ct) => { await Task.Delay(150, ct); return Pass; } };
+        var shards = Enumerable.Range(0, 20).Select(i => S($"s{i}")).ToList();
+
+        var result = await new Scheduler([fast, slow]).RunAsync(shards, Ct);
+
+        Assert.True(result.AllPassed(shards));
+        Assert.Equal(20, result.Attempts.Count);
+        Assert.Equal(shards.Select(s => s.Id).Order(), result.Attempts.Select(a => a.Shard.Id).Order());
+        Assert.True(fast.Started.Count > slow.Started.Count, $"fast={fast.Started.Count} slow={slow.Started.Count}");
+    }
+
+    [Fact]
+    public async Task Respects_slot_count_per_host()
+    {
+        var running = 0;
+        var maxRunning = 0;
+        var host = new FakeHost("a", slots: 3)
+        {
+            Run = async (_, _, ct) =>
+            {
+                var now = Interlocked.Increment(ref running);
+                InterlockedMax(ref maxRunning, now);
+                await Task.Delay(30, ct);
+                Interlocked.Decrement(ref running);
+                return Pass;
+            },
+        };
+
+        await new Scheduler([host]).RunAsync(Enumerable.Range(0, 12).Select(i => S($"s{i}")).ToList(), Ct);
+
+        Assert.Equal(3, maxRunning);
+    }
+
+    [Fact]
+    public async Task Failed_shard_is_retried_once_on_a_different_host()
+    {
+        var a = new FakeHost("a") { Run = (s, _, _) => Task.FromResult(s.Id == "x" ? Fail : Pass) };
+        // b prepares later, so a takes "x" (the longest shard) first and fails it.
+        var b = new FakeHost("b") { Prepare = async ct => { await Task.Delay(100, ct); return true; } };
+        var shards = new[] { S("x", 100), S("y", 1) };
+
+        var result = await new Scheduler([a, b]).RunAsync(shards, Ct);
+
+        var xAttempts = result.Attempts.Where(t => t.Shard.Id == "x").ToList();
+        Assert.Equal(2, xAttempts.Count);
+        Assert.Equal(("a", AttemptOutcome.Failed), (xAttempts[0].Host, xAttempts[0].Outcome));
+        Assert.Equal(("b", AttemptOutcome.Passed, 2), (xAttempts[1].Host, xAttempts[1].Outcome, xAttempts[1].Attempt));
+        Assert.True(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Retry_runs_on_the_same_host_when_it_is_the_only_one()
+    {
+        var host = new FakeHost("a") { Run = (_, attempt, _) => Task.FromResult(attempt == 1 ? Fail : Pass) };
+        var shards = new[] { S("x") };
+
+        var result = await new Scheduler([host]).RunAsync(shards, Ct);
+
+        Assert.Equal([("x", 1), ("x", 2)], host.Started);
+        Assert.True(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Shard_that_fails_twice_is_not_retried_again()
+    {
+        var a = new FakeHost("a") { Run = (_, _, _) => Task.FromResult(Fail) };
+        var b = new FakeHost("b") { Run = (_, _, _) => Task.FromResult(Fail) };
+        var shards = new[] { S("x") };
+
+        var result = await new Scheduler([a, b]).RunAsync(shards, Ct);
+
+        Assert.Equal(2, result.Attempts.Count);
+        Assert.NotEqual(result.Attempts[0].Host, result.Attempts[1].Host);
+        Assert.Equal(AttemptOutcome.Failed, result.FinalAttempts(shards).Single().Outcome);
+        Assert.False(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Host_whose_build_fails_is_dropped_and_others_run_everything()
+    {
+        var broken = new FakeHost("broken") { Prepare = _ => throw new InvalidOperationException("build failed") };
+        var sitsOut = new FakeHost("busy") { Prepare = _ => Task.FromResult(false) };
+        var ok = new FakeHost("ok");
+        var shards = Enumerable.Range(0, 5).Select(i => S($"s{i}")).ToList();
+        var log = new ConcurrentQueue<string>();
+
+        var result = await new Scheduler([broken, sitsOut, ok], log: log.Enqueue).RunAsync(shards, Ct);
+
+        Assert.True(result.AllPassed(shards));
+        Assert.Empty(broken.Started);
+        Assert.Empty(sitsOut.Started);
+        Assert.Equal(5, ok.Started.Count);
+        Assert.Equal(new HostRunStatus("broken", false, "build failed"), result.Hosts[0]);
+        Assert.False(result.Hosts[1].Prepared);
+        Assert.True(result.Hosts[2].Prepared);
+        Assert.Contains(log, l => l.Contains("[broken] dropped: build failed"));
+    }
+
+    [Fact]
+    public async Task Retry_waiting_for_another_host_is_requeued_to_the_failing_host_when_that_host_fails_to_build()
+    {
+        var a = new FakeHost("a") { Run = (_, attempt, _) => Task.FromResult(attempt == 1 ? Fail : Pass) };
+        var b = new FakeHost("b") { Prepare = async ct => { await Task.Delay(150, ct); throw new InvalidOperationException("no sdk"); } };
+        var shards = new[] { S("x") };
+
+        var result = await new Scheduler([a, b]).RunAsync(shards, Ct);
+
+        Assert.Equal([("x", 1), ("x", 2)], a.Started);
+        Assert.Empty(b.Started);
+        Assert.True(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task When_every_host_fails_to_prepare_nothing_runs_and_the_run_fails()
+    {
+        var a = new FakeHost("a") { Prepare = _ => throw new InvalidOperationException("x") };
+        var b = new FakeHost("b") { Prepare = _ => Task.FromResult(false) };
+        var shards = new[] { S("x"), S("y") };
+
+        var result = await new Scheduler([a, b]).RunAsync(shards, Ct);
+
+        Assert.Empty(result.Attempts);
+        Assert.Equal(["x", "y"], result.NotRun.Select(s => s.Id).Order());
+        Assert.False(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Timed_out_shard_is_killed_and_retried()
+    {
+        var host = new FakeHost("a")
+        {
+            Run = async (_, attempt, ct) =>
+            {
+                if (attempt == 1)
+                    await Task.Delay(Timeout.Infinite, ct);
+                return Pass;
+            },
+        };
+        var shards = new[] { S("x") };
+
+        var result = await new Scheduler([host], new SchedulerOptions { ShardTimeout = TimeSpan.FromMilliseconds(100) })
+            .RunAsync(shards, Ct);
+
+        Assert.Equal(["x"], host.CancelObserved);
+        Assert.Equal([AttemptOutcome.TimedOut, AttemptOutcome.Passed], result.Attempts.Select(a => a.Outcome));
+        Assert.True(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Cancellation_stops_running_shards_starts_no_new_ones_and_does_not_retry()
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var started = new TaskCompletionSource();
+        var startedCount = 0;
+        var a = new FakeHost("a", slots: 2)
+        {
+            Run = async (_, _, ct) =>
+            {
+                if (Interlocked.Increment(ref startedCount) == 3)
+                    started.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return Pass;
+            },
+        };
+        var b = new FakeHost("b") { Run = a.Run };
+        var shards = Enumerable.Range(0, 10).Select(i => S($"s{i}")).ToList();
+
+        var run = new Scheduler([a, b]).RunAsync(shards, cts.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await cts.CancelAsync();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.True(result.Cancelled);
+        Assert.Equal(3, a.Started.Count + b.Started.Count);
+        Assert.Equal(3, a.CancelObserved.Count + b.CancelObserved.Count);
+        Assert.All(result.Attempts, t => Assert.Equal(AttemptOutcome.Cancelled, t.Outcome));
+        Assert.Equal(3, result.Attempts.Count);
+        Assert.Equal(7, result.NotRun.Count);
+        Assert.False(result.AllPassed(shards));
+    }
+
+    [Fact]
+    public async Task Cancellation_during_prepare_runs_nothing()
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var a = new FakeHost("a") { Prepare = async ct => { await Task.Delay(Timeout.Infinite, ct); return true; } };
+        var shards = new[] { S("x") };
+
+        var run = new Scheduler([a]).RunAsync(shards, cts.Token);
+        await cts.CancelAsync();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.True(result.Cancelled);
+        Assert.Empty(a.Started);
+        Assert.Equal(new HostRunStatus("a", false, "cancelled"), result.Hosts.Single());
+    }
+
+    [Fact]
+    public async Task Executor_exception_counts_as_a_failed_attempt()
+    {
+        var a = new FakeHost("a") { Run = (_, attempt, _) => attempt == 1 ? throw new IOException("ssh died") : Task.FromResult(Pass) };
+        var shards = new[] { S("x") };
+
+        var result = await new Scheduler([a]).RunAsync(shards, Ct);
+
+        Assert.Equal(AttemptOutcome.Failed, result.Attempts[0].Outcome);
+        Assert.Equal("ssh died", result.Attempts[0].Output);
+        Assert.True(result.AllPassed(shards));
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        int current;
+        while ((current = Volatile.Read(ref target)) < value && Interlocked.CompareExchange(ref target, value, current) != current)
+        {
+        }
+    }
+}

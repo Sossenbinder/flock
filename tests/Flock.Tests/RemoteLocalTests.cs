@@ -1,0 +1,218 @@
+using System.Diagnostics;
+using CliWrap;
+using CliWrap.Buffered;
+
+namespace Flock.Tests;
+
+/// <summary>
+/// Exercises the host-side scripts against the local host (plain <c>bash -s</c>) with a temporary FLOCK_HOME. SSH
+/// hosts run the exact same scripts, only through <c>ssh host bash -s</c>.
+/// </summary>
+[System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+public sealed class RemoteLocalTests : IDisposable
+{
+    private readonly TempDir _home = new();
+    private readonly Remote _remote;
+
+    public RemoteLocalTests()
+    {
+        _remote = new Remote(new HostConfig("local", null, 1), _home.Path);
+        Directory.CreateDirectory(_home.Combine("work"));
+    }
+
+    public void Dispose() => _home.Dispose();
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Job_arguments_and_files_arrive_verbatim()
+    {
+        string[] args = ["plain", "with space", "quote'single", "quote\"double", "$HOME `id` $(id)", "new\nline", "*", "", "-n"];
+        var big = new string('f', 200_000) + "&<>'\"$`\\";
+
+        var result = await _remote.RunJobAsync("run1", "argjob", "work",
+            ["bash", "-c", "printf '%s\\0' \"$@\" > args.bin; cp \"$0\" big.txt", $"{Remote.RunDirToken}/big.in", .. args],
+            new Dictionary<string, string> { ["big.in"] = big }, Ct);
+
+        Assert.Equal(0, result.ExitCode);
+        var received = (await File.ReadAllTextAsync(_home.Combine("work", "args.bin"), Ct)).Split('\0')[..^1];
+        Assert.Equal(args, received);
+        Assert.Equal(big, await File.ReadAllTextAsync(_home.Combine("work", "big.txt"), Ct));
+        Assert.False(File.Exists(_home.Combine("runs", "run1", "argjob.pid")));
+    }
+
+    [Fact]
+    public async Task Failed_job_reports_exit_code_and_log_tail()
+    {
+        var result = await _remote.RunJobAsync("run1", "failjob", "work", ["bash", "-c", "echo building; echo 'error CS1002' >&2; exit 3"], null, Ct);
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.Contains("error CS1002", result.OutputTail);
+        Assert.Contains("building", await File.ReadAllTextAsync(_home.Combine("runs", "run1", "failjob.log"), Ct));
+    }
+
+    [Fact]
+    public async Task Cancelling_a_job_kills_its_whole_process_group()
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var run = _remote.RunJobAsync("run1", "longjob", "work", ["bash", "-c", "sleep 300 & sleep 300 & wait"], null, cts.Token);
+        var pgid = await WaitForPidFileAsync("run1", "longjob");
+        Assert.True(await GroupAliveAsync(pgid));
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(30), Ct));
+
+        Assert.False(await GroupAliveAsync(pgid));
+    }
+
+    [Fact]
+    public async Task Job_that_ignores_SIGTERM_is_killed_with_SIGKILL()
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var run = _remote.RunJobAsync("run1", "stubborn", "work", ["bash", "-c", "trap '' TERM; sleep 300 & wait; sleep 300"], null, cts.Token);
+        var pgid = await WaitForPidFileAsync("run1", "stubborn");
+
+        var sw = Stopwatch.StartNew();
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(40), Ct));
+
+        Assert.False(await GroupAliveAsync(pgid));
+        Assert.InRange(sw.Elapsed, TimeSpan.FromSeconds(9), TimeSpan.FromSeconds(30));
+    }
+
+    [Fact]
+    public async Task Kill_before_start_prevents_the_job_from_starting()
+    {
+        Assert.True(await _remote.KillJobAsync("run1", "late"));
+
+        var result = await _remote.RunJobAsync("run1", "late", "work", ["bash", "-c", "touch started"], null, Ct);
+
+        Assert.Equal(143, result.ExitCode);
+        Assert.False(File.Exists(_home.Combine("work", "started")));
+    }
+
+    [Fact]
+    public async Task Worktree_locks_are_exclusive_and_released_on_dispose()
+    {
+        var first = await _remote.AcquireWorktreeAsync("Repo", 2, Ct);
+        var second = await _remote.AcquireWorktreeAsync("Repo", 2, Ct);
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.Equal([0, 1], new[] { first.Index, second.Index }.Order());
+
+        Assert.Null(await _remote.AcquireWorktreeAsync("Repo", 2, Ct));
+        Assert.False(await CanLockAsync(_home.Combine("Repo", $"wt-{first.Index}.lock")));
+
+        var freed = first.Index;
+        await first.DisposeAsync();
+        Assert.False(first.IsHeld);
+        Assert.True(await CanLockAsync(_home.Combine("Repo", $"wt-{freed}.lock")));
+
+        var third = await _remote.AcquireWorktreeAsync("Repo", 2, Ct);
+        Assert.Equal(freed, third!.Index);
+
+        await second.DisposeAsync();
+        await third.DisposeAsync();
+        await third.DisposeAsync(); // idempotent
+        Assert.True(await CanLockAsync(_home.Combine("Repo", "wt-0.lock")));
+        Assert.True(await CanLockAsync(_home.Combine("Repo", "wt-1.lock")));
+    }
+
+    [Fact]
+    public async Task Lock_is_released_when_the_holder_process_dies()
+    {
+        var lease = await _remote.AcquireWorktreeAsync("Repo", 1, Ct);
+        Assert.NotNull(lease);
+        var lockFile = _home.Combine("Repo", "wt-0.lock");
+        Assert.False(await CanLockAsync(lockFile));
+
+        // Simulate the client dying: kill the holder bash (found by its open lock file).
+        var pids = (await Bash($"fuser '{lockFile}' 2>/dev/null")).StdOut.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Assert.NotEmpty(pids);
+        await Bash($"kill -9 {string.Join(' ', pids)}");
+
+        Assert.True(await CanLockAsync(lockFile));
+        await lease.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Mirror_push_checkout_and_ref_cleanup()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        await File.WriteAllTextAsync(repo.Combine("a.txt"), "one\n", Ct);
+        var snap1 = await Snapshot.CreateAsync(repo.Path, Ct);
+
+        Assert.True((await _remote.EnsureMirrorAsync("Repo", Ct)).Ok);
+        Assert.True((await _remote.EnsureMirrorAsync("Repo", Ct)).Ok); // idempotent
+        Assert.True((await _remote.PushAsync(repo.Path, "Repo", snap1.Commit, "run1", Ct)).Ok);
+        Assert.True((await _remote.CheckoutAsync("Repo", 0, snap1.Commit, Ct)).Ok);
+        Assert.Equal("one\n", await File.ReadAllTextAsync(_home.Combine("Repo", "wt-0", "a.txt"), Ct));
+
+        // Second run reuses the worktree: modified files reset, stale untracked files removed, ignored build output kept.
+        await File.WriteAllTextAsync(_home.Combine("Repo", "wt-0", "stale.txt"), "x", Ct);
+        await File.WriteAllTextAsync(repo.Combine(".gitignore"), "obj/\n", Ct);
+        Directory.CreateDirectory(_home.Combine("Repo", "wt-0", "obj"));
+        await File.WriteAllTextAsync(_home.Combine("Repo", "wt-0", "obj", "cache"), "keep", Ct);
+        await File.WriteAllTextAsync(repo.Combine("a.txt"), "two\n", Ct);
+        var snap2 = await Snapshot.CreateAsync(repo.Path, Ct);
+        Assert.True((await _remote.PushAsync(repo.Path, "Repo", snap2.Commit, "run2", Ct)).Ok);
+        Assert.True((await _remote.CheckoutAsync("Repo", 0, snap2.Commit, Ct)).Ok);
+        Assert.Equal("two\n", await File.ReadAllTextAsync(_home.Combine("Repo", "wt-0", "a.txt"), Ct));
+        Assert.False(File.Exists(_home.Combine("Repo", "wt-0", "stale.txt")));
+        Assert.True(File.Exists(_home.Combine("Repo", "wt-0", "obj", "cache")));
+
+        var mirror = _home.Combine("Repo", "mirror.git");
+        Assert.Contains("refs/flock/run1", await Git.RunAsync(mirror, ["for-each-ref"], Ct));
+        Assert.True(await _remote.DeleteRefAsync("Repo", "run1"));
+        Assert.True(await _remote.DeleteRefAsync("Repo", "run2"));
+        Assert.Equal("", await Git.RunAsync(mirror, ["for-each-ref", "refs/flock"], Ct));
+    }
+
+    [Fact]
+    public async Task Probe_reports_load_and_cpus()
+    {
+        var load = await _remote.ProbeAsync(Ct);
+
+        Assert.NotNull(load);
+        Assert.Equal(Environment.ProcessorCount, load.Cpus);
+    }
+
+    [Fact]
+    public async Task Configured_dotnet_directory_goes_first_on_PATH_with_DOTNET_ROOT()
+    {
+        using var fake = new TempDir();
+        var dotnet = fake.Combine("dotnet");
+        await File.WriteAllTextAsync(dotnet, "#!/bin/sh\necho fake-dotnet\n", Ct);
+        File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var remote = new Remote(new HostConfig("local", null, 1, dotnet), _home.Path);
+
+        var r = await remote.RunScriptAsync(remote.NewScript().Line("dotnet; echo \"$DOTNET_ROOT\""), Ct);
+
+        Assert.Equal($"fake-dotnet\n{fake.Path}", r.StdOut.Trim());
+    }
+
+    private async Task<int> WaitForPidFileAsync(string runId, string job)
+    {
+        var path = _home.Combine("runs", runId, $"{job}.pid");
+        for (var i = 0; i < 200; i++)
+        {
+            if (File.Exists(path) && int.TryParse((await File.ReadAllTextAsync(path, Ct)).Trim(), out var pid))
+                return pid;
+            await Task.Delay(50, Ct);
+        }
+        throw new TimeoutException($"no pidfile at {path}");
+    }
+
+    private static async Task<bool> GroupAliveAsync(int pgid) =>
+        (await Bash($"kill -0 -- -{pgid} 2>/dev/null")).ExitCode == 0;
+
+    private static async Task<bool> CanLockAsync(string file) =>
+        (await Bash($"flock -n '{file}' true")).ExitCode == 0;
+
+    private static async Task<(int ExitCode, string StdOut)> Bash(string script)
+    {
+        var r = await Cli.Wrap("bash").WithArguments(["-c", script]).WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(Ct);
+        return (r.ExitCode, r.StandardOutput.Trim());
+    }
+}
