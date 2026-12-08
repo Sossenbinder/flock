@@ -1,0 +1,439 @@
+using System.Text;
+using CliWrap;
+using CliWrap.Buffered;
+
+namespace Flock;
+
+public sealed record ScriptResult(int ExitCode, string StdOut, string StdErr)
+{
+    public bool Ok => ExitCode == 0;
+    public string ErrorText => string.IsNullOrWhiteSpace(StdErr) ? StdOut.Trim() : StdErr.Trim();
+}
+
+/// <summary>Result of a supervised job (build or shard). <see cref="OutputTail"/> is the end of its log on failure.</summary>
+public sealed record JobResult(int ExitCode, string OutputTail);
+
+/// <summary>
+/// Runs commands on one host: <c>bash -s</c> locally, <c>ssh host bash -s</c> otherwise. Scripts go on stdin with
+/// their values base64-encoded (see <see cref="BashScript"/>). Long-running work goes through
+/// <see cref="RunJobAsync"/>, which starts the process under <c>setsid</c> with a pidfile so it can be killed as a
+/// process group by <see cref="KillJobAsync"/> from a separate connection.
+/// </summary>
+public sealed class Remote
+{
+    public const int ProbeConnectTimeoutSeconds = 3;
+    public const int DefaultConnectTimeoutSeconds = 10;
+
+    private readonly string? _localFlockHome;
+
+    /// <param name="host">The host.</param>
+    /// <param name="localFlockHome">
+    /// Only for the local host: overrides <c>~/.flock</c> (used by tests). Ignored for SSH hosts.
+    /// </param>
+    public Remote(HostConfig host, string? localFlockHome = null)
+    {
+        Host = host;
+        if (host.IsLocal)
+            _localFlockHome = localFlockHome ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".flock");
+    }
+
+    public HostConfig Host { get; }
+
+    public string Name => Host.Name;
+
+    public static IReadOnlyList<string> SshOptions(int connectTimeoutSeconds) =>
+    [
+        "-o", "BatchMode=yes",
+        "-o", $"ConnectTimeout={connectTimeoutSeconds}",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+    ];
+
+    /// <summary>A script with the per-host preamble: FLOCK_HOME and the configured dotnet on PATH.</summary>
+    public BashScript NewScript()
+    {
+        var s = new BashScript();
+        if (_localFlockHome is not null)
+            s.Var("FLOCK_HOME", _localFlockHome);
+        else
+            s.Line("FLOCK_HOME=\"$HOME/.flock\"");
+
+        if (Host.Dotnet is { } dotnet)
+        {
+            s.Var("FLOCK_DOTNET", dotnet);
+            s.Line("""
+                case "$FLOCK_DOTNET" in "~/"*) FLOCK_DOTNET="$HOME/${FLOCK_DOTNET#"~/"}" ;; esac
+                if [[ "$FLOCK_DOTNET" == */* ]]; then
+                  DOTNET_ROOT="$(dirname -- "$FLOCK_DOTNET")"; export DOTNET_ROOT
+                  PATH="$DOTNET_ROOT:$PATH"; export PATH
+                fi
+                """);
+        }
+        return s;
+    }
+
+    private Command BashCommand(int connectTimeoutSeconds) =>
+        Host.IsLocal
+            ? Cli.Wrap("bash").WithArguments(["-s"])
+            : Cli.Wrap("ssh").WithArguments([.. SshOptions(connectTimeoutSeconds), Host.Ssh!, "bash -s"]);
+
+    /// <summary>Runs a short script and buffers its output. Cancelling kills the local bash/ssh process.</summary>
+    public async Task<ScriptResult> RunScriptAsync(BashScript script, CancellationToken ct,
+        int connectTimeoutSeconds = DefaultConnectTimeoutSeconds)
+    {
+        var result = await BashCommand(connectTimeoutSeconds)
+            .WithStandardInputPipe(PipeSource.FromString(script.ToString()))
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(ct);
+        return new ScriptResult(result.ExitCode, result.StandardOutput, result.StandardError);
+    }
+
+    // ---------------------------------------------------------------- jobs (setsid + pidfile)
+
+    /// <summary>Token in job command arguments that is replaced with the host's absolute run directory.</summary>
+    public const string RunDirToken = "@FLOCK_RUN_DIR@";
+
+    /// <summary>
+    /// Runs <paramref name="command"/> in <c>$FLOCK_HOME/&lt;workDir&gt;</c> as a supervised job: a new session
+    /// (<c>setsid</c>) whose leader writes <c>runs/&lt;runId&gt;/&lt;job&gt;.pid</c>. Output goes to
+    /// <c>&lt;job&gt;.log</c>. <paramref name="files"/> (name → content) are written into the run directory first;
+    /// <see cref="RunDirToken"/> in arguments is replaced with that directory. When <paramref name="ct"/> fires, the
+    /// job's process group is killed through the pidfile before this method throws
+    /// <see cref="OperationCanceledException"/>.
+    /// </summary>
+    public async Task<JobResult> RunJobAsync(string runId, string job, string workDir, IReadOnlyList<string> command,
+        IReadOnlyDictionary<string, string>? files, CancellationToken ct)
+    {
+        var script = NewScript()
+            .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir)
+            .Var("RUN_DIR_TOKEN", RunDirToken)
+            .Array("CMD", command)
+            .Line("""
+                RUN_DIR="$FLOCK_HOME/runs/$RUN_ID"
+                mkdir -p "$RUN_DIR" || exit 96
+                PIDFILE="$RUN_DIR/$JOB.pid"; CANCEL="$RUN_DIR/$JOB.cancel"; LOG="$RUN_DIR/$JOB.log"
+                [ -e "$CANCEL" ] && exit 143
+                """);
+        foreach (var (name, content) in files ?? new Dictionary<string, string>())
+        {
+            if (!PlanParser.SafeName().IsMatch(name))
+                throw new ArgumentException($"unsafe job file name '{name}'", nameof(files));
+            // Content is decoded by builtins and a pipe, never passed as an exec argument (ARG_MAX/MAX_ARG_STRLEN).
+            script.Var("FLOCK_FILE", name)
+                .Line("__flock_d '" + BashScript.B64(content) + "' > \"$RUN_DIR/$FLOCK_FILE\" || exit 95");
+        }
+        script.Line("""
+                cd "$FLOCK_HOME/$WORKDIR" || exit 97
+                CMD=( "${CMD[@]//"$RUN_DIR_TOKEN"/"$RUN_DIR"}" )
+                setsid -w bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
+                  "$PIDFILE" "$CANCEL" "${CMD[@]}" > "$LOG" 2>&1 < /dev/null &
+                FLOCK_CHILD=$!
+                wait "$FLOCK_CHILD"; FLOCK_RC=$?
+                rm -f "$PIDFILE"
+                [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG"
+                exit "$FLOCK_RC"
+                """);
+
+        // The local ssh/bash process is only killed after the remote job has been killed (or after a grace period),
+        // so the job never outlives us unnoticed.
+        using var killLocal = new CancellationTokenSource();
+        var run = RunScriptAsync(script, killLocal.Token);
+        ScriptResult? result = null;
+        try
+        {
+            result = await run.WaitAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            // Also covers Ctrl-C reaching the local ssh process before our token fired: the job may still be
+            // running remotely, so kill it whenever cancellation was requested.
+            if (ct.IsCancellationRequested)
+            {
+                await KillJobAsync(runId, job);
+                killLocal.CancelAfter(TimeSpan.FromSeconds(5));
+                try { await run; } catch { /* the local process was killed or failed; nothing left to do */ }
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        return new JobResult(result!.ExitCode, (result.StdOut + result.StdErr).Trim());
+    }
+
+    /// <summary>
+    /// Kills a job's process group (TERM, then KILL after 10 s). Leaves a cancel marker first, so a job that has
+    /// not written its pidfile yet exits on its own instead of starting. Never throws; uses its own timeout.
+    /// </summary>
+    public async Task<bool> KillJobAsync(string runId, string job)
+    {
+        var script = NewScript().Var("RUN_ID", runId).Var("JOB", job).Line("""
+            RUN_DIR="$FLOCK_HOME/runs/$RUN_ID"
+            mkdir -p "$RUN_DIR"
+            PIDFILE="$RUN_DIR/$JOB.pid"
+            touch "$RUN_DIR/$JOB.cancel"
+            [ -s "$PIDFILE" ] || exit 0
+            pid="$(cat "$PIDFILE")"
+            case "$pid" in ''|*[!0-9]*) exit 0 ;; esac
+            kill -0 -- "-$pid" 2>/dev/null || exit 0
+            kill -TERM -- "-$pid" 2>/dev/null
+            for _ in $(seq 1 50); do
+              kill -0 -- "-$pid" 2>/dev/null || exit 0
+              sleep 0.2
+            done
+            kill -KILL -- "-$pid" 2>/dev/null
+            exit 0
+            """);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var r = await RunScriptAsync(script, timeout.Token);
+            return r.Ok;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------- probe / layout
+
+    public sealed record Load(double LoadAvg1, int Cpus);
+
+    /// <summary>Reads loadavg1 and nproc; null when the host is unreachable.</summary>
+    public async Task<Load?> ProbeAsync(CancellationToken ct)
+    {
+        var script = NewScript().Line("read -r l1 _ < /proc/loadavg; echo \"$l1 $(nproc)\"");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        try
+        {
+            var r = await RunScriptAsync(script, timeout.Token, ProbeConnectTimeoutSeconds);
+            if (!r.Ok)
+                return null;
+            var parts = r.StdOut.Trim().Split(' ');
+            return parts.Length == 2
+                   && double.TryParse(parts[0], System.Globalization.CultureInfo.InvariantCulture, out var l)
+                   && int.TryParse(parts[1], out var n)
+                ? new Load(l, n)
+                : null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    public async Task<ScriptResult> EnsureMirrorAsync(string repo, CancellationToken ct)
+    {
+        var script = NewScript().Var("REPO", repo).Line("""
+            BASE="$FLOCK_HOME/$REPO"
+            mkdir -p "$BASE" || exit 1
+            [ -d "$BASE/mirror.git" ] || git init -q --bare "$BASE/mirror.git"
+            """);
+        return await RunScriptAsync(script, ct);
+    }
+
+    /// <summary>Push URL of the host's bare mirror.</summary>
+    public string MirrorUrl(string repo) =>
+        Host.IsLocal
+            ? Path.Combine(_localFlockHome!, repo, "mirror.git")
+            : $"ssh://{Host.Ssh}/~/.flock/{repo}/mirror.git";
+
+    /// <summary>Pushes <paramref name="sha"/> to <c>refs/flock/&lt;runId&gt;</c> in the host's mirror.</summary>
+    public async Task<ScriptResult> PushAsync(string repoRoot, string repo, string sha, string runId, CancellationToken ct)
+    {
+        var cmd = Cli.Wrap("git")
+            .WithWorkingDirectory(repoRoot)
+            .WithArguments(["push", "--quiet", "--no-verify", MirrorUrl(repo), $"{sha}:refs/flock/{runId}"])
+            .WithValidation(CommandResultValidation.None);
+        if (!Host.IsLocal)
+            cmd = cmd.WithEnvironmentVariables(e => e.Set("GIT_SSH_COMMAND",
+                "ssh " + string.Join(' ', SshOptions(DefaultConnectTimeoutSeconds))));
+        var r = await cmd.ExecuteBufferedAsync(ct);
+        return new ScriptResult(r.ExitCode, r.StandardOutput, r.StandardError);
+    }
+
+    /// <summary>Checks out <paramref name="sha"/> detached in worktree <c>wt-&lt;index&gt;</c>, creating it on first use.</summary>
+    public async Task<ScriptResult> CheckoutAsync(string repo, int index, string sha, CancellationToken ct)
+    {
+        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line("""
+            BASE="$FLOCK_HOME/$REPO"; MIRROR="$BASE/mirror.git"; WT="$BASE/$WT_NAME"
+            if [ -e "$WT/.git" ] && git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then
+              git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq
+            else
+              rm -rf -- "$WT"
+              git -C "$MIRROR" worktree prune
+              git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA"
+            fi
+            """);
+        return await RunScriptAsync(script, ct);
+    }
+
+    /// <summary>Deletes <c>refs/flock/&lt;runId&gt;</c> from the host's mirror. Never throws.</summary>
+    public async Task<bool> DeleteRefAsync(string repo, string runId)
+    {
+        var script = NewScript().Var("REPO", repo).Var("REF", $"refs/flock/{runId}").Line("""
+            MIRROR="$FLOCK_HOME/$REPO/mirror.git"
+            [ -d "$MIRROR" ] || exit 0
+            git -C "$MIRROR" update-ref -d "$REF"
+            """);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            return (await RunScriptAsync(script, timeout.Token)).Ok;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Copies <c>~/.flock/runs/&lt;runId&gt;/&lt;fileName&gt;</c> from the host to <paramref name="localPath"/>.</summary>
+    public async Task<bool> FetchAsync(string runId, string fileName, string localPath, CancellationToken ct)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        if (Host.IsLocal)
+        {
+            var src = Path.Combine(_localFlockHome!, "runs", runId, fileName);
+            if (!File.Exists(src))
+                return false;
+            File.Copy(src, localPath, overwrite: true);
+            return true;
+        }
+
+        var r = await Cli.Wrap("scp")
+            .WithArguments(["-q", .. SshOptions(DefaultConnectTimeoutSeconds), $"{Host.Ssh}:.flock/runs/{runId}/{fileName}", localPath])
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(ct);
+        return r.ExitCode == 0 && File.Exists(localPath);
+    }
+
+    // ---------------------------------------------------------------- worktree locks
+
+    /// <summary>
+    /// Takes the first free worktree lock (<c>flock -n</c> on <c>wt-N.lock</c>) and holds it for as long as the
+    /// returned lease lives: the lock is held by a remote bash that blocks reading its stdin, so it is released when
+    /// the lease is disposed, when the connection drops, or when this process dies. Returns null if all
+    /// <paramref name="poolSize"/> worktrees are taken.
+    /// </summary>
+    public async Task<WorktreeLease?> AcquireWorktreeAsync(string repo, int poolSize, CancellationToken ct)
+    {
+        var script = NewScript().Var("REPO", repo).Var("POOL", poolSize.ToString()).Line("""
+            BASE="$FLOCK_HOME/$REPO"
+            mkdir -p "$BASE" || exit 1
+            i=0
+            while [ "$i" -lt "$POOL" ]; do
+              exec 9>"$BASE/wt-$i.lock"
+              if flock -n 9; then
+                echo "LOCKED $i"
+                read -r _ || true
+                exit 0
+              fi
+              exec 9>&-
+              i=$((i + 1))
+            done
+            echo BUSY
+            """);
+
+        var release = new CancellationTokenSource();
+        var kill = new CancellationTokenSource();
+        var firstLine = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stderr = new StringBuilder();
+        var scriptBytes = Encoding.UTF8.GetBytes(script.ToString());
+
+        var stdin = PipeSource.Create(async (stream, token) =>
+        {
+            await stream.WriteAsync(scriptBytes, token);
+            await stream.FlushAsync(token);
+            // Keep stdin open until released; returning closes it, which ends the remote `read`.
+            try { await Task.Delay(Timeout.Infinite, release.Token).WaitAsync(token); }
+            catch (OperationCanceledException) { }
+        });
+
+        Task<CommandResult> process;
+        try
+        {
+            process = BashCommand(DefaultConnectTimeoutSeconds)
+                .WithStandardInputPipe(stdin)
+                .WithStandardOutputPipe(PipeTarget.ToDelegate(line => firstLine.TrySetResult(line)))
+                .WithStandardErrorPipe(PipeTarget.ToStringBuilder(stderr))
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteAsync(kill.Token);
+        }
+        catch
+        {
+            release.Dispose();
+            kill.Dispose();
+            throw;
+        }
+
+        var lease = new WorktreeLease(this, process, release, kill);
+        try
+        {
+            var done = await Task.WhenAny(firstLine.Task, process).WaitAsync(ct);
+            if (done == firstLine.Task && firstLine.Task.Result.StartsWith("LOCKED ", StringComparison.Ordinal)
+                && int.TryParse(firstLine.Task.Result.AsSpan(7), out var index))
+            {
+                lease.Index = index;
+                return lease;
+            }
+
+            await lease.DisposeAsync();
+            if (firstLine.Task.IsCompletedSuccessfully && firstLine.Task.Result == "BUSY")
+                return null;
+            throw new InvalidOperationException(
+                $"could not take a worktree lock on {Name}: {stderr.ToString().Trim()}".TrimEnd(' ', ':'));
+        }
+        catch
+        {
+            await lease.DisposeAsync();
+            throw;
+        }
+    }
+}
+
+/// <summary>A held worktree lock. Disposing releases it (gracefully, then by killing the holder).</summary>
+public sealed class WorktreeLease : IAsyncDisposable
+{
+    private readonly Remote _remote;
+    private readonly Task<CommandResult> _holder;
+    private readonly CancellationTokenSource _release;
+    private readonly CancellationTokenSource _kill;
+    private int _disposed;
+
+    internal WorktreeLease(Remote remote, Task<CommandResult> holder, CancellationTokenSource release, CancellationTokenSource kill)
+    {
+        _remote = remote;
+        _holder = holder;
+        _release = release;
+        _kill = kill;
+    }
+
+    public int Index { get; internal set; } = -1;
+
+    public string HostName => _remote.Name;
+
+    /// <summary>True while the lock-holder process is alive (the lock is held).</summary>
+    public bool IsHeld => !_holder.IsCompleted;
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
+            return;
+        try
+        {
+            await _release.CancelAsync();
+            try { await _holder.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException) { await _kill.CancelAsync(); }
+            catch { /* already gone */ }
+            try { await _holder; } catch { /* killed */ }
+        }
+        finally
+        {
+            _release.Dispose();
+            _kill.Dispose();
+        }
+    }
+}

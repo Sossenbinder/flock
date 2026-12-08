@@ -1,0 +1,287 @@
+using System.Diagnostics;
+
+namespace Flock;
+
+/// <summary>What the scheduler needs from a host. The real implementation is <see cref="RemoteHostExecutor"/>.</summary>
+public interface IHostExecutor
+{
+    string Name { get; }
+
+    /// <summary>Concurrent shards on this host.</summary>
+    int Slots { get; }
+
+    /// <summary>
+    /// Gets the host ready to run shards (worktree, push, build). Returns false or throws when the host has to sit
+    /// out the run; the reason should be logged by the implementation or carried by the exception.
+    /// </summary>
+    Task<bool> PrepareAsync(CancellationToken ct);
+
+    /// <summary>
+    /// Runs one attempt of a shard. When <paramref name="ct"/> fires (Ctrl-C or the shard timeout) the implementation
+    /// must kill the remote work before throwing <see cref="OperationCanceledException"/>.
+    /// </summary>
+    Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct);
+}
+
+/// <summary>Raw result of one shard attempt as reported by a host.</summary>
+public sealed record ShardExecution(int ExitCode, string? TrxPath, string? Output)
+{
+    public bool Succeeded => ExitCode == 0;
+}
+
+public enum AttemptOutcome
+{
+    Passed,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+public sealed record ShardAttempt(
+    Shard Shard,
+    string Host,
+    int Attempt,
+    AttemptOutcome Outcome,
+    TimeSpan Duration,
+    int? ExitCode,
+    string? TrxPath,
+    string? Output);
+
+public sealed record HostRunStatus(string Name, bool Prepared, string? Error);
+
+public sealed record ScheduleResult(
+    IReadOnlyList<ShardAttempt> Attempts,
+    IReadOnlyList<HostRunStatus> Hosts,
+    IReadOnlyList<Shard> NotRun,
+    bool Cancelled)
+{
+    /// <summary>The last attempt of each shard that ran at least once, in plan order.</summary>
+    public IReadOnlyList<ShardAttempt> FinalAttempts(IReadOnlyList<Shard> plan) =>
+        plan.Select(s => Attempts.LastOrDefault(a => a.Shard.Id == s.Id)).OfType<ShardAttempt>().ToList();
+
+    public bool AllPassed(IReadOnlyList<Shard> plan) =>
+        !Cancelled && NotRun.Count == 0 && FinalAttempts(plan).Count == plan.Count
+        && FinalAttempts(plan).All(a => a.Outcome == AttemptOutcome.Passed);
+}
+
+public sealed record SchedulerOptions
+{
+    public TimeSpan ShardTimeout { get; init; } = TimeSpan.FromSeconds(900);
+
+    /// <summary>Total attempts per shard: the first run plus one retry.</summary>
+    public int MaxAttempts { get; init; } = 2;
+}
+
+/// <summary>
+/// Client-side work-stealing scheduler. Every host prepares in parallel and, once ready, runs <c>Slots</c> worker
+/// loops that take the next shard from one shared queue (longest estimate first). A failed or timed-out attempt is
+/// queued again at the front, avoiding the host it failed on while any other host is still in the run.
+/// </summary>
+public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptions? options = null, Action<string>? log = null)
+{
+    private readonly SchedulerOptions _options = options ?? new SchedulerOptions();
+    private readonly Action<string> _log = log ?? (_ => { });
+
+    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost);
+
+    /// <summary>Plan order for the queue: estimatedSeconds descending, unknown estimates last, stable otherwise.</summary>
+    public static IReadOnlyList<Shard> Order(IReadOnlyList<Shard> shards) =>
+        shards.Select((s, i) => (s, i))
+            .OrderBy(t => t.s.EstimatedSeconds is null ? 1 : 0)
+            .ThenByDescending(t => t.s.EstimatedSeconds ?? 0)
+            .ThenBy(t => t.i)
+            .Select(t => t.s)
+            .ToList();
+
+    public async Task<ScheduleResult> RunAsync(IReadOnlyList<Shard> shards, CancellationToken ct)
+    {
+        var run = new RunState(Order(shards).Select(s => new WorkItem(s, 1, null)), hosts.Select(h => h.Name));
+        var statuses = new HostRunStatus[hosts.Count];
+
+        await Task.WhenAll(hosts.Select((h, i) => RunHostAsync(h, run, ct, status => statuses[i] = status)));
+
+        lock (run.Gate)
+        {
+            return new ScheduleResult(
+                run.Attempts.ToList(),
+                statuses,
+                run.Pending.Select(w => w.Shard).ToList(),
+                ct.IsCancellationRequested);
+        }
+    }
+
+    private async Task RunHostAsync(IHostExecutor host, RunState run, CancellationToken ct, Action<HostRunStatus> report)
+    {
+        try
+        {
+            bool prepared;
+            string? error = null;
+            try
+            {
+                prepared = await host.PrepareAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                prepared = false;
+                error = "cancelled";
+            }
+            catch (Exception ex)
+            {
+                prepared = false;
+                error = ex.Message;
+            }
+
+            if (!prepared)
+            {
+                report(new HostRunStatus(host.Name, false, error ?? "sat out"));
+                if (error is not null && error != "cancelled")
+                    _log($"[{host.Name}] dropped: {error}");
+                return;
+            }
+
+            report(new HostRunStatus(host.Name, true, null));
+            await Task.WhenAll(Enumerable.Range(0, host.Slots).Select(_ => WorkerLoopAsync(host, run, ct)));
+        }
+        finally
+        {
+            run.HostGone(host.Name);
+        }
+    }
+
+    private async Task WorkerLoopAsync(IHostExecutor host, RunState run, CancellationToken ct)
+    {
+        while (true)
+        {
+            WorkItem? item;
+            Task changed;
+            lock (run.Gate)
+            {
+                if (ct.IsCancellationRequested)
+                    return;
+                item = run.TakeFor(host.Name);
+                if (item is null && run.Pending.Count == 0 && run.InFlight == 0)
+                    return;
+                if (item is not null)
+                    run.InFlight++;
+                changed = run.Changed;
+            }
+
+            if (item is null)
+            {
+                try { await changed.WaitAsync(ct); }
+                catch (OperationCanceledException) { return; }
+                continue;
+            }
+
+            ShardAttempt attempt;
+            try
+            {
+                attempt = await RunAttemptAsync(host, item, ct);
+            }
+            catch (Exception ex)
+            {
+                // RunAttemptAsync handles executor failures; this is a scheduler bug guard so InFlight never leaks.
+                attempt = new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Failed, TimeSpan.Zero, null, null, ex.ToString());
+            }
+
+            lock (run.Gate)
+            {
+                run.Attempts.Add(attempt);
+                run.InFlight--;
+                var retry = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut
+                            && item.Attempt < _options.MaxAttempts && !ct.IsCancellationRequested;
+                if (retry)
+                    run.Pending.Insert(0, new WorkItem(item.Shard, item.Attempt + 1, host.Name));
+                run.Pulse();
+            }
+
+            _log($"[{host.Name}] {item.Shard.Id} {Describe(attempt)}");
+        }
+    }
+
+    private async Task<ShardAttempt> RunAttemptAsync(IHostExecutor host, WorkItem item, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(_options.ShardTimeout);
+        var sw = Stopwatch.StartNew();
+        _log($"[{host.Name}] {item.Shard.Id} started{(item.Attempt > 1 ? $" (attempt {item.Attempt})" : "")}");
+        try
+        {
+            var r = await host.RunShardAsync(item.Shard, item.Attempt, timeout.Token);
+            // Ctrl-C can kill the local ssh process before the token is observed; that is a cancellation, not a failure.
+            if (ct.IsCancellationRequested)
+                return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Cancelled, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output);
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt,
+                r.Succeeded ? AttemptOutcome.Passed : AttemptOutcome.Failed, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            var outcome = ct.IsCancellationRequested ? AttemptOutcome.Cancelled : AttemptOutcome.TimedOut;
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, null, null,
+                outcome == AttemptOutcome.TimedOut ? $"timed out after {_options.ShardTimeout.TotalSeconds:0} s" : null);
+        }
+        catch (Exception ex)
+        {
+            var outcome = ct.IsCancellationRequested ? AttemptOutcome.Cancelled : AttemptOutcome.Failed;
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, null, null, ex.Message);
+        }
+    }
+
+    private static string Describe(ShardAttempt a) => a.Outcome switch
+    {
+        AttemptOutcome.Passed => $"passed ({a.Duration.TotalSeconds:0} s)",
+        AttemptOutcome.Failed => $"failed ({a.Duration.TotalSeconds:0} s{(a.ExitCode is { } c ? $", exit {c}" : "")})",
+        AttemptOutcome.TimedOut => $"timed out ({a.Duration.TotalSeconds:0} s)",
+        _ => "cancelled",
+    };
+
+    private sealed class RunState
+    {
+        private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public RunState(IEnumerable<WorkItem> items, IEnumerable<string> hostNames)
+        {
+            Pending = items.ToList();
+            Alive = hostNames.ToHashSet(StringComparer.Ordinal);
+        }
+
+        public object Gate { get; } = new();
+        public List<WorkItem> Pending { get; }
+        public List<ShardAttempt> Attempts { get; } = [];
+        public HashSet<string> Alive { get; }
+        public int InFlight { get; set; }
+
+        /// <summary>Completes on the next state change. Read under <see cref="Gate"/>.</summary>
+        public Task Changed => _changed.Task;
+
+        public void Pulse()
+        {
+            var old = _changed;
+            _changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            old.TrySetResult();
+        }
+
+        public WorkItem? TakeFor(string host)
+        {
+            var othersAlive = Alive.Any(h => h != host);
+            for (var i = 0; i < Pending.Count; i++)
+            {
+                var w = Pending[i];
+                if (w.AvoidHost == host && othersAlive)
+                    continue;
+                Pending.RemoveAt(i);
+                return w;
+            }
+            return null;
+        }
+
+        public void HostGone(string host)
+        {
+            lock (Gate)
+            {
+                Alive.Remove(host);
+                Pulse();
+            }
+        }
+    }
+}
