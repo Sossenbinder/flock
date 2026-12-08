@@ -69,6 +69,11 @@ public static class UiServer
 {
     public static WebApplication Build(UiOptions o)
     {
+        // Our own Listen() below decides the address. Without this, ASPNETCORE_URLS / HTTP_PORTS (set in the .NET
+        // container images, for one) make Kestrel warn on every start that it ignores them.
+        foreach (var name in (string[])["ASPNETCORE_URLS", "ASPNETCORE_HTTP_PORTS", "ASPNETCORE_HTTPS_PORTS", "DOTNET_URLS"])
+            Environment.SetEnvironmentVariable(name, null);
+
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
             Args = [],
