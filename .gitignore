@@ -1,0 +1,7 @@
+bin/
+obj/
+.flock/
+*.user
+.vs/
+.idea/
+.env
