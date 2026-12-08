@@ -1,0 +1,41 @@
+{
+  "repoName": "FlockSample",
+  "shards": [
+    {
+      "id": "Sample.Tests-accounts",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.AccountsTests",
+      "estimatedSeconds": 12
+    },
+    {
+      "id": "Sample.Tests-billing",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.BillingTests",
+      "estimatedSeconds": 16
+    },
+    {
+      "id": "Sample.Tests-catalog",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.CatalogTests",
+      "estimatedSeconds": 10
+    },
+    {
+      "id": "Sample.Tests-delivery",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.DeliveryTests",
+      "estimatedSeconds": 18
+    },
+    {
+      "id": "Sample.Tests-emails",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.EmailsTests",
+      "estimatedSeconds": 6
+    },
+    {
+      "id": "Sample.Tests-payments",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.PaymentsTests",
+      "estimatedSeconds": 3
+    }
+  ]
+}

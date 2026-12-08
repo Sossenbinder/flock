@@ -1,0 +1,7 @@
+#!/bin/sh
+# Run flock inside the sandbox client container (see sandbox/README.md).
+set -e
+client=$(docker ps -q --filter "name=^client-" | head -1)
+[ -n "$client" ] || { echo "sandbox client container is not running; start it with: aspire run --project sandbox/AppHost" >&2; exit 2; }
+docker exec "$client" rm -f /shared/planted-failure
+exec docker exec -i -u dev -w /work/sample "$client" dotnet /opt/flock/Flock.dll "$@"

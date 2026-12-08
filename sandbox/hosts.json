@@ -1,0 +1,4 @@
+[
+  { "name": "host-a", "ssh": "dev@host-a", "slots": 2 },
+  { "name": "host-b", "ssh": "dev@host-b", "slots": 1 }
+]
