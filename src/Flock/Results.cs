@@ -125,7 +125,9 @@ public static class Results
                 catch (Exception ex) { error = $"unreadable TRX: {ex.Message}"; }
             }
 
-            if (final.Outcome != AttemptOutcome.Passed && (report is null || report.Failed == 0))
+            if (final.Outcome == AttemptOutcome.Cancelled)
+                error ??= "cancelled";
+            else if (final.Outcome != AttemptOutcome.Passed && (report is null || report.Failed == 0))
                 error ??= string.IsNullOrWhiteSpace(final.Output) ? $"exit code {final.ExitCode?.ToString() ?? "?"}, no failed tests reported" : final.Output.Trim();
 
             shards.Add(new ShardSummary(

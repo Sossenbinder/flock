@@ -1,0 +1,24 @@
+{
+  "repoName": "NEXT",
+  "runsettings": "src/tests.runsettings",
+  "shards": [
+    {
+      "id": "Json.Abstraction.Tests",
+      "project": "src/tests/Json.Abstraction.Tests/Json.Abstraction.Tests.csproj",
+      "filter": "Category!=FlakyIntegrationTest",
+      "estimatedSeconds": null
+    },
+    {
+      "id": "Cloud.Tests-shard-1",
+      "project": "src/tests/Cloud.Tests/Cloud.Tests.csproj",
+      "filter": "Category!=FlakyIntegrationTest&(FullyQualifiedName=Cloud.Tests.Media.UploadTests.Uploads_a_file|FullyQualifiedName=Cloud.Tests.Media.UploadTests.Rejects_empty_file)",
+      "estimatedSeconds": 142
+    },
+    {
+      "id": "Cloud.Tests-shard-2",
+      "project": "src/tests/Cloud.Tests/Cloud.Tests.csproj",
+      "filter": "Category!=FlakyIntegrationTest&(FullyQualifiedName=Cloud.Tests.Auth.LoginTests.Logs_in|FullyQualifiedName=Cloud.Tests.Auth.LoginTests.Skipped_for_now)",
+      "estimatedSeconds": 97.5
+    }
+  ]
+}

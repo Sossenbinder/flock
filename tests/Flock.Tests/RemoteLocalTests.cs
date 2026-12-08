@@ -81,6 +81,23 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact]
+    public async Task Job_is_killed_when_its_supervisor_dies_before_cancellation_is_seen()
+    {
+        // Ctrl-C reaches the local bash/ssh at the same moment as our token, or an SSH connection drops: the
+        // supervisor is gone without reporting, while the job itself (its own session) keeps running.
+        var run = _remote.RunJobAsync("run1", "orphan", "work", ["bash", "-c", "sleep 300 & wait"], null, Ct);
+        var pgid = await WaitForPidFileAsync("run1", "orphan");
+        var supervisor = (await Bash($"ps -o ppid= -p {pgid}")).StdOut.Trim();
+        await Bash($"kill -9 {supervisor}");
+
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("without reporting", result.OutputTail);
+        Assert.False(await GroupAliveAsync(pgid));
+    }
+
+    [Fact]
     public async Task Kill_before_start_prevents_the_job_from_starting()
     {
         Assert.True(await _remote.KillJobAsync("run1", "late"));

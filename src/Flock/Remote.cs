@@ -109,10 +109,11 @@ public sealed class Remote
             .Var("RUN_DIR_TOKEN", RunDirToken)
             .Array("CMD", command)
             .Line("""
+                __flock_exit() { echo "__FLOCK_JOB_EXIT=$1"; exit "$1"; }
                 RUN_DIR="$FLOCK_HOME/runs/$RUN_ID"
-                mkdir -p "$RUN_DIR" || exit 96
+                mkdir -p "$RUN_DIR" || __flock_exit 96
                 PIDFILE="$RUN_DIR/$JOB.pid"; CANCEL="$RUN_DIR/$JOB.cancel"; LOG="$RUN_DIR/$JOB.log"
-                [ -e "$CANCEL" ] && exit 143
+                [ -e "$CANCEL" ] && __flock_exit 143
                 """);
         foreach (var (name, content) in files ?? new Dictionary<string, string>())
         {
@@ -120,18 +121,18 @@ public sealed class Remote
                 throw new ArgumentException($"unsafe job file name '{name}'", nameof(files));
             // Content is decoded by builtins and a pipe, never passed as an exec argument (ARG_MAX/MAX_ARG_STRLEN).
             script.Var("FLOCK_FILE", name)
-                .Line("__flock_d '" + BashScript.B64(content) + "' > \"$RUN_DIR/$FLOCK_FILE\" || exit 95");
+                .Line("__flock_d '" + BashScript.B64(content) + "' > \"$RUN_DIR/$FLOCK_FILE\" || __flock_exit 95");
         }
         script.Line("""
-                cd "$FLOCK_HOME/$WORKDIR" || exit 97
+                cd "$FLOCK_HOME/$WORKDIR" || __flock_exit 97
                 CMD=( "${CMD[@]//"$RUN_DIR_TOKEN"/"$RUN_DIR"}" )
                 setsid -w bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
                   "$PIDFILE" "$CANCEL" "${CMD[@]}" > "$LOG" 2>&1 < /dev/null &
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
                 rm -f "$PIDFILE"
-                [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG"
-                exit "$FLOCK_RC"
+                [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG" >&2
+                __flock_exit "$FLOCK_RC"
                 """);
 
         // The local ssh/bash process is only killed after the remote job has been killed (or after a grace period),
@@ -146,20 +147,31 @@ public sealed class Remote
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
         }
-        finally
+
+        var reported = result is null ? null : ParseJobExit(result.StdOut);
+        if (ct.IsCancellationRequested || reported is null)
         {
-            // Also covers Ctrl-C reaching the local ssh process before our token fired: the job may still be
-            // running remotely, so kill it whenever cancellation was requested.
-            if (ct.IsCancellationRequested)
-            {
-                await KillJobAsync(runId, job);
-                killLocal.CancelAfter(TimeSpan.FromSeconds(5));
-                try { await run; } catch { /* the local process was killed or failed; nothing left to do */ }
-            }
+            // Either we are cancelling, or the supervisor died without reporting the job's exit (Ctrl-C reached the
+            // local ssh/bash before our token fired, or the connection dropped). In both cases the job may still be
+            // running on the host, so kill its process group through the pidfile.
+            await KillJobAsync(runId, job);
+            killLocal.CancelAfter(TimeSpan.FromSeconds(5));
+            try { await run; } catch { /* the local process was killed or failed; nothing left to do */ }
         }
 
         ct.ThrowIfCancellationRequested();
-        return new JobResult(result!.ExitCode, (result.StdOut + result.StdErr).Trim());
+        if (reported is null)
+            return new JobResult(result!.ExitCode is 0 ? -1 : result.ExitCode,
+                $"job supervisor on {Name} exited with {result.ExitCode} without reporting the job's exit code; the job was killed\n{result.StdErr.Trim()}".Trim());
+        return new JobResult(reported.Value, result!.StdErr.Trim());
+    }
+
+    private const string JobExitSentinel = "__FLOCK_JOB_EXIT=";
+
+    private static int? ParseJobExit(string stdout)
+    {
+        var line = stdout.Split('\n', StringSplitOptions.TrimEntries).LastOrDefault(l => l.StartsWith(JobExitSentinel, StringComparison.Ordinal));
+        return line is not null && int.TryParse(line.AsSpan(JobExitSentinel.Length), out var rc) ? rc : null;
     }
 
     /// <summary>

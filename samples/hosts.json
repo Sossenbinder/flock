@@ -1,0 +1,5 @@
+[
+  { "name": "desktop", "ssh": "stefan@192.168.178.71", "slots": 2 },
+  { "name": "laptop", "ssh": "stefan@192.168.178.91", "slots": 1, "dotnet": "~/.dotnet/dotnet" },
+  { "name": "local", "slots": 1, "dotnet": "~/.dotnet/dotnet" }
+]

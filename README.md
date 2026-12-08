@@ -1,3 +1,72 @@
 # Flock
 
 Run a test shard plan across your own machines over SSH. Design: [docs/outline.md](docs/outline.md).
+Plan format: [docs/plan-schema.md](docs/plan-schema.md).
+
+## Install
+
+```sh
+dotnet pack src/Flock -c Release
+dotnet tool install --global --add-source artifacts/nupkg Flock
+```
+
+## Hosts
+
+`~/.config/flock/hosts.json` (start from [samples/hosts.json](samples/hosts.json)):
+
+```json
+[
+  { "name": "desktop", "ssh": "stefan@192.168.178.71", "slots": 2 },
+  { "name": "laptop", "ssh": "stefan@192.168.178.91", "slots": 1, "dotnet": "~/.dotnet/dotnet" },
+  { "name": "local", "slots": 1, "dotnet": "~/.dotnet/dotnet" }
+]
+```
+
+- An entry without `ssh` is the machine flock runs on (at most one).
+- `slots` is how many shards a host runs at once. Each shard starts its own containers, so keep it low.
+- `dotnet` (optional) is the dotnet executable on that host. When it is a path, commands on that host run with
+  `DOTNET_ROOT` set to its directory and that directory first on `PATH`. `~/` means the host user's home.
+- SSH runs with `BatchMode=yes`: keys must work without prompts and host keys must already be in `known_hosts`.
+- Hosts need `bash`, `git`, `flock`/`setsid` (util-linux), `dotnet` and `docker`. Nothing else is installed.
+
+`--hosts-file <path>` uses another config.
+
+## Commands
+
+```sh
+flock doctor                      # SSH, git, dotnet SDKs, docker per host; exit 1 on any FAIL
+flock test --plan plan.json       # run the plan; exit 0 if every shard passed, 1 otherwise
+           [--json]               # print the summary as JSON (and write summary.json)
+           [--host desktop,local] # only these hosts
+           [--include-busy]       # also use hosts with loadavg1 >= 0.75 x CPUs
+```
+
+Exit codes: 0 passed, 1 failed, 2 usage or config error, 130 cancelled.
+
+Run `flock test` inside the repository. It snapshots the working tree (uncommitted and untracked files
+included, ignored files excluded) without touching your index, HEAD or stash, and writes results to
+`.flock/runs/<runId>/` (`<host>/*.trx`, `class-timings.json`, `summary.json` with `--json`). `.flock/` ignores
+itself.
+
+## What happens on a host
+
+```
+~/.flock/<repoName>/mirror.git      bare mirror; each run pushes refs/flock/<runId>
+~/.flock/<repoName>/wt-0, wt-1      worktree pool, each guarded by wt-N.lock (flock -n)
+~/.flock/runs/<runId>/              per-run logs, pidfiles, generated runsettings, TRX
+```
+
+- The worktree lock is held by a `bash` that blocks on its stdin for the whole run. It is released when the
+  run ends, when the SSH connection drops, or when flock dies.
+- Builds and shards run under `setsid` with a pidfile. Ctrl-C (or SIGTERM) and the 900 s shard timeout kill
+  the whole process group (TERM, then KILL after 10 s); Testcontainers' Ryuk removes the containers.
+- A failed or timed-out shard is retried once, on another host while one is available.
+- The hidden ref is deleted and the lock released in a `finally` block, also on cancel. A second Ctrl-C exits
+  at once without that cleanup.
+
+## Development
+
+```sh
+dotnet build Flock.slnx
+dotnet test --solution Flock.slnx   # xUnit v3 on Microsoft.Testing.Platform (see global.json)
+```
