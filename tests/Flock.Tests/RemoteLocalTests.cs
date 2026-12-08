@@ -136,6 +136,30 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact]
+    public async Task Locks_use_util_linux_flock_even_when_another_flock_comes_first_on_PATH()
+    {
+        // flock installed as a .NET global tool lands in a directory that is often first on PATH. Simulate that with
+        // a fake `flock` next to the configured dotnet, which the preamble puts first on PATH.
+        using var tools = new TempDir();
+        foreach (var name in new[] { "flock", "dotnet" })
+        {
+            var path = tools.Combine(name);
+            await File.WriteAllTextAsync(path, "#!/bin/sh\necho \"not util-linux\" >&2\nexit 1\n", Ct);
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        var remote = new Remote(new HostConfig("local", null, 1, tools.Combine("dotnet")), _home.Path);
+        Assert.Contains("not util-linux", (await remote.RunScriptAsync(remote.NewScript().Line("flock -n 9 9>/dev/null"), Ct)).StdErr);
+
+        var first = await remote.AcquireWorktreeAsync("Repo", 1, Ct);
+        var second = await remote.AcquireWorktreeAsync("Repo", 1, Ct);
+
+        Assert.NotNull(first);
+        Assert.Null(second);
+        Assert.False(await CanLockAsync(_home.Combine("Repo", "wt-0.lock")));
+        await first.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Lock_is_released_when_the_holder_process_dies()
     {
         var lease = await _remote.AcquireWorktreeAsync("Repo", 1, Ct);

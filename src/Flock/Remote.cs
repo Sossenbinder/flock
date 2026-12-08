@@ -355,6 +355,14 @@ public sealed class Remote
     // ---------------------------------------------------------------- worktree locks
 
     /// <summary>
+    /// util-linux <c>flock</c>, looked up on the system's default PATH (<c>command -p</c>), so a <c>flock</c> earlier on
+    /// the user's PATH (this tool, installed as a .NET global tool in ~/.dotnet/tools) cannot shadow it.
+    /// </summary>
+    private const string UtilLinuxFlock = """
+        if command -pv flock >/dev/null 2>&1; then __flock_util() { command -p flock "$@"; }; else __flock_util() { flock "$@"; }; fi
+        """;
+
+    /// <summary>
     /// Takes the first free worktree lock (<c>flock -n</c> on <c>wt-N.lock</c>) and holds it for as long as the
     /// returned lease lives: the lock is held by a remote bash that blocks reading its stdin, so it is released when
     /// the lease is disposed, when the connection drops, or when this process dies. Returns null if all
@@ -362,13 +370,13 @@ public sealed class Remote
     /// </summary>
     public async Task<WorktreeLease?> AcquireWorktreeAsync(string repo, int poolSize, CancellationToken ct)
     {
-        var script = NewScript().Var("REPO", repo).Var("POOL", poolSize.ToString()).Line("""
+        var script = NewScript().Var("REPO", repo).Var("POOL", poolSize.ToString()).Line(UtilLinuxFlock).Line("""
             BASE="$FLOCK_HOME/$REPO"
             mkdir -p "$BASE" || exit 1
             i=0
             while [ "$i" -lt "$POOL" ]; do
               exec 9>"$BASE/wt-$i.lock"
-              if flock -n 9; then
+              if __flock_util -n 9; then
                 echo "LOCKED $i"
                 read -r _ || true
                 exit 0

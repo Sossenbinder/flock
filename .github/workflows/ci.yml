@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build
+        run: dotnet build Flock.slnx -c Release
+      - name: Test
+        run: dotnet test --solution Flock.slnx -c Release --no-build
+      - name: Build sandbox AppHost
+        run: dotnet build sandbox/AppHost -c Release

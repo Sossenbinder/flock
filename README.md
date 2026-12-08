@@ -1,13 +1,21 @@
 # Flock
 
-Run a test shard plan across your own machines over SSH. Design: [docs/outline.md](docs/outline.md).
-Plan format: [docs/plan-schema.md](docs/plan-schema.md).
+Run a .NET test shard plan across your own machines over SSH. `flock test` snapshots your working tree (uncommitted
+changes included), pushes it with git to every host, builds there, hands shards out from one queue, longest first, and
+brings back one result table, the TRX files and per-class timings for the next plan. `flock ui` shows the run live.
+
+- Design: [docs/outline.md](docs/outline.md)
+- Plan format: [docs/plan-schema.md](docs/plan-schema.md)
+- Run events and the UI's API: [docs/events.md](docs/events.md)
 
 ## Install
+
+Needs the .NET 10 SDK (or runtime plus ASP.NET Core runtime 10 for the installed tool).
 
 ```sh
 dotnet pack src/Flock -c Release
 dotnet tool install --global --add-source artifacts/nupkg Flock.Cli   # command: flock
+dotnet tool update --global --add-source artifacts/nupkg Flock.Cli    # after pulling changes
 ```
 
 ## Hosts
@@ -28,6 +36,9 @@ dotnet tool install --global --add-source artifacts/nupkg Flock.Cli   # command:
   `DOTNET_ROOT` set to its directory and that directory first on `PATH`. `~/` means the host user's home.
 - SSH runs with `BatchMode=yes`: keys must work without prompts and host keys must already be in `known_hosts`.
 - Hosts need `bash`, `git`, `flock`/`setsid` (util-linux), `dotnet` and `docker`. Nothing else is installed.
+  This tool's `flock` command shares its name with util-linux `flock`; the host scripts always call the system one
+  (`command -p flock`), so installing the tool on a host is safe. In your own shell, whichever comes first on `PATH`
+  wins: `~/.dotnet/tools` is usually first.
 
 `--hosts-file <path>` uses another config.
 
@@ -81,9 +92,32 @@ tests (message and stack trace) of a failed shard on click. Event format and API
 - The hidden ref is deleted and the lock released in a `finally` block, also on cancel. A second Ctrl-C exits
   at once without that cleanup.
 
+## Known limits
+
+Found or confirmed in the sandbox (below):
+
+- A host that stops answering is noticed after about 60 to 75 s (SSH keep-alive plus the kill attempt).
+- A retry waits for a different host while one is in the run, even if that host is busy or about to be lost.
+- On a lost host, the job may keep running until it ends on its own, and `refs/flock/<runId>` stays behind in its
+  mirror; nothing prunes old refs or `~/.flock/runs/` yet. The worktree lock frees once that host's sshd notices the
+  dropped connection.
+- `dotnet build` leaves the C# compiler server (`VBCSCompiler`) running on each host; it exits by itself when idle.
+
 ## Development
 
 ```sh
 dotnet build Flock.slnx
 dotnet test --solution Flock.slnx   # xUnit v3 on Microsoft.Testing.Platform (see global.json)
+```
+
+### Sandbox: two SSH hosts on one machine
+
+[`sandbox/`](sandbox/README.md) is an Aspire AppHost that starts two SSH hosts and a client as containers on a private
+network, so the whole SSH path (probe, git push, locks, remote jobs, `scp`, kill, lost hosts) runs for real without
+a second machine. It needs Docker and the Aspire CLI (or `dotnet run`).
+
+```sh
+dotnet publish src/Flock -c Release -o sandbox/.out/flock
+aspire run --project sandbox/AppHost
+sandbox/fl test --plan plan.json     # live view: http://localhost:5190
 ```

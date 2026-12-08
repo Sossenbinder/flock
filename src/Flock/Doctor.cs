@@ -17,6 +17,7 @@ public static partial class Doctor
 {
     private const string CheckScript = """
         echo "git=$(git --version 2>/dev/null | awk '{print $3}')"
+        for t in flock setsid; do command -pv "$t" >/dev/null 2>&1 || command -v "$t" >/dev/null 2>&1 || echo "missing=$t"; done
         if command -v dotnet >/dev/null 2>&1; then
           echo "dotnet=$(cd "$HOME" && dotnet --version 2>/dev/null)"
           dotnet --list-sdks 2>/dev/null | while read -r v _; do echo "sdk=$v"; done
@@ -108,6 +109,11 @@ public static partial class Doctor
 
         var git = Get("git");
         if (git.Length == 0) { fail = true; notes.Add("git not found"); }
+        foreach (var tool in values.Where(p => p[0] == "missing").Select(p => p[1].Trim()))
+        {
+            fail = true;
+            notes.Add($"{tool} not found (util-linux)");
+        }
 
         var dotnet = Get("dotnet");
         if (dotnet.Length == 0)
