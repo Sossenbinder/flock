@@ -75,6 +75,9 @@ tests (message and stack trace) of a failed shard on click. Event format and API
 - Builds and shards run under `setsid` with a pidfile. Ctrl-C (or SIGTERM) and the 900 s shard timeout kill
   the whole process group (TERM, then KILL after 10 s); Testcontainers' Ryuk removes the containers.
 - A failed or timed-out shard is retried once, on another host while one is available.
+- A host that becomes unreachable mid-run (SSH fails before the job reports) leaves the run. Its shards go back to
+  the queue for the other hosts without using up their retry; flock still tries to kill the job on it in the
+  background before exiting. Detecting a silent drop takes about a minute (SSH keep-alive: 4 x 15 s).
 - The hidden ref is deleted and the lock released in a `finally` block, also on cancel. A second Ctrl-C exits
   at once without that cleanup.
 

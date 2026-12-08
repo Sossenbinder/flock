@@ -295,6 +295,59 @@ public sealed class SchedulerTests
     }
 
     [Fact]
+    public async Task Shard_lost_with_its_host_moves_to_another_host_without_using_up_its_retry()
+    {
+        var lost = new FakeHost("b") { Run = (_, _, _) => throw new HostLostException("lost the connection to b") };
+        var healthyRun = new Func<Shard, int, CancellationToken, Task<ShardExecution>>((_, attempt, _) => Task.FromResult(attempt == 2 ? Fail : Pass));
+        var observer = new RecordingObserver();
+        // b grabs the shard first: a is still preparing.
+        var slowA = new FakeHost("a")
+        {
+            Prepare = async ct => { await Task.Delay(100, ct); return true; },
+            Run = healthyRun,
+        };
+
+        var result = await new Scheduler([lost, slowA], observer: observer).RunAsync([S("x")], Ct);
+
+        Assert.Equal([("b", 1, AttemptOutcome.HostLost), ("a", 2, AttemptOutcome.Failed), ("a", 3, AttemptOutcome.Passed)],
+            result.Attempts.Select(a => (a.Host, a.Attempt, a.Outcome)));
+        Assert.True(result.AllPassed([S("x")]));
+        Assert.Contains("dropped b: lost the connection to b", observer.Calls);
+        Assert.Contains("finished x#1 HostLost retry", observer.Calls);
+    }
+
+    [Fact]
+    public async Task Lost_host_gets_no_new_work_and_reports_the_loss_once()
+    {
+        var lost = new FakeHost("b", slots: 2)
+        {
+            Run = async (_, _, ct) => { await Task.Delay(30, ct); throw new HostLostException("connection reset"); },
+        };
+        var healthy = new FakeHost("a") { Run = async (_, _, ct) => { await Task.Delay(10, ct); return Pass; } };
+        var observer = new RecordingObserver();
+        var shards = Enumerable.Range(0, 8).Select(i => S($"s{i}")).ToList();
+
+        var result = await new Scheduler([lost, healthy], observer: observer).RunAsync(shards, Ct);
+
+        Assert.True(result.AllPassed(shards));
+        Assert.InRange(lost.Started.Count, 1, 2); // only what its two slots held when the first loss showed
+        Assert.Equal(8, result.FinalAttempts(shards).Count(a => a.Host == "a"));
+        Assert.Single(observer.Calls, c => c.StartsWith("dropped b"));
+        Assert.Equal("connection reset", Assert.Single(result.Hosts, h => h.Name == "b").Error);
+    }
+
+    [Fact]
+    public async Task When_every_host_is_lost_the_shards_are_not_run_and_the_run_ends()
+    {
+        var only = new FakeHost("a") { Run = (_, _, _) => throw new HostLostException("gone") };
+
+        var result = await new Scheduler([only]).RunAsync([S("x"), S("y")], Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.False(result.AllPassed([S("x"), S("y")]));
+        Assert.Equal(["x", "y"], result.NotRun.Select(s => s.Id).Order());
+    }
+
+    [Fact]
     public async Task Executor_exception_counts_as_a_failed_attempt()
     {
         var a = new FakeHost("a") { Run = (_, attempt, _) => attempt == 1 ? throw new IOException("ssh died") : Task.FromResult(Pass) };

@@ -152,7 +152,7 @@ function totals(m) {
   return t;
 }
 
-const blockState = (a) => (a.retried ? "retried" : a.state);
+const blockState = (a) => (a.state === "hostLost" ? "lost" : a.retried ? "retried" : a.state);
 const clickable = (a) => a.end != null && ["failed", "timedOut", "retried"].includes(blockState(a));
 
 function runState(m) {
@@ -329,7 +329,7 @@ function blockLabel(a, now) {
   const dur = fmtDur((end - a.start) / 1000);
   if (a.state === "running") return `${dur} · attempt ${a.attempt}`;
   const counts = a.passed != null ? ` · ${a.passed}✓${a.failed ? ` ${a.failed}✗` : ""}` : "";
-  const what = blockState(a) === "retried" ? "failed, retried" : a.state === "timedOut" ? "timed out" : a.state;
+  const what = { retried: "failed, retried", timedOut: "timed out", lost: "host lost, queued again" }[blockState(a)] ?? a.state;
   return `${dur} · ${what}${counts}`;
 }
 
@@ -374,7 +374,7 @@ function renderTimeline(m, span, now) {
       <div class="axis"><div></div><div class="track">${tickHtml}</div></div>
       ${lanes}
     </div>
-    <div class="legend"><span><i class="build"></i>build</span><span><i class="running"></i>running</span><span><i class="passed"></i>passed</span><span><i class="failed"></i>failed / timed out</span><span><i class="retried"></i>failed, retried</span></div>`;
+    <div class="legend"><span><i class="build"></i>build</span><span><i class="running"></i>running</span><span><i class="passed"></i>passed</span><span><i class="failed"></i>failed / timed out</span><span><i class="retried"></i>failed, retried</span><span><i class="lost"></i>host lost</span></div>`;
 }
 
 function renderList(m, span, now) {
@@ -395,7 +395,7 @@ function renderList(m, span, now) {
       const tag = clickable(a) ? "button" : "div";
       const counts = a.passed != null ? `${a.passed} passed${a.failed ? ` · ${a.failed} failed` : ""}${a.skipped ? ` · ${a.skipped} skipped` : ""}` : "";
       items.push({ start: a.start, html: `<${tag} class="item" ${clickable(a) ? `data-shard="${esc(a.shard)}" data-attempt="${a.attempt}"` : ""}>
-        <span class="t"><span class="tag ${esc(cls)}">${esc(cls === "timedOut" ? "timed out" : cls)}</span>${esc(a.shard)}</span>
+        <span class="t"><span class="tag ${esc(cls)}">${esc({ timedOut: "timed out", lost: "host lost" }[cls] ?? cls)}</span>${esc(a.shard)}</span>
         <span class="d">${esc(fmtDur((end - a.start) / 1000))}</span>
         <span class="s">slot ${a.slot + 1}${a.attempt > 1 ? ` · attempt ${a.attempt}` : ""}${counts ? ` · ${esc(counts)}` : ""}${clickable(a) ? " · tap for failed tests" : ""}</span>
         ${bar(a.start, end, cls)}</${tag}>` });

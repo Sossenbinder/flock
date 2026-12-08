@@ -10,8 +10,12 @@ public sealed record ScriptResult(int ExitCode, string StdOut, string StdErr)
     public string ErrorText => string.IsNullOrWhiteSpace(StdErr) ? StdOut.Trim() : StdErr.Trim();
 }
 
-/// <summary>Result of a supervised job (build or shard). <see cref="OutputTail"/> is the end of its log on failure.</summary>
-public sealed record JobResult(int ExitCode, string OutputTail);
+/// <summary>
+/// Result of a supervised job (build or shard). <see cref="OutputTail"/> is the end of its log on failure.
+/// <see cref="HostLost"/>: the SSH connection failed (ssh exit 255) before the job reported, so the host is
+/// unreachable and the job's own outcome is unknown.
+/// </summary>
+public sealed record JobResult(int ExitCode, string OutputTail, bool HostLost = false);
 
 /// <summary>
 /// Runs commands on one host: <c>bash -s</c> locally, <c>ssh host bash -s</c> otherwise. Scripts go on stdin with
@@ -25,6 +29,7 @@ public sealed class Remote
     public const int DefaultConnectTimeoutSeconds = 10;
 
     private readonly string? _localFlockHome;
+    private readonly List<Task> _background = [];
 
     /// <param name="host">The host.</param>
     /// <param name="localFlockHome">
@@ -149,21 +154,46 @@ public sealed class Remote
         }
 
         var reported = result is null ? null : ParseJobExit(result.StdOut);
-        if (ct.IsCancellationRequested || reported is null)
+        // ssh exits 255 for its own errors (connection refused, timed out, keep-alive lost). Our supervisor always
+        // reports before exiting, so 255 without a report means the host, not the job, went away.
+        var hostLost = !Host.IsLocal && !ct.IsCancellationRequested && reported is null && result is { ExitCode: SshErrorExit };
+        if (hostLost)
+        {
+            // The job may still be running if the connection comes back; try to kill it, but in the background so
+            // the shard can move to another host now. Awaited by DrainBackgroundAsync before flock exits.
+            Track(KillJobAsync(runId, job));
+        }
+        else if (ct.IsCancellationRequested || reported is null)
         {
             // Either we are cancelling, or the supervisor died without reporting the job's exit (Ctrl-C reached the
-            // local ssh/bash before our token fired, or the connection dropped). In both cases the job may still be
-            // running on the host, so kill its process group through the pidfile.
+            // local ssh/bash before our token fired). The job may still be running, so kill its process group.
             await KillJobAsync(runId, job);
             killLocal.CancelAfter(TimeSpan.FromSeconds(5));
             try { await run; } catch { /* the local process was killed or failed; nothing left to do */ }
         }
 
         ct.ThrowIfCancellationRequested();
+        if (hostLost)
+            return new JobResult(SshErrorExit, $"lost the connection to {Name} (ssh exit 255) before the job reported\n{result!.StdErr.Trim()}".Trim(), HostLost: true);
         if (reported is null)
             return new JobResult(result!.ExitCode is 0 ? -1 : result.ExitCode,
                 $"job supervisor on {Name} exited with {result.ExitCode} without reporting the job's exit code; the job was killed\n{result.StdErr.Trim()}".Trim());
         return new JobResult(reported.Value, result!.StdErr.Trim());
+    }
+
+    private const int SshErrorExit = 255;
+
+    private void Track(Task task)
+    {
+        lock (_background)
+            _background.Add(task);
+    }
+
+    /// <summary>Waits for background clean-up (kills sent to an unreachable host). Each has its own timeout.</summary>
+    public Task DrainBackgroundAsync()
+    {
+        lock (_background)
+            return Task.WhenAll(_background.ToArray());
     }
 
     private const string JobExitSentinel = "__FLOCK_JOB_EXIT=";

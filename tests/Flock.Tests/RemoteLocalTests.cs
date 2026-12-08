@@ -209,6 +209,29 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.Equal($"fake-dotnet\n{fake.Path}", r.StdOut.Trim());
     }
 
+    [Fact]
+    public async Task Unreachable_ssh_host_reports_a_lost_host_not_a_failed_job()
+    {
+        // Port 9 (discard) on loopback is closed here: ssh fails to connect and exits 255.
+        var remote = new Remote(new HostConfig("gone", "ssh://nobody@127.0.0.1:9", 1));
+
+        var result = await remote.RunJobAsync("run1", "job", "work", ["true"], null, Ct).WaitAsync(TimeSpan.FromSeconds(30), Ct);
+
+        Assert.True(result.HostLost);
+        Assert.Equal(255, result.ExitCode);
+        Assert.Contains("lost the connection to gone", result.OutputTail);
+        await remote.DrainBackgroundAsync().WaitAsync(TimeSpan.FromSeconds(60), Ct); // the background kill gives up
+    }
+
+    [Fact]
+    public async Task Local_job_exiting_255_is_an_ordinary_failure()
+    {
+        var result = await _remote.RunJobAsync("run1", "rc255", "work", ["bash", "-c", "exit 255"], null, Ct);
+
+        Assert.False(result.HostLost);
+        Assert.Equal(255, result.ExitCode);
+    }
+
     private async Task<int> WaitForPidFileAsync(string runId, string job)
     {
         var path = _home.Combine("runs", runId, $"{job}.pid");

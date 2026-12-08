@@ -326,6 +326,7 @@ button { font: inherit; color: inherit; }
 .block.timedOut { background-image: repeating-linear-gradient(45deg, transparent 0 6px, color-mix(in srgb, var(--fail) 15%, transparent) 6px 12px); }
 .block.retried { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
 .block.cancelled { background: var(--panel-2); color: var(--muted); border-color: var(--border); }
+.block.lost { background: var(--panel-2); color: var(--muted); border: 1px dashed var(--faint); }
 button.block { cursor: pointer; }
 button.block:hover, button.block:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 
@@ -339,6 +340,7 @@ button.block:hover, button.block:focus-visible { outline: 2px solid currentColor
 .legend .passed { background: var(--pass-soft); border-color: var(--pass); }
 .legend .failed { background: var(--fail-soft); border-color: var(--fail); }
 .legend .retried { background: var(--warn-soft); border-color: var(--warn); }
+.legend .lost { background: var(--panel-2); border: 1px dashed var(--faint); }
 
 /* ------------------------------------------------------------ list view (narrow screens) */
 
@@ -379,7 +381,7 @@ button.item:hover { background: var(--panel-2); }
 .item .bar i.passed { background: var(--pass); }
 .item .bar i.failed, .item .bar i.timedOut { background: var(--fail); }
 .item .bar i.retried { background: var(--warn); }
-.item .bar i.cancelled { background: var(--faint); }
+.item .bar i.cancelled, .item .bar i.lost { background: var(--faint); }
 .tag { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 4px; background: var(--panel-2); color: var(--muted); }
 .tag.running { background: var(--accent-soft); color: var(--accent); }
 .tag.passed { background: var(--pass-soft); color: var(--pass); }

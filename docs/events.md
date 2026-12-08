@@ -23,7 +23,7 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `runStarted` | `runId`, `repo` (path), `repoName`, `commit` (snapshot SHA), `planFile`, `resultsDir`, `hosts` [`name`, `ssh`, `slots`], `shards` [`id`, `project`, `estimatedSeconds`] | after the snapshot |
 | `hostJoined` | `host`, `slots`, `reason` (load, for SSH hosts) | the host takes part |
 | `hostSkipped` | `host`, `reason` (`unreachable`, `busy (...)`) | the probe left it out |
-| `hostDropped` | `host`, `reason` | preparing it failed (no free worktree, push, checkout, build) |
+| `hostDropped` | `host`, `reason` | preparing it failed (no free worktree, push, checkout, build), or it became unreachable mid-run |
 | `buildStarted` | `host`, `project` | `dotnet build` of one project |
 | `buildFinished` | `host`, `project`, `durationSeconds` | |
 | `buildFailed` | `host`, `project`, `durationSeconds`, `exitCode`, `error` (log tail) | followed by `hostDropped` |
@@ -31,7 +31,8 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `shardStarted` | `shard`, `attempt`, `host`, `slot` (0-based) | |
 | `shardFinished` | `shard`, `attempt`, `host`, `slot`, `outcome` (`passed`/`failed`/`cancelled`), `passed`, `failed`, `skipped`, `durationSeconds`, `exitCode`, `trx`, `error` (output tail when not passed) | counts are absent when there is no TRX |
 | `shardTimedOut` | same as `shardFinished`, `outcome` `timedOut` | the 900 s shard timeout fired |
-| `shardRetried` | `shard`, `attempt` (the next one), `host` (where it failed) | followed by `shardQueued` |
+| `shardFinished` with `outcome` `hostLost` | `shard`, `attempt`, `host`, `error` | the SSH connection failed mid-attempt; the shard is queued again without using up its retry |
+| `shardRetried` | `shard`, `attempt` (the next one), `host` (where it failed or was lost) | followed by `shardQueued` |
 | `runFinished` | `outcome` (`passed`/`failed`/`cancelled`), `exitCode`, `durationSeconds`, `passed`, `failed`, `skipped` | always the last line |
 
 ## `flock ui` API

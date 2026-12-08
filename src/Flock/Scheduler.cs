@@ -33,7 +33,9 @@ public interface ISchedulerObserver
     void ShardQueued(Shard shard, int attempt) { }
     void ShardStarted(Shard shard, int attempt, string host, int slot) { }
 
-    /// <summary>An attempt ended. <paramref name="retry"/> says whether it is queued again.</summary>
+    /// <summary>
+    /// An attempt ended. <paramref name="retry"/> says whether it is queued again (after a failure or a lost host).
+    /// </summary>
     void ShardFinished(ShardAttempt attempt, int slot, bool retry) { }
 
     void HostPrepared(string host) { }
@@ -52,7 +54,13 @@ public enum AttemptOutcome
     Failed,
     TimedOut,
     Cancelled,
+
+    /// <summary>The host became unreachable mid-attempt. Says nothing about the tests, so it costs no retry.</summary>
+    HostLost,
 }
+
+/// <summary>Thrown by <see cref="IHostExecutor.RunShardAsync"/> when the host itself became unreachable.</summary>
+public sealed class HostLostException(string message) : Exception(message);
 
 public sealed record ShardAttempt(
     Shard Shard,
@@ -106,7 +114,9 @@ public sealed class Scheduler(
 
     private sealed class NullObserver : ISchedulerObserver;
 
-    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost);
+    /// <param name="Attempt">Attempt number, 1-based; unique per shard (TRX names and events use it).</param>
+    /// <param name="Failures">Failed or timed-out attempts so far. Attempts lost with their host do not count.</param>
+    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost, int Failures = 0);
 
     /// <summary>Plan order for the queue: estimatedSeconds descending, unknown estimates last, stable otherwise.</summary>
     public static IReadOnlyList<Shard> Order(IReadOnlyList<Shard> shards) =>
@@ -170,6 +180,9 @@ public sealed class Scheduler(
             report(new HostRunStatus(host.Name, true, null));
             _observer.HostPrepared(host.Name);
             await Task.WhenAll(Enumerable.Range(0, host.Slots).Select(slot => WorkerLoopAsync(host, slot, run, ct)));
+            lock (run.Gate)
+                if (run.Lost.TryGetValue(host.Name, out var lost))
+                    report(new HostRunStatus(host.Name, true, lost));
         }
         finally
         {
@@ -185,7 +198,7 @@ public sealed class Scheduler(
             Task changed;
             lock (run.Gate)
             {
-                if (ct.IsCancellationRequested)
+                if (ct.IsCancellationRequested || run.Lost.ContainsKey(host.Name))
                     return;
                 item = run.TakeFor(host.Name);
                 if (item is null && run.Pending.Count == 0 && run.InFlight == 0)
@@ -214,25 +227,50 @@ public sealed class Scheduler(
                 attempt = new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Failed, TimeSpan.Zero, null, null, ex.ToString());
             }
 
-            var retry = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut
-                        && item.Attempt < _options.MaxAttempts && !ct.IsCancellationRequested;
-            // Before the retry becomes visible, so its "started" can never precede this attempt's "finished".
+            var hostLost = attempt.Outcome == AttemptOutcome.HostLost;
+            var failed = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut;
+            var retry = !ct.IsCancellationRequested && (hostLost || (failed && item.Failures + 1 < _options.MaxAttempts));
+            var next = new WorkItem(item.Shard, item.Attempt + 1, host.Name, item.Failures + (failed ? 1 : 0));
+
+            var firstLoss = false;
+            if (hostLost)
+            {
+                // Stop giving this host work at once; its other slots finish (or lose) what they hold and stop.
+                lock (run.Gate)
+                {
+                    firstLoss = run.Lost.TryAdd(host.Name, FirstLine(attempt.Output));
+                    run.Alive.Remove(host.Name);
+                }
+            }
+
+            // Observer first, before the retry becomes visible, so its "started" can never precede this "finished".
             _observer.ShardFinished(attempt, slot, retry);
+            if (firstLoss)
+                _observer.HostDropped(host.Name, FirstLine(attempt.Output));
             if (retry)
-                _observer.ShardQueued(item.Shard, item.Attempt + 1);
+                _observer.ShardQueued(item.Shard, next.Attempt);
 
             lock (run.Gate)
             {
                 run.Attempts.Add(attempt);
                 run.InFlight--;
                 if (retry)
-                    run.Pending.Insert(0, new WorkItem(item.Shard, item.Attempt + 1, host.Name));
+                    run.Pending.Insert(0, next);
                 run.Pulse();
             }
 
             _log($"[{host.Name}] {item.Shard.Id} {Describe(attempt)}");
+            if (hostLost)
+            {
+                if (firstLoss)
+                    _log($"[{host.Name}] dropped: unreachable; its shards go to the other hosts");
+                return;
+            }
         }
     }
+
+    private static string FirstLine(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? "unreachable" : text.Trim().Split('\n')[0].Trim();
 
     private async Task<ShardAttempt> RunAttemptAsync(IHostExecutor host, WorkItem item, CancellationToken ct)
     {
@@ -248,6 +286,10 @@ public sealed class Scheduler(
                 return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Cancelled, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output);
             return new ShardAttempt(item.Shard, host.Name, item.Attempt,
                 r.Succeeded ? AttemptOutcome.Passed : AttemptOutcome.Failed, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output);
+        }
+        catch (HostLostException ex) when (!ct.IsCancellationRequested)
+        {
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.HostLost, sw.Elapsed, null, null, ex.Message);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
@@ -267,6 +309,7 @@ public sealed class Scheduler(
         AttemptOutcome.Passed => $"passed ({a.Duration.TotalSeconds:0} s)",
         AttemptOutcome.Failed => $"failed ({a.Duration.TotalSeconds:0} s{(a.ExitCode is { } c ? $", exit {c}" : "")})",
         AttemptOutcome.TimedOut => $"timed out ({a.Duration.TotalSeconds:0} s)",
+        AttemptOutcome.HostLost => $"lost its host after {a.Duration.TotalSeconds:0} s; queued again",
         _ => "cancelled",
     };
 
@@ -284,6 +327,9 @@ public sealed class Scheduler(
         public List<WorkItem> Pending { get; }
         public List<ShardAttempt> Attempts { get; } = [];
         public HashSet<string> Alive { get; }
+
+        /// <summary>Hosts that became unreachable mid-run, with the reason.</summary>
+        public Dictionary<string, string> Lost { get; } = new(StringComparer.Ordinal);
         public int InFlight { get; set; }
 
         /// <summary>Completes on the next state change. Read under <see cref="Gate"/>.</summary>

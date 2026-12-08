@@ -114,6 +114,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         var (command, files) = ShardCommand(shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings);
 
         var result = await remote.RunJobAsync(run.RunId, job, WorkDir, command, files, ct);
+        if (result.HostLost)
+            throw new HostLostException(result.OutputTail);
 
         var localTrx = Path.Combine(run.LocalRunDir, Name, trx);
         var fetched = await remote.FetchAsync(run.RunId, trx, localTrx, ct);
@@ -150,6 +152,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         try
         {
+            await remote.DrainBackgroundAsync();
             if (_refPushed)
             {
                 _refPushed = false;
@@ -208,6 +211,7 @@ public sealed class RunRecorder(RunEventLog events) : ISchedulerObserver
                 AttemptOutcome.Passed => "passed",
                 AttemptOutcome.Failed => "failed",
                 AttemptOutcome.TimedOut => "timedOut",
+                AttemptOutcome.HostLost => "hostLost",
                 _ => "cancelled",
             },
             Passed = report?.Passed,
@@ -387,7 +391,7 @@ public static class TestCommand
             }
 
             foreach (var h in schedule.Hosts)
-                hostSummaries.Add(new HostSummary(h.Name, h.Prepared ? "ran" : "dropped", h.Error));
+                hostSummaries.Add(new HostSummary(h.Name, !h.Prepared ? "dropped" : h.Error is null ? "ran" : "lost", h.Error));
             if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
                 Log("every host failed to prepare");
 
