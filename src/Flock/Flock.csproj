@@ -9,7 +9,7 @@
 
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>flock</ToolCommandName>
-    <PackageId>Flock</PackageId>
+    <PackageId>Flock.Cli</PackageId>
     <Version>0.1.0</Version>
     <Description>Run a test shard plan across your own machines over SSH.</Description>
     <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/nupkg</PackageOutputPath>

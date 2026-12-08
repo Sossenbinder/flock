@@ -7,7 +7,7 @@ Plan format: [docs/plan-schema.md](docs/plan-schema.md).
 
 ```sh
 dotnet pack src/Flock -c Release
-dotnet tool install --global --add-source artifacts/nupkg Flock
+dotnet tool install --global --add-source artifacts/nupkg Flock.Cli   # command: flock
 ```
 
 ## Hosts
