@@ -1,0 +1,508 @@
+// flock live run view. Plain JS, no build step: events from /api/runs/{id}/stream are folded into a model and the
+// selected run is re-rendered from it (on every event batch and once a second while it runs).
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const narrow = window.matchMedia("(max-width: 760px)");
+
+const state = {
+  runs: { active: [], recent: [] },
+  selected: null,      // run id
+  follow: true,        // on "/": jump to the newest active run
+  model: null,
+  source: null,
+  renderQueued: false,
+};
+
+// ------------------------------------------------------------------ formatting
+
+function fmtDur(sec) {
+  if (sec == null || !isFinite(sec)) return "";
+  sec = Math.max(0, sec);
+  if (sec < 60) return `${Math.floor(sec)}s`;
+  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const mm = String(m).padStart(h ? 2 : 1, "0"), ss = String(s).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function fmtTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function fmtAgo(ts) {
+  const d = (Date.now() - Date.parse(ts)) / 1000;
+  if (d < 60) return "just now";
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// ------------------------------------------------------------------ model
+
+function newModel(id) {
+  return {
+    id, info: null, start: null, end: null, finished: null,
+    hosts: new Map(),     // name -> { name, ssh, slots, status, reason, builds: [] }
+    shards: new Map(),    // id -> { id, project, estimatedSeconds }
+    attempts: new Map(),  // "shard#n" -> { shard, attempt, host, slot, start, end, state, retried, ... }
+    queue: new Map(),     // "shard#n" -> { shard, attempt }
+  };
+}
+
+const key = (shard, attempt) => `${shard}#${attempt}`;
+
+function host(m, name) {
+  let h = m.hosts.get(name);
+  if (!h) m.hosts.set(name, h = { name, slots: 1, status: "pending", builds: [] });
+  return h;
+}
+
+function apply(m, e) {
+  const t = Date.parse(e.ts);
+  switch (e.type) {
+    case "runStarted":
+      m.info = e;
+      m.start = t;
+      for (const h of e.hosts || []) Object.assign(host(m, h.name), { ssh: h.ssh, slots: h.slots });
+      for (const s of e.shards || []) m.shards.set(s.id, s);
+      break;
+    case "hostJoined":
+      Object.assign(host(m, e.host), { status: "joined", slots: e.slots ?? host(m, e.host).slots, reason: e.reason });
+      break;
+    case "hostSkipped":
+      Object.assign(host(m, e.host), { status: "skipped", reason: e.reason });
+      break;
+    case "hostDropped": {
+      const h = host(m, e.host);
+      Object.assign(h, { status: "dropped", reason: e.reason });
+      for (const b of h.builds) if (b.end == null) { b.end = t; b.state = "failed"; }
+      break;
+    }
+    case "buildStarted":
+      host(m, e.host).builds.push({ project: e.project, start: t, end: null, state: "running" });
+      break;
+    case "buildFinished":
+    case "buildFailed": {
+      const b = host(m, e.host).builds.findLast((x) => x.project === e.project && x.end == null);
+      if (b) Object.assign(b, { end: t, state: e.type === "buildFinished" ? "passed" : "failed", error: e.error });
+      break;
+    }
+    case "shardQueued":
+      m.queue.set(key(e.shard, e.attempt), { shard: e.shard, attempt: e.attempt });
+      break;
+    case "shardStarted":
+      m.queue.delete(key(e.shard, e.attempt));
+      m.attempts.set(key(e.shard, e.attempt), { shard: e.shard, attempt: e.attempt, host: e.host, slot: e.slot ?? 0, start: t, end: null, state: "running" });
+      break;
+    case "shardFinished":
+    case "shardTimedOut": {
+      const a = m.attempts.get(key(e.shard, e.attempt))
+        ?? { shard: e.shard, attempt: e.attempt, host: e.host, slot: e.slot ?? 0, start: t - (e.durationSeconds || 0) * 1000 };
+      Object.assign(a, {
+        end: t, state: e.outcome || (e.type === "shardTimedOut" ? "timedOut" : "failed"),
+        passed: e.passed, failed: e.failed, skipped: e.skipped, duration: e.durationSeconds, exitCode: e.exitCode, error: e.error,
+      });
+      m.attempts.set(key(e.shard, e.attempt), a);
+      break;
+    }
+    case "shardRetried": {
+      const prev = m.attempts.get(key(e.shard, e.attempt - 1));
+      if (prev) prev.retried = true;
+      break;
+    }
+    case "runFinished":
+      m.finished = e;
+      m.end = t;
+      m.queue.clear();
+      for (const a of m.attempts.values()) if (a.end == null) { a.end = t; a.state = "cancelled"; }
+      break;
+  }
+}
+
+/** Latest attempt per shard: the one that decides the shard's result. */
+function finalAttempts(m) {
+  const last = new Map();
+  for (const a of m.attempts.values()) {
+    const cur = last.get(a.shard);
+    if (!cur || a.attempt > cur.attempt) last.set(a.shard, a);
+  }
+  return last;
+}
+
+function totals(m) {
+  const t = { passed: 0, failed: 0, skipped: 0, shardsPassed: 0, shardsFailed: 0, shardsRunning: 0 };
+  for (const a of finalAttempts(m).values()) {
+    if (a.state === "running") { t.shardsRunning++; continue; }
+    t.passed += a.passed || 0;
+    t.failed += a.failed || 0;
+    t.skipped += a.skipped || 0;
+    if (a.retried) continue; // its retry is queued; not decided yet
+    if (a.state === "passed") t.shardsPassed++; else t.shardsFailed++;
+  }
+  return t;
+}
+
+const blockState = (a) => (a.retried ? "retried" : a.state);
+const clickable = (a) => a.end != null && ["failed", "timedOut", "retried"].includes(blockState(a));
+
+function runState(m) {
+  if (m.finished) return m.finished.outcome || "failed";
+  const listed = [...state.runs.active, ...state.runs.recent].find((r) => r.runId === m.id);
+  return listed?.state ?? "running";
+}
+
+// ------------------------------------------------------------------ run list
+
+async function loadRuns() {
+  try {
+    const r = await fetch("/api/runs");
+    if (!r.ok) return;
+    state.runs = await r.json();
+  } catch {
+    return;
+  }
+  if (state.follow) {
+    const want = state.runs.active[0]?.runId ?? (state.selected ? null : state.runs.recent[0]?.runId);
+    if (want && want !== state.selected) select(want, { push: false, keepFollow: true });
+  }
+  renderRunList();
+}
+
+function renderRunList() {
+  const item = (listed) => {
+    const r = withLiveCounts(listed);
+    const done = r.shardsPassed + r.shardsFailed;
+    const sub = r.state === "running"
+      ? `${done}/${r.shardsTotal} shards done${r.shardsRunning ? ` · ${r.shardsRunning} running` : ""}`
+      : `${r.shardsPassed}/${r.shardsTotal} shards passed${r.shardsFailed ? ` · ${r.shardsFailed} failed` : ""}`;
+    return `<button class="run-item" data-run="${esc(r.runId)}" aria-current="${r.runId === state.selected}">
+      <span class="dot ${esc(r.state)}" title="${esc(r.state)}"></span>
+      <span class="title">${esc(r.repoName)} <span class="mono faint">${esc((r.commit || "").slice(0, 7))}</span></span>
+      <span class="when">${r.state === "running" ? "running" : esc(fmtAgo(r.startedAt))}</span>
+      <span class="sub">${esc(sub)}</span>
+    </button>`;
+  };
+  const { active, recent } = state.runs;
+  $("run-list").innerHTML =
+    `<h2>Active</h2>${active.length ? active.map(item).join("") : `<div class="empty">No run in progress</div>`}` +
+    `<h2>Recent</h2>${recent.length ? recent.map(item).join("") : `<div class="empty">No finished runs yet</div>`}`;
+}
+
+/** The open run's list entry follows its event stream instead of the 3-second list poll. */
+function withLiveCounts(r) {
+  const m = state.model;
+  if (!m?.info || r.runId !== m.id) return r;
+  const t = totals(m);
+  return { ...r, state: runState(m), shardsPassed: t.shardsPassed, shardsFailed: t.shardsFailed, shardsRunning: t.shardsRunning };
+}
+
+// ------------------------------------------------------------------ selection and streaming
+
+function select(id, { push = true, keepFollow = false } = {}) {
+  if (!keepFollow) state.follow = false;
+  if (push) history.pushState({ id }, "", `/runs/${encodeURIComponent(id)}`);
+  if (document.body.classList.contains("show-runs")) showRuns(false);
+  if (id === state.selected && state.model) return;
+  state.selected = id;
+  closeDrawer();
+  state.source?.close();
+  state.model = newModel(id);
+  render();
+  renderRunList();
+
+  const src = new EventSource(`/api/runs/${encodeURIComponent(id)}/stream`);
+  state.source = src;
+  const model = state.model;
+  src.onmessage = (msg) => {
+    try { apply(model, JSON.parse(msg.data)); } catch { return; }
+    scheduleRender();
+  };
+  src.addEventListener("end", () => {
+    src.close();
+    if (model.finished) loadRuns();
+    scheduleRender();
+  });
+  src.onerror = () => {
+    if (src.readyState === EventSource.CLOSED) scheduleRender();
+  };
+}
+
+function scheduleRender() {
+  if (state.renderQueued) return;
+  state.renderQueued = true;
+  requestAnimationFrame(() => { state.renderQueued = false; render(); });
+}
+
+// ------------------------------------------------------------------ run view
+
+function render() {
+  const m = state.model;
+  const root = $("run");
+  if (!m) {
+    root.innerHTML = `<div class="placeholder">No runs yet. Start one with <span class="mono">flock test --plan plan.json</span>.</div>`;
+    $("topbar-title").textContent = "flock";
+    return;
+  }
+  if (!m.info) {
+    root.innerHTML = `<div class="placeholder">Loading run <span class="mono">${esc(m.id)}</span>…</div>`;
+    return;
+  }
+
+  const now = Date.now();
+  const st = runState(m);
+  const live = st === "running";
+  const end = m.end ?? (live ? now : lastActivity(m));
+  const elapsed = (end - m.start) / 1000;
+  const t = totals(m);
+  const total = m.shards.size;
+  $("topbar-title").textContent = `${m.info.repoName} · ${m.info.commit.slice(0, 7)}`;
+  document.title = `${live ? "▶ " : ""}${m.info.repoName} ${m.info.commit.slice(0, 7)} · flock`;
+
+  const pct = (n) => (total ? (100 * n) / total : 0);
+  const header = `
+    <header class="run-head">
+      <div class="run-title">
+        <h1>${esc(m.info.repoName)}</h1>
+        <span class="mono muted" title="${esc(m.info.commit)}">${esc(m.info.commit.slice(0, 7))}</span>
+        <span class="badge ${esc(st)}">${live ? `<span class="dot running"></span>` : ""}${esc(st)}</span>
+      </div>
+      <div class="run-meta">
+        <span title="repository">${esc(m.info.repo)}</span>
+        <span>started ${esc(fmtTime(m.start))}</span>
+        <span class="mono">${esc(m.id)}</span>
+      </div>
+      <div class="stats">
+        <div class="stat"><div class="label">Elapsed</div><div class="value">${esc(fmtClock(elapsed))}</div></div>
+        <div class="stat"><div class="label">Shards</div>
+          <div class="value">${t.shardsPassed + t.shardsFailed}<small> / ${total} done</small></div>
+          <div class="progress" aria-hidden="true"><i class="p" style="width:${pct(t.shardsPassed)}%"></i><i class="f" style="width:${pct(t.shardsFailed)}%"></i><i class="r" style="width:${pct(t.shardsRunning)}%"></i></div>
+        </div>
+        <div class="stat"><div class="label">Passed</div><div class="value pass">${t.passed}</div></div>
+        <div class="stat"><div class="label">Failed</div><div class="value ${t.failed ? "fail" : ""}">${t.failed}${t.skipped ? `<small> · ${t.skipped} skipped</small>` : ""}</div></div>
+      </div>
+    </header>`;
+
+  const queued = [...m.queue.values()];
+  const queue = queued.length
+    ? `<div class="section-title">Queued <span>${queued.length}</span></div>
+       <div class="queue">${queued.map((q) => `<span class="chip ${q.attempt > 1 ? "retry" : ""}" title="${esc(q.shard)}">${esc(q.shard)}${q.attempt > 1 ? ` · attempt ${q.attempt}` : ""}</span>`).join("")}</div>`
+    : "";
+
+  const span = Math.max(elapsed, 10);
+  const lanes = narrow.matches ? renderList(m, span, now) : renderTimeline(m, span, now);
+
+  renderRunList();
+  root.innerHTML = header + queue +
+    `<div class="section-title">Hosts <span>${plural([...m.hosts.values()].filter((h) => h.status === "joined").length, "host")} in use</span></div>` +
+    lanes;
+}
+
+function lastActivity(m) {
+  let t = m.start;
+  for (const a of m.attempts.values()) t = Math.max(t, a.end ?? a.start);
+  for (const h of m.hosts.values()) for (const b of h.builds) t = Math.max(t, b.end ?? b.start);
+  return t;
+}
+
+function hostAttempts(m, name) {
+  return [...m.attempts.values()].filter((a) => a.host === name).sort((a, b) => a.start - b.start);
+}
+
+function hostDetail(h) {
+  if (h.status === "joined") return [h.ssh || "this machine", plural(h.slots, "slot")].join(" · ");
+  if (h.status === "pending") return "probing…";
+  return `${h.status}${h.reason ? `: ${h.reason.split("\n")[0]}` : ""}`;
+}
+
+function blockLabel(a, now) {
+  const end = a.end ?? now;
+  const dur = fmtDur((end - a.start) / 1000);
+  if (a.state === "running") return `${dur} · attempt ${a.attempt}`;
+  const counts = a.passed != null ? ` · ${a.passed}✓${a.failed ? ` ${a.failed}✗` : ""}` : "";
+  const what = blockState(a) === "retried" ? "failed, retried" : a.state === "timedOut" ? "timed out" : a.state;
+  return `${dur} · ${what}${counts}`;
+}
+
+function renderTimeline(m, span, now) {
+  const x = (ts) => `${Math.max(0, Math.min(100, (100 * (ts - m.start)) / 1000 / span))}%`;
+  const w = (a, b) => `${Math.max(0.4, (100 * (b - a)) / 1000 / span)}%`;
+  const ticks = tickValues(span);
+  const tickHtml = ticks.map((s) => `<span class="tick" style="left:${(100 * s) / span}%">${esc(fmtClock(s))}</span>`).join("");
+  const gridHtml = `<div class="grid">${ticks.map((s) => `<i style="left:${(100 * s) / span}%"></i>`).join("")}</div>`;
+
+  const lanes = [...m.hosts.values()].map((h) => {
+    const head = `<div class="lane-head"><div class="name"><span class="dot ${h.status === "joined" ? "passed" : h.status === "pending" ? "" : "failed"}"></span>${esc(h.name)}</div>
+      <div class="detail" title="${esc(h.reason || "")}">${esc(hostDetail(h))}</div></div>`;
+    if (h.status === "skipped" || (h.status === "pending" && !h.builds.length)) {
+      return `<div class="lane off">${head}<div class="lane-body">${gridHtml}<div class="lane-note">${esc(h.status === "skipped" ? "not used in this run" : "waiting…")}</div></div></div>`;
+    }
+    const rows = Array.from({ length: Math.max(1, h.slots) }, () => []);
+    // Builds occupy the whole host: draw them in every slot row.
+    for (const b of h.builds) {
+      const end = b.end ?? now;
+      const label = `${b.state === "running" ? "building" : b.state === "failed" ? "build failed" : "build"} · ${fmtDur((end - b.start) / 1000)}`;
+      const html = (row) => `<div class="block build ${esc(b.state)}" style="left:${x(b.start)};width:${w(b.start, end)}" title="${esc(`build ${b.project}\n${label}`)}">
+        ${row === 0 ? `<span class="t">${esc(projectName(b.project))}</span><span class="s">${esc(label)}</span>` : ""}</div>`;
+      rows.forEach((r, i) => r.push(html(i)));
+    }
+    for (const a of hostAttempts(m, h.name)) {
+      const end = a.end ?? now;
+      const cls = blockState(a);
+      const tag = clickable(a) ? "button" : "div";
+      const label = blockLabel(a, now);
+      const title = `${a.shard} (attempt ${a.attempt})\n${label}${clickable(a) ? "\nclick for failed tests" : ""}`;
+      const row = rows[Math.min(a.slot, rows.length - 1)];
+      row.push(`<${tag} class="block ${esc(cls)}" style="left:${x(a.start)};width:${w(a.start, end)}" title="${esc(title)}"
+        ${clickable(a) ? `data-shard="${esc(a.shard)}" data-attempt="${a.attempt}" aria-label="${esc(`${a.shard}, ${label}. Show failed tests`)}"` : ""}>
+        <span class="t">${esc(blockName(m, a.shard))}</span><span class="s">${esc(label)}</span></${tag}>`);
+    }
+    const note = h.status === "dropped" ? `<div class="lane-note">${esc(h.reason?.split("\n")[0] || "dropped")}</div>` : "";
+    return `<div class="lane ${h.status === "dropped" ? "off" : ""}">${head}<div class="lane-body">${gridHtml}${rows.map((r) => `<div class="row">${r.join("")}</div>`).join("")}${note}</div></div>`;
+  }).join("");
+
+  return `<div class="timeline" role="figure" aria-label="Shards per host over time">
+      <div class="axis"><div></div><div class="track">${tickHtml}</div></div>
+      ${lanes}
+    </div>
+    <div class="legend"><span><i class="build"></i>build</span><span><i class="running"></i>running</span><span><i class="passed"></i>passed</span><span><i class="failed"></i>failed / timed out</span><span><i class="retried"></i>failed, retried</span></div>`;
+}
+
+function renderList(m, span, now) {
+  const bar = (start, end, cls) =>
+    `<div class="bar"><i class="${esc(cls)}" style="left:${(100 * (start - m.start)) / 1000 / span}%;width:${Math.max(0.5, (100 * (end - start)) / 1000 / span)}%"></i></div>`;
+
+  return `<div class="lane-list">${[...m.hosts.values()].map((h) => {
+    const items = [];
+    for (const b of h.builds) {
+      const end = b.end ?? now;
+      items.push({ start: b.start, html: `<div class="item">
+        <span class="t"><span class="tag ${esc(b.state === "passed" ? "" : b.state)}">build</span>${esc(projectName(b.project))}</span>
+        <span class="d">${esc(fmtDur((end - b.start) / 1000))}</span>${bar(b.start, end, b.state === "passed" ? "build" : b.state)}</div>` });
+    }
+    for (const a of hostAttempts(m, h.name)) {
+      const end = a.end ?? now;
+      const cls = blockState(a);
+      const tag = clickable(a) ? "button" : "div";
+      const counts = a.passed != null ? `${a.passed} passed${a.failed ? ` · ${a.failed} failed` : ""}${a.skipped ? ` · ${a.skipped} skipped` : ""}` : "";
+      items.push({ start: a.start, html: `<${tag} class="item" ${clickable(a) ? `data-shard="${esc(a.shard)}" data-attempt="${a.attempt}"` : ""}>
+        <span class="t"><span class="tag ${esc(cls)}">${esc(cls === "timedOut" ? "timed out" : cls)}</span>${esc(a.shard)}</span>
+        <span class="d">${esc(fmtDur((end - a.start) / 1000))}</span>
+        <span class="s">slot ${a.slot + 1}${a.attempt > 1 ? ` · attempt ${a.attempt}` : ""}${counts ? ` · ${esc(counts)}` : ""}${clickable(a) ? " · tap for failed tests" : ""}</span>
+        ${bar(a.start, end, cls)}</${tag}>` });
+    }
+    items.sort((p, q) => p.start - q.start);
+    const body = items.length ? items.map((i) => i.html).join("")
+      : `<div class="lane-note">${esc(h.status === "skipped" ? "not used in this run" : h.status === "dropped" ? (h.reason?.split("\n")[0] || "dropped") : "waiting…")}</div>`;
+    return `<section class="host-card"><div class="lane-head"><span class="name">${esc(h.name)}</span><span class="detail">${esc(hostDetail(h))}</span></div>${body}</section>`;
+  }).join("")}</div>`;
+}
+
+/**
+ * Timeline label for a shard: "Leagues.Module.Profiles.Tests-shard-2" becomes "Profiles.Tests-shard-2" so the part
+ * that tells shards apart survives a narrow block. The full id stays in the tooltip.
+ */
+function blockName(m, id) {
+  const stem = projectName(m.shards.get(id)?.project);
+  if (!stem || !id.startsWith(stem + "-")) return id;
+  return `${stem.split(".").slice(-2).join(".")}${id.slice(stem.length)}`;
+}
+
+function projectName(path) {
+  return (path || "").split("/").pop().replace(/\.csproj$/, "");
+}
+
+function tickValues(span) {
+  const steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
+  const step = steps.find((s) => span / s <= 8) ?? 7200;
+  const out = [];
+  for (let s = 0; s <= span; s += step) out.push(s);
+  return out;
+}
+
+// ------------------------------------------------------------------ failures drawer
+
+async function openFailures(shard, attempt) {
+  const m = state.model;
+  const a = m?.attempts.get(key(shard, attempt));
+  $("drawer-title").innerHTML = `<h2>${esc(shard)}</h2><div class="sub">attempt ${attempt}${a ? ` on ${esc(a.host)} · ${esc(blockLabel(a, Date.now()))}` : ""}</div>`;
+  $("drawer-body").innerHTML = `<div class="placeholder">Loading failed tests…</div>`;
+  $("drawer").hidden = false;
+  $("scrim").hidden = false;
+  $("drawer-close").focus();
+
+  let data;
+  try {
+    const r = await fetch(`/api/runs/${encodeURIComponent(m.id)}/shards/${encodeURIComponent(shard)}/failures?attempt=${attempt}`);
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || r.statusText);
+  } catch (err) {
+    $("drawer-body").innerHTML = `<div class="placeholder">Could not load failures: ${esc(err.message)}</div>`;
+    return;
+  }
+
+  const tests = data.tests || [];
+  let html = tests.length
+    ? tests.map((t) => `<article class="failure">
+        <h3>${esc(t.name)}</h3>
+        ${t.className ? `<div class="cls">${esc(t.className)} · ${esc(t.outcome)}${t.durationSeconds ? ` · ${esc(fmtDur(t.durationSeconds))}` : ""}</div>` : ""}
+        ${t.message ? `<pre>${esc(t.message)}</pre>` : ""}
+        ${t.stackTrace ? `<details open><summary>Stack trace</summary><pre>${esc(t.stackTrace)}</pre></details>` : ""}
+      </article>`).join("")
+    : `<p class="muted">No failed tests in the TRX${data.trxError ? ` (${esc(data.trxError)})` : ""}. Exit code ${esc(data.exitCode ?? "?")}.</p>`;
+  if (data.error && (!tests.length || data.outcome === "timedOut"))
+    html += `<details ${tests.length ? "" : "open"}><summary>Output tail</summary><pre>${esc(data.error)}</pre></details>`;
+  if (data.trx) html += `<p class="faint mono" style="font-size:12px;margin-top:14px">${esc(data.trx)}</p>`;
+  $("drawer-body").innerHTML = html;
+}
+
+function closeDrawer() {
+  $("drawer").hidden = true;
+  $("scrim").hidden = true;
+}
+
+// ------------------------------------------------------------------ wiring
+
+document.addEventListener("click", (ev) => {
+  const runBtn = ev.target.closest("[data-run]");
+  if (runBtn) return select(runBtn.dataset.run);
+  const shardBtn = ev.target.closest("[data-shard]");
+  if (shardBtn) return openFailures(shardBtn.dataset.shard, Number(shardBtn.dataset.attempt));
+});
+$("drawer-close").addEventListener("click", closeDrawer);
+$("scrim").addEventListener("click", () => { closeDrawer(); showRuns(false); });
+$("open-runs").addEventListener("click", () => showRuns(true));
+$("close-runs").addEventListener("click", () => showRuns(false));
+
+function showRuns(on) {
+  document.body.classList.toggle("show-runs", on);
+  $("scrim").hidden = !on && $("drawer").hidden;
+}
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeDrawer(); });
+narrow.addEventListener("change", render);
+window.addEventListener("popstate", () => routeFromUrl());
+
+function routeFromUrl() {
+  const match = location.pathname.match(/^\/runs\/([^/]+)$/);
+  if (match) {
+    state.follow = false;
+    select(decodeURIComponent(match[1]), { push: false });
+  } else {
+    state.follow = true;
+  }
+}
+
+routeFromUrl();
+render();
+loadRuns();
+setInterval(loadRuns, 3000);
+setInterval(() => { if (state.model && runState(state.model) === "running") scheduleRender(); }, 1000);

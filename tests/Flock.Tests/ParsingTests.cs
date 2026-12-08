@@ -236,6 +236,37 @@ public sealed class TrxTests
     }
 
     [Fact]
+    public void Failures_carry_message_and_stack_trace()
+    {
+        var failure = Assert.Single(Trx.Load(TestPaths.TestData("sample.trx")).Failures);
+
+        Assert.Equal("Assert.Equal() Failure: Values differ\nExpected: 400\nActual:   500", failure.Message);
+        Assert.Equal("   at Cloud.Tests.Media.UploadTests.Rejects_empty_file() in /src/UploadTests.cs:line 42", failure.StackTrace);
+        Assert.All(Trx.Load(TestPaths.TestData("sample.trx")).Tests.Where(t => t.Outcome == "Passed"), t => Assert.Null(t.StackTrace));
+    }
+
+    [Fact]
+    public void Failure_without_error_info_and_errored_outcomes_are_still_reported()
+    {
+        const string xml = """
+            <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+              <Results>
+                <UnitTestResult testId="t1" testName="Ns.C.Crashes" duration="00:00:01" outcome="Error" />
+                <UnitTestResult testId="t2" testName="Ns.C.Times_out" duration="00:00:05" outcome="Timeout">
+                  <Output><ErrorInfo><Message>Test exceeded 5s</Message><StackTrace>  </StackTrace></ErrorInfo></Output>
+                </UnitTestResult>
+              </Results>
+            </TestRun>
+            """;
+
+        var failures = Trx.Parse(xml).Failures.ToList();
+
+        Assert.Equal(["Ns.C.Crashes", "Ns.C.Times_out"], failures.Select(f => f.Name));
+        Assert.Equal((null, null), (failures[0].Message, failures[0].StackTrace));
+        Assert.Equal(("Test exceeded 5s", null), (failures[1].Message, failures[1].StackTrace));
+    }
+
+    [Fact]
     public void Counts_leaf_results_of_data_driven_tests_and_strips_assembly_qualified_class_names()
     {
         const string xml = """

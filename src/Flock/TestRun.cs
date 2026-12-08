@@ -9,7 +9,8 @@ public sealed record TestRunOptions(
     IReadOnlyList<string>? Hosts,
     bool IncludeBusy,
     string? HostsConfigPath = null,
-    string? LocalFlockHome = null);
+    string? LocalFlockHome = null,
+    string? StateDir = null);
 
 /// <summary>Everything a host needs to know about the current run.</summary>
 public sealed record RunContext(
@@ -29,7 +30,8 @@ public static class ExitCodes
 }
 
 /// <summary>Host-side work for one run: worktree lock, push, checkout, build, and shard attempts.</summary>
-public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<string> log) : IHostExecutor, IAsyncDisposable
+public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<string> log, RunEventLog? events = null)
+    : IHostExecutor, IAsyncDisposable
 {
     public const int WorktreePoolSize = 2;
 
@@ -50,10 +52,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 
         _lease = await remote.AcquireWorktreeAsync(Repo, WorktreePoolSize, ct);
         if (_lease is null)
-        {
-            log($"[{Name}] no free worktree (all {WorktreePoolSize} locked by other runs); sitting this run out");
-            return false;
-        }
+            throw new InvalidOperationException($"no free worktree (all {WorktreePoolSize} locked by other runs)");
         log($"[{Name}] locked wt-{_lease.Index}");
 
         _refPushed = true; // set first: a push that dies halfway may still have created the ref
@@ -70,11 +69,37 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         {
             var sw = Stopwatch.StartNew();
             log($"[{Name}] building {projects[i]}");
-            var build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", WorkDir,
-                ["dotnet", "build", projects[i], "-c", "Release"], files: null, ct);
+            events?.Append(new RunEvent { Type = EventTypes.BuildStarted, Host = Name, Project = projects[i] });
+            JobResult build;
+            try
+            {
+                build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", WorkDir,
+                    ["dotnet", "build", projects[i], "-c", "Release"], files: null, ct);
+            }
+            catch (Exception ex)
+            {
+                events?.Append(new RunEvent
+                {
+                    Type = EventTypes.BuildFailed, Host = Name, Project = projects[i],
+                    DurationSeconds = Seconds(sw.Elapsed), Error = ex is OperationCanceledException ? "cancelled" : ex.Message,
+                });
+                throw;
+            }
             if (build.ExitCode != 0)
-                throw new InvalidOperationException($"build of {projects[i]} failed (exit {build.ExitCode}):\n{Tail(build.OutputTail, 25)}");
+            {
+                var error = Tail(build.OutputTail, 25);
+                events?.Append(new RunEvent
+                {
+                    Type = EventTypes.BuildFailed, Host = Name, Project = projects[i],
+                    DurationSeconds = Seconds(sw.Elapsed), ExitCode = build.ExitCode, Error = error,
+                });
+                throw new InvalidOperationException($"build of {projects[i]} failed (exit {build.ExitCode}):\n{error}");
+            }
             log($"[{Name}] built {projects[i]} ({sw.Elapsed.TotalSeconds:0} s)");
+            events?.Append(new RunEvent
+            {
+                Type = EventTypes.BuildFinished, Host = Name, Project = projects[i], DurationSeconds = Seconds(sw.Elapsed),
+            });
         }
         return true;
     }
@@ -143,6 +168,63 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     }
 
     private static string Tail(string text, int lines) => string.Join('\n', text.Split('\n').TakeLast(lines));
+
+    private static double Seconds(TimeSpan t) => Math.Round(t.TotalSeconds, 1);
+}
+
+/// <summary>Turns scheduler callbacks into events.jsonl lines. Never throws into the scheduler.</summary>
+public sealed class RunRecorder(RunEventLog events) : ISchedulerObserver
+{
+    private const int MaxErrorChars = 4000;
+
+    public void ShardQueued(Shard shard, int attempt) =>
+        events.Append(new RunEvent { Type = EventTypes.ShardQueued, Shard = shard.Id, Attempt = attempt });
+
+    public void ShardStarted(Shard shard, int attempt, string host, int slot) =>
+        events.Append(new RunEvent { Type = EventTypes.ShardStarted, Shard = shard.Id, Attempt = attempt, Host = host, Slot = slot });
+
+    public void ShardFinished(ShardAttempt a, int slot, bool retry)
+    {
+        TrxReport? report = null;
+        if (a.TrxPath is not null && File.Exists(a.TrxPath))
+        {
+            try { report = Trx.Load(a.TrxPath); }
+            catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { /* counts stay unknown */ }
+        }
+
+        var error = a.Outcome == AttemptOutcome.Passed || string.IsNullOrWhiteSpace(a.Output) ? null : a.Output.Trim();
+        if (error is { Length: > MaxErrorChars })
+            error = "…" + error[^MaxErrorChars..];
+
+        events.Append(new RunEvent
+        {
+            Type = a.Outcome == AttemptOutcome.TimedOut ? EventTypes.ShardTimedOut : EventTypes.ShardFinished,
+            Shard = a.Shard.Id,
+            Attempt = a.Attempt,
+            Host = a.Host,
+            Slot = slot,
+            Outcome = a.Outcome switch
+            {
+                AttemptOutcome.Passed => "passed",
+                AttemptOutcome.Failed => "failed",
+                AttemptOutcome.TimedOut => "timedOut",
+                _ => "cancelled",
+            },
+            Passed = report?.Passed,
+            Failed = report?.Failed,
+            Skipped = report?.Skipped,
+            DurationSeconds = Math.Round(a.Duration.TotalSeconds, 1),
+            ExitCode = a.ExitCode,
+            Trx = a.TrxPath,
+            Error = error,
+        });
+
+        if (retry)
+            events.Append(new RunEvent { Type = EventTypes.ShardRetried, Shard = a.Shard.Id, Attempt = a.Attempt + 1, Host = a.Host });
+    }
+
+    public void HostDropped(string host, string reason) =>
+        events.Append(new RunEvent { Type = EventTypes.HostDropped, Host = host, Reason = reason });
 }
 
 public static class TestCommand
@@ -209,73 +291,123 @@ public static class TestCommand
 
         var run = new RunContext(runId, plan, repoRoot, snapshot.Commit, localRunDir, baseRunsettings);
 
-        // Probe: reachable and not busy. The local host always joins.
-        var hostSummaries = new List<HostSummary>();
-        var probes = await Task.WhenAll(hosts.Select(async h =>
+        // The event log is written for every run, UI or not; nothing below depends on a UI process.
+        using var events = RunEventLog.Create(o.StateDir ?? StateDir.Default, runId, repoRoot, plan.RepoName, Log);
+        events.Append(new RunEvent
         {
-            var remote = new Remote(h, h.IsLocal ? o.LocalFlockHome : null);
-            if (h.IsLocal)
-                return (remote, joined: true, reason: (string?)null);
-            var load = await remote.ProbeAsync(ct);
-            if (load is null)
-                return (remote, joined: false, reason: "unreachable");
-            var busy = load.LoadAvg1 >= 0.75 * load.Cpus;
-            var desc = $"load {load.LoadAvg1:0.00} on {load.Cpus} cpus";
-            if (busy && !o.IncludeBusy)
-                return (remote, joined: false, reason: $"busy ({desc})");
-            return (remote, joined: true, reason: desc);
-        }));
-        if (ct.IsCancellationRequested)
-            return ExitCodes.Cancelled;
+            Type = EventTypes.RunStarted,
+            RunId = runId,
+            Repo = repoRoot,
+            RepoName = plan.RepoName,
+            Commit = snapshot.Commit,
+            PlanFile = Path.GetFullPath(o.PlanPath),
+            ResultsDir = localRunDir,
+            Hosts = hosts.Select(h => new RunHostInfo(h.Name, h.Ssh, h.Slots)).ToList(),
+            Shards = plan.Shards.Select(s => new RunShardInfo(s.Id, s.Project, s.EstimatedSeconds)).ToList(),
+        });
+        Log($"live view: {UiCommand.RunUrl(runId)} (while `flock ui` runs)");
 
-        foreach (var p in probes)
-        {
-            Log($"[{p.remote.Name}] {(p.joined ? "joins" : "skipped")}{(p.reason is null ? "" : $": {p.reason}")}");
-            if (!p.joined)
-                hostSummaries.Add(new HostSummary(p.remote.Name, "skipped", p.reason));
-        }
-
-        var executors = probes.Where(p => p.joined).Select(p => new RemoteHostExecutor(p.remote, run, Log)).ToList();
-        if (executors.Count == 0)
-        {
-            log.WriteLine("flock: no host can take part in this run");
-            return ExitCodes.Failed;
-        }
-
-        ScheduleResult schedule;
+        var exitCode = ExitCodes.Failed;
+        RunSummary? summary = null;
         try
         {
-            var scheduler = new Scheduler(executors, new SchedulerOptions(), Log);
-            schedule = await scheduler.RunAsync(plan.Shards, ct);
+            exitCode = await RunScheduledAsync();
+            return exitCode;
         }
         finally
         {
+            var state = exitCode switch
+            {
+                ExitCodes.Passed => RunStates.Passed,
+                ExitCodes.Cancelled => RunStates.Cancelled,
+                _ => ct.IsCancellationRequested ? RunStates.Cancelled : RunStates.Failed,
+            };
+            events.Append(new RunEvent
+            {
+                Type = EventTypes.RunFinished,
+                Outcome = state,
+                ExitCode = exitCode,
+                DurationSeconds = Math.Round(started.Elapsed.TotalSeconds, 1),
+                Passed = summary?.Shards.Sum(x => x.Passed),
+                Failed = summary?.Shards.Sum(x => x.Failed),
+                Skipped = summary?.Shards.Sum(x => x.Skipped),
+            });
+            events.Finish(state);
+        }
+
+        async Task<int> RunScheduledAsync()
+        {
+            // Probe: reachable and not busy. The local host always joins.
+            var hostSummaries = new List<HostSummary>();
+            var probes = await Task.WhenAll(hosts.Select(async h =>
+            {
+                var remote = new Remote(h, h.IsLocal ? o.LocalFlockHome : null);
+                if (h.IsLocal)
+                    return (remote, joined: true, reason: (string?)null);
+                var load = await remote.ProbeAsync(ct);
+                if (load is null)
+                    return (remote, joined: false, reason: "unreachable");
+                var busy = load.LoadAvg1 >= 0.75 * load.Cpus;
+                var desc = $"load {load.LoadAvg1:0.00} on {load.Cpus} cpus";
+                if (busy && !o.IncludeBusy)
+                    return (remote, joined: false, reason: $"busy ({desc})");
+                return (remote, joined: true, reason: desc);
+            }));
             if (ct.IsCancellationRequested)
-                Log("cancelled; killing remote work, deleting refs and releasing worktree locks");
-            await Task.WhenAll(executors.Select(e => e.DisposeAsync().AsTask()));
+                return ExitCodes.Cancelled;
+
+            foreach (var p in probes)
+            {
+                Log($"[{p.remote.Name}] {(p.joined ? "joins" : "skipped")}{(p.reason is null ? "" : $": {p.reason}")}");
+                events.Append(p.joined
+                    ? new RunEvent { Type = EventTypes.HostJoined, Host = p.remote.Name, Slots = p.remote.Host.Slots, Reason = p.reason }
+                    : new RunEvent { Type = EventTypes.HostSkipped, Host = p.remote.Name, Reason = p.reason });
+                if (!p.joined)
+                    hostSummaries.Add(new HostSummary(p.remote.Name, "skipped", p.reason));
+            }
+
+            var executors = probes.Where(p => p.joined).Select(p => new RemoteHostExecutor(p.remote, run, Log, events)).ToList();
+            if (executors.Count == 0)
+            {
+                log.WriteLine("flock: no host can take part in this run");
+                return ExitCodes.Failed;
+            }
+
+            ScheduleResult schedule;
+            try
+            {
+                var scheduler = new Scheduler(executors, new SchedulerOptions(), Log, new RunRecorder(events));
+                schedule = await scheduler.RunAsync(plan.Shards, ct);
+            }
+            finally
+            {
+                if (ct.IsCancellationRequested)
+                    Log("cancelled; killing remote work, deleting refs and releasing worktree locks");
+                await Task.WhenAll(executors.Select(e => e.DisposeAsync().AsTask()));
+            }
+
+            foreach (var h in schedule.Hosts)
+                hostSummaries.Add(new HostSummary(h.Name, h.Prepared ? "ran" : "dropped", h.Error));
+            if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
+                Log("every host failed to prepare");
+
+            summary = Results.Summarize(runId, snapshot.Commit, plan.Shards, schedule, started.Elapsed, localRunDir, hostSummaries);
+            var timings = Results.ClassTimingsFrom(plan.Shards, schedule);
+            await File.WriteAllTextAsync(Path.Combine(localRunDir, "class-timings.json"),
+                JsonSerializer.Serialize(timings, Results.Json), CancellationToken.None);
+
+            if (o.Json)
+            {
+                var json = JsonSerializer.Serialize(summary, Results.Json);
+                await File.WriteAllTextAsync(Path.Combine(localRunDir, "summary.json"), json, CancellationToken.None);
+                await stdout.WriteLineAsync(json);
+            }
+            else
+            {
+                Results.PrintTable(summary, stdout);
+            }
+
+            return schedule.Cancelled ? ExitCodes.Cancelled : summary.ExitCode;
         }
-
-        foreach (var h in schedule.Hosts)
-            hostSummaries.Add(new HostSummary(h.Name, h.Prepared ? "ran" : "dropped", h.Error));
-        if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
-            Log("every host failed to prepare");
-
-        var summary = Results.Summarize(runId, snapshot.Commit, plan.Shards, schedule, started.Elapsed, localRunDir, hostSummaries);
-        var timings = Results.ClassTimingsFrom(plan.Shards, schedule);
-        await File.WriteAllTextAsync(Path.Combine(localRunDir, "class-timings.json"),
-            JsonSerializer.Serialize(timings, Results.Json), CancellationToken.None);
-
-        if (o.Json)
-        {
-            var json = JsonSerializer.Serialize(summary, Results.Json);
-            await File.WriteAllTextAsync(Path.Combine(localRunDir, "summary.json"), json, CancellationToken.None);
-            await stdout.WriteLineAsync(json);
-        }
-        else
-        {
-            Results.PrintTable(summary, stdout);
-        }
-
-        return schedule.Cancelled ? ExitCodes.Cancelled : summary.ExitCode;
     }
 }

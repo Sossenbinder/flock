@@ -23,6 +23,23 @@ public interface IHostExecutor
     Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct);
 }
 
+/// <summary>
+/// Hears about scheduler state changes as they happen (the run's event log). Calls come from worker loops on several
+/// threads; each one finishes before the state it reports becomes visible to other workers, so the calls for one
+/// shard arrive in order.
+/// </summary>
+public interface ISchedulerObserver
+{
+    void ShardQueued(Shard shard, int attempt) { }
+    void ShardStarted(Shard shard, int attempt, string host, int slot) { }
+
+    /// <summary>An attempt ended. <paramref name="retry"/> says whether it is queued again.</summary>
+    void ShardFinished(ShardAttempt attempt, int slot, bool retry) { }
+
+    void HostPrepared(string host) { }
+    void HostDropped(string host, string reason) { }
+}
+
 /// <summary>Raw result of one shard attempt as reported by a host.</summary>
 public sealed record ShardExecution(int ExitCode, string? TrxPath, string? Output)
 {
@@ -77,10 +94,17 @@ public sealed record SchedulerOptions
 /// loops that take the next shard from one shared queue (longest estimate first). A failed or timed-out attempt is
 /// queued again at the front, avoiding the host it failed on while any other host is still in the run.
 /// </summary>
-public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptions? options = null, Action<string>? log = null)
+public sealed class Scheduler(
+    IReadOnlyList<IHostExecutor> hosts,
+    SchedulerOptions? options = null,
+    Action<string>? log = null,
+    ISchedulerObserver? observer = null)
 {
     private readonly SchedulerOptions _options = options ?? new SchedulerOptions();
     private readonly Action<string> _log = log ?? (_ => { });
+    private readonly ISchedulerObserver _observer = observer ?? new NullObserver();
+
+    private sealed class NullObserver : ISchedulerObserver;
 
     private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost);
 
@@ -95,7 +119,10 @@ public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptio
 
     public async Task<ScheduleResult> RunAsync(IReadOnlyList<Shard> shards, CancellationToken ct)
     {
-        var run = new RunState(Order(shards).Select(s => new WorkItem(s, 1, null)), hosts.Select(h => h.Name));
+        var ordered = Order(shards);
+        foreach (var s in ordered)
+            _observer.ShardQueued(s, 1);
+        var run = new RunState(ordered.Select(s => new WorkItem(s, 1, null)), hosts.Select(h => h.Name));
         var statuses = new HostRunStatus[hosts.Count];
 
         await Task.WhenAll(hosts.Select((h, i) => RunHostAsync(h, run, ct, status => statuses[i] = status)));
@@ -136,11 +163,13 @@ public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptio
                 report(new HostRunStatus(host.Name, false, error ?? "sat out"));
                 if (error is not null && error != "cancelled")
                     _log($"[{host.Name}] dropped: {error}");
+                _observer.HostDropped(host.Name, error ?? "sat out");
                 return;
             }
 
             report(new HostRunStatus(host.Name, true, null));
-            await Task.WhenAll(Enumerable.Range(0, host.Slots).Select(_ => WorkerLoopAsync(host, run, ct)));
+            _observer.HostPrepared(host.Name);
+            await Task.WhenAll(Enumerable.Range(0, host.Slots).Select(slot => WorkerLoopAsync(host, slot, run, ct)));
         }
         finally
         {
@@ -148,7 +177,7 @@ public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptio
         }
     }
 
-    private async Task WorkerLoopAsync(IHostExecutor host, RunState run, CancellationToken ct)
+    private async Task WorkerLoopAsync(IHostExecutor host, int slot, RunState run, CancellationToken ct)
     {
         while (true)
         {
@@ -176,6 +205,7 @@ public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptio
             ShardAttempt attempt;
             try
             {
+                _observer.ShardStarted(item.Shard, item.Attempt, host.Name, slot);
                 attempt = await RunAttemptAsync(host, item, ct);
             }
             catch (Exception ex)
@@ -184,12 +214,17 @@ public sealed class Scheduler(IReadOnlyList<IHostExecutor> hosts, SchedulerOptio
                 attempt = new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Failed, TimeSpan.Zero, null, null, ex.ToString());
             }
 
+            var retry = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut
+                        && item.Attempt < _options.MaxAttempts && !ct.IsCancellationRequested;
+            // Before the retry becomes visible, so its "started" can never precede this attempt's "finished".
+            _observer.ShardFinished(attempt, slot, retry);
+            if (retry)
+                _observer.ShardQueued(item.Shard, item.Attempt + 1);
+
             lock (run.Gate)
             {
                 run.Attempts.Add(attempt);
                 run.InFlight--;
-                var retry = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut
-                            && item.Attempt < _options.MaxAttempts && !ct.IsCancellationRequested;
                 if (retry)
                     run.Pending.Insert(0, new WorkItem(item.Shard, item.Attempt + 1, host.Name));
                 run.Pulse();

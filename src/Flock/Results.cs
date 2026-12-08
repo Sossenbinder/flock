@@ -5,7 +5,7 @@ using System.Xml.Linq;
 
 namespace Flock;
 
-public sealed record TestCaseResult(string Name, string? ClassName, string Outcome, TimeSpan Duration, string? Message);
+public sealed record TestCaseResult(string Name, string? ClassName, string Outcome, TimeSpan Duration, string? Message, string? StackTrace = null);
 
 public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests)
 {
@@ -52,8 +52,10 @@ public static class Trx
             var duration = TimeSpan.TryParse((string?)r.Attribute("duration"), CultureInfo.InvariantCulture, out var d) ? d : TimeSpan.Zero;
             var testId = (string?)r.Attribute("testId");
             var className = testId is not null && classes.TryGetValue(testId, out var c) ? c : null;
-            var message = r.Element(ns + "Output")?.Element(ns + "ErrorInfo")?.Element(ns + "Message")?.Value;
-            tests.Add(new TestCaseResult(name, className, outcome, duration, message?.Trim()));
+            var errorInfo = r.Element(ns + "Output")?.Element(ns + "ErrorInfo");
+            var message = errorInfo?.Element(ns + "Message")?.Value;
+            var stack = errorInfo?.Element(ns + "StackTrace")?.Value;
+            tests.Add(new TestCaseResult(name, className, outcome, duration, message?.Trim(), string.IsNullOrWhiteSpace(stack) ? null : stack.TrimEnd()));
         }
 
         return new TrxReport(tests);

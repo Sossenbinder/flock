@@ -252,6 +252,48 @@ public sealed class SchedulerTests
         Assert.Equal(new HostRunStatus("a", false, "cancelled"), result.Hosts.Single());
     }
 
+    private sealed class RecordingObserver : ISchedulerObserver
+    {
+        public ConcurrentQueue<string> Calls { get; } = new();
+
+        public void ShardQueued(Shard shard, int attempt) => Calls.Enqueue($"queued {shard.Id}#{attempt}");
+        public void ShardStarted(Shard shard, int attempt, string host, int slot) => Calls.Enqueue($"started {shard.Id}#{attempt} {host}/{slot}");
+        public void ShardFinished(ShardAttempt a, int slot, bool retry) =>
+            Calls.Enqueue($"finished {a.Shard.Id}#{a.Attempt} {a.Outcome}{(retry ? " retry" : "")}");
+        public void HostPrepared(string host) => Calls.Enqueue($"prepared {host}");
+        public void HostDropped(string host, string reason) => Calls.Enqueue($"dropped {host}: {reason}");
+    }
+
+    [Fact]
+    public async Task Observer_sees_queue_start_finish_and_retry_in_order()
+    {
+        var a = new FakeHost("a") { Run = (s, attempt, _) => Task.FromResult(attempt == 1 && s.Id == "flaky" ? Fail : Pass) };
+        var broken = new FakeHost("b") { Prepare = _ => throw new InvalidOperationException("build failed") };
+        var observer = new RecordingObserver();
+
+        await new Scheduler([a, broken], observer: observer).RunAsync([S("flaky", 10), S("ok", 1)], Ct);
+
+        var calls = observer.Calls.ToList();
+        Assert.Equal(["queued flaky#1", "queued ok#1"], calls.Take(2));
+        Assert.Contains("dropped b: build failed", calls);
+        var flaky = calls.Where(c => c.Contains("flaky")).ToList();
+        Assert.Equal(["queued flaky#1", "started flaky#1 a/0", "finished flaky#1 Failed retry", "queued flaky#2",
+            "started flaky#2 a/0", "finished flaky#2 Passed"], flaky);
+        Assert.True(calls.IndexOf("prepared a") < calls.IndexOf("started flaky#1 a/0"));
+    }
+
+    [Fact]
+    public async Task Observer_gets_the_slot_each_shard_ran_in()
+    {
+        var host = new FakeHost("a", slots: 2) { Run = async (_, _, ct) => { await Task.Delay(40, ct); return Pass; } };
+        var observer = new RecordingObserver();
+
+        await new Scheduler([host], observer: observer).RunAsync([S("x"), S("y")], Ct);
+
+        var slots = observer.Calls.Where(c => c.StartsWith("started")).Select(c => c[^1..]).Order();
+        Assert.Equal(["0", "1"], slots);
+    }
+
     [Fact]
     public async Task Executor_exception_counts_as_a_failed_attempt()
     {

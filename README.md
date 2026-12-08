@@ -41,12 +41,26 @@ flock test --plan plan.json       # run the plan; exit 0 if every shard passed, 
            [--include-busy]       # also use hosts with loadavg1 >= 0.75 x CPUs
 ```
 
+```sh
+flock ui                          # live run view at http://localhost:5180
+         [--port 5180]
+         [--lan]                  # listen on 0.0.0.0 and print the LAN URLs
+```
+
 Exit codes: 0 passed, 1 failed, 2 usage or config error, 130 cancelled.
 
 Run `flock test` inside the repository. It snapshots the working tree (uncommitted and untracked files
 included, ignored files excluded) without touching your index, HEAD or stash, and writes results to
 `.flock/runs/<runId>/` (`<host>/*.trx`, `class-timings.json`, `summary.json` with `--json`). `.flock/` ignores
 itself.
+
+## Live run view
+
+`flock test` records every state change in `~/.local/state/flock/runs/<runId>/events.jsonl`, for every run, and prints
+the run's URL (`http://localhost:5180/runs/<runId>`) when it starts. `flock ui` serves that view from the same files;
+start it before, during or after a run, the run itself never depends on it. The page lists active and recent runs
+and shows the selected one live: one lane per host with its builds and shard attempts in time order, and the failed
+tests (message and stack trace) of a failed shard on click. Event format and API: [docs/events.md](docs/events.md).
 
 ## What happens on a host
 

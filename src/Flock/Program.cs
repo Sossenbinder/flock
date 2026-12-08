@@ -31,7 +31,13 @@ test.SetAction((parse, ct) =>
     return TestCommand.RunAsync(options, Console.Out, Console.Error, ct);
 });
 
-var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, hostsOption };
+var portOption = new Option<int>("--port") { Description = "Port to listen on", DefaultValueFactory = _ => UiCommand.DefaultPort };
+var lanOption = new Option<bool>("--lan") { Description = "Listen on all interfaces (0.0.0.0) instead of 127.0.0.1" };
+var ui = new Command("ui", "Serve the live run view of flock test runs") { portOption, lanOption };
+ui.SetAction((parse, ct) =>
+    UiCommand.RunAsync(new UiOptions(parse.GetValue(portOption), parse.GetValue(lanOption)), Console.Out, Console.Error, ct));
+
+var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, ui, hostsOption };
 
 // Ctrl-C / SIGTERM cancel the run; cleanup (killing remote process groups, deleting refs, releasing locks) then runs
 // to completion. System.CommandLine's own handling would force-exit after 2 s, so it is turned off. A second
@@ -43,7 +49,7 @@ void OnInterrupt(PosixSignalContext ctx)
     if (Interlocked.Increment(ref interrupts) > 1)
         return; // default handling: terminate now
     ctx.Cancel = true;
-    Console.Error.WriteLine("flock: cancelling (press Ctrl-C again to exit without cleanup)");
+    Console.Error.WriteLine("flock: stopping (press Ctrl-C again to exit at once, without cleanup)");
     cts.Cancel();
 }
 using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnInterrupt);

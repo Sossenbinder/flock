@@ -1,0 +1,48 @@
+# Run events
+
+Every `flock test` run writes its progress to the state directory, whether or not `flock ui` is running, so runs
+started by agents or scripts show up too:
+
+```
+~/.local/state/flock/runs/<runId>/      ($XDG_STATE_HOME/flock when set)
+  events.jsonl                          one JSON object per line, appended as things happen
+  meta.json                             runId, repo, repoName, commit, startedAt, finishedAt, state, pid
+```
+
+`meta.json` `state` is `running`, `passed`, `failed` or `cancelled`. A reader that finds `running` but no live
+process with that `pid` reports the run as `interrupted` (flock was killed). TRX files stay in the repository under
+`.flock/runs/<runId>/<host>/`; `shardFinished` events carry their absolute path. Each shard's TRX is fetched as soon
+as that shard ends.
+
+Each line is written in one `write` and flushed, so a reader sees complete lines plus at most one partly written
+last line, which it should leave for the next read. Fields that do not apply to an event are left out. Every event has
+`type` and `ts` (ISO 8601 with offset).
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `runStarted` | `runId`, `repo` (path), `repoName`, `commit` (snapshot SHA), `planFile`, `resultsDir`, `hosts` [`name`, `ssh`, `slots`], `shards` [`id`, `project`, `estimatedSeconds`] | after the snapshot |
+| `hostJoined` | `host`, `slots`, `reason` (load, for SSH hosts) | the host takes part |
+| `hostSkipped` | `host`, `reason` (`unreachable`, `busy (...)`) | the probe left it out |
+| `hostDropped` | `host`, `reason` | preparing it failed (no free worktree, push, checkout, build) |
+| `buildStarted` | `host`, `project` | `dotnet build` of one project |
+| `buildFinished` | `host`, `project`, `durationSeconds` | |
+| `buildFailed` | `host`, `project`, `durationSeconds`, `exitCode`, `error` (log tail) | followed by `hostDropped` |
+| `shardQueued` | `shard`, `attempt` | at the start (longest first) and for each retry |
+| `shardStarted` | `shard`, `attempt`, `host`, `slot` (0-based) | |
+| `shardFinished` | `shard`, `attempt`, `host`, `slot`, `outcome` (`passed`/`failed`/`cancelled`), `passed`, `failed`, `skipped`, `durationSeconds`, `exitCode`, `trx`, `error` (output tail when not passed) | counts are absent when there is no TRX |
+| `shardTimedOut` | same as `shardFinished`, `outcome` `timedOut` | the 900 s shard timeout fired |
+| `shardRetried` | `shard`, `attempt` (the next one), `host` (where it failed) | followed by `shardQueued` |
+| `runFinished` | `outcome` (`passed`/`failed`/`cancelled`), `exitCode`, `durationSeconds`, `passed`, `failed`, `skipped` | always the last line |
+
+## `flock ui` API
+
+`flock ui [--port 5180] [--lan]` serves the live run view and a read-only JSON API over the same files. It binds to
+127.0.0.1 and refuses requests whose `Host` is not a loopback name; `--lan` binds to 0.0.0.0 and prints the LAN URLs
+(anyone on the network can then read run results, failure messages and stack traces).
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /api/runs` | `{active, recent}`: running runs and the 20 newest others, newest first, with shard counts |
+| `GET /api/runs/{id}` | `{meta, events}`: the events so far |
+| `GET /api/runs/{id}/stream` | Server-Sent Events: one message per line (`id` = line number), then `event: end` once the run finished or its process is gone. Resumes after `Last-Event-ID` or `?after=N`. |
+| `GET /api/runs/{id}/shards/{shardId}/failures[?attempt=N]` | failed tests of the shard's latest (or given) attempt, with `message` and `stackTrace` from its TRX |
