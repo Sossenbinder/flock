@@ -39,14 +39,16 @@ List<string>? HostNames(string? value) =>
     value?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
 
 var envHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
+var envRepoOption = new Option<string?>("--repo") { Description = "Only this repo's environments (the plan's repoName; default: every repo)" };
 var purgeOption = new Option<bool>("--purge") { Description = "Also remove the environment's persistent containers and their volumes" };
-var envStatus = new Command("status", "Show each host's warm environments: repo, envKey, AppHost alive and ready, uptime, dashboard") { envHostOption };
+var envStatus = new Command("status", "Show each host's warm environments: repo, envKey, AppHost alive and ready, uptime, dashboard") { envHostOption, envRepoOption };
 envStatus.SetAction((parse, ct) =>
-    EnvCommand.StatusAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), Console.Out, Console.Error, ct));
-var envDown = new Command("down", "Stop the warm environments' AppHosts") { envHostOption, purgeOption };
+    EnvCommand.StatusAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), Console.Out, Console.Error, ct,
+        repo: parse.GetValue(envRepoOption)));
+var envDown = new Command("down", "Stop the warm environments' AppHosts") { envHostOption, envRepoOption, purgeOption };
 envDown.SetAction((parse, ct) =>
     EnvCommand.DownAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), parse.GetValue(purgeOption),
-        Console.Out, Console.Error, ct));
+        Console.Out, Console.Error, ct, repo: parse.GetValue(envRepoOption)));
 var env = new Command("env", "Manage the warm test environments flock keeps on each host (docs/warm-env.md)") { envStatus, envDown };
 
 var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, ui, env, hostsOption };

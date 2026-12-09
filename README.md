@@ -54,7 +54,9 @@ flock test --plan plan.json       # run the plan; exit 0 if every shard passed, 
 
 ```sh
 flock env status [--host a,b]     # warm environments per host: repo, envKey, AppHost alive/ready, uptime, dashboard
+                 [--repo NEXT]    # only this repo's (the plan's repoName); default: every repo
 flock env down [--host a,b]       # stop their AppHosts (persistent containers keep running)
+               [--repo NEXT]      # only this repo's, leaving other projects' environments warm
                [--purge]          # also remove the containers and volumes those AppHosts created
 ```
 
@@ -124,7 +126,6 @@ Found or confirmed in the sandbox (below):
   dropped connection.
 - Changing the AppHost (a new envKey) removes the old environment's containers and volumes on the next run, because
   Aspire would otherwise keep an existing persistent container with its old settings; that run starts cold.
-- `flock env down` acts on every repository's environment on the selected hosts; there is no per-repo filter yet.
 - `dotnet build` leaves the C# compiler server (`VBCSCompiler`) running on each host; it exits by itself when idle.
 
 ## Development

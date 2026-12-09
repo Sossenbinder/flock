@@ -870,6 +870,47 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.EndsWith($":{after.Dashboard}", vars!["DASHBOARD"]);
     }
 
+    [Fact]
+    public async Task Repo_option_limits_status_and_down_to_one_repo_and_leaves_the_others_warm()
+    {
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        Assert.NotNull(await Env("key9", repo: "R2").PrepareAsync(Ct));
+        var (r1, r2) = (Pid("key1"), Pid("key9", "R2"));
+
+        var status = new StringWriter();
+        Assert.Equal(0, await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path, repo: "R2"));
+        Assert.Matches(@"local\s+R2\s+key9\s+running", status.ToString());
+        Assert.DoesNotMatch(@"local\s+R\s+key1", status.ToString());
+
+        status = new StringWriter();
+        await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path, repo: "Nope");
+        Assert.Matches(@"local\s+-\s+-\s+none", status.ToString());
+
+        var down = new StringWriter();
+        Assert.Equal(0, await EnvCommand.DownAsync(_hostsFile, null, purge: true, down, TextWriter.Null, Ct, _home.Path, repo: "R"));
+
+        Assert.Equal($"local: stopped the AppHost of R (envKey key1)\nlocal: removed container pg-{r1}\nlocal: removed volume vol-{r1}\n",
+            down.ToString().ReplaceLineEndings("\n"));
+        Assert.False(Alive(r1));
+        Assert.True(Alive(r2));
+        Assert.False(File.Exists(Path.Combine(DockerState, $"cid{r1}")));
+        Assert.True(File.Exists(Path.Combine(DockerState, $"cid{r2}")));
+        Assert.Equal([$"key9 cid{r2}"], File.ReadAllLines(_home.Combine("R2", "env", "containers")));
+
+        // R2 is still warm and is reused.
+        Assert.NotNull(await Env("key9", repo: "R2").PrepareAsync(Ct));
+        Assert.Equal(r2, Pid("key9", "R2"));
+    }
+
+    [Fact]
+    public async Task Repo_option_rejects_names_that_are_not_repo_names()
+    {
+        var log = new StringWriter();
+        Assert.Equal(ExitCodes.Usage, await EnvCommand.DownAsync(_hostsFile, null, purge: true, TextWriter.Null, log, Ct, _home.Path, repo: "../x"));
+        Assert.Contains("is not a repo name", log.ToString());
+        Assert.Equal(ExitCodes.Usage, await EnvCommand.StatusAsync(_hostsFile, null, TextWriter.Null, TextWriter.Null, Ct, _home.Path, repo: "*"));
+    }
+
     private static async Task KillAsync(int pid)
     {
         using var p = System.Diagnostics.Process.GetProcessById(pid);

@@ -8,10 +8,18 @@ public sealed record EnvStatus(string Host, string Repo, string EnvKey, bool Ali
 /// <summary><c>flock env status</c> and <c>flock env down</c>: look at or stop the warm environments on the hosts.</summary>
 public static class EnvCommand
 {
+    /// <summary>
+    /// Bash that sets <c>"$@"</c> to the env directories of repo <c>$REPO</c>, or of every repo when it is empty.
+    /// </summary>
+    private const string SelectEnvs = """
+        if [ -n "$REPO" ]; then set -- "$FLOCK_HOME/$REPO/env/"*/; else set -- "$FLOCK_HOME"/*/env/*/; fi
+        """;
+
+    /// <param name="repo">Only this repo's environments (its plan's <c>repoName</c>); null for every repo.</param>
     public static async Task<int> StatusAsync(string? hostsFile, IReadOnlyList<string>? hostNames, TextWriter stdout, TextWriter log,
-        CancellationToken ct, string? localFlockHome = null)
+        CancellationToken ct, string? localFlockHome = null, string? repo = null)
     {
-        if (SelectHosts(hostsFile, hostNames, log) is not { } hosts)
+        if (!ValidRepo(repo, log) || SelectHosts(hostsFile, hostNames, log) is not { } hosts)
             return ExitCodes.Usage;
 
         var results = await Task.WhenAll(hosts.Select(async h =>
@@ -19,8 +27,8 @@ public static class EnvCommand
             var remote = new Remote(h, h.IsLocal ? localFlockHome : null);
             try
             {
-                var r = await remote.RunScriptAsync(remote.NewScript().Line(RemoteEnvHost.Functions).Line("""
-                    for d in "$FLOCK_HOME"/*/env/*/; do
+                var r = await remote.RunScriptAsync(remote.NewScript().Var("REPO", repo ?? "").Line(RemoteEnvHost.Functions).Line(SelectEnvs).Line("""
+                    for d in "$@"; do
                       d="${d%/}"
                       [ -d "$d" ] || continue
                       key="${d##*/}"; repo="${d%/env/*}"; repo="${repo##*/}"
@@ -71,18 +79,23 @@ public static class EnvCommand
                 f[5].Length > 0 ? f[5] : null))
             .ToList();
 
+    /// <param name="repo">
+    /// Only this repo's environments (its plan's <c>repoName</c>), so tearing down one project leaves the others warm;
+    /// null for every repo.
+    /// </param>
     public static async Task<int> DownAsync(string? hostsFile, IReadOnlyList<string>? hostNames, bool purge, TextWriter stdout,
-        TextWriter log, CancellationToken ct, string? localFlockHome = null)
+        TextWriter log, CancellationToken ct, string? localFlockHome = null, string? repo = null)
     {
-        if (SelectHosts(hostsFile, hostNames, log) is not { } hosts)
+        if (!ValidRepo(repo, log) || SelectHosts(hostsFile, hostNames, log) is not { } hosts)
             return ExitCodes.Usage;
 
         var failed = false;
         var results = await Task.WhenAll(hosts.Select(async h =>
         {
             var remote = new Remote(h, h.IsLocal ? localFlockHome : null);
-            var script = remote.NewScript().Var("PURGE", purge ? "1" : "0").Line(RemoteEnvHost.Functions).Line("""
-                for d in "$FLOCK_HOME"/*/env/*/; do
+            var script = remote.NewScript().Var("PURGE", purge ? "1" : "0").Var("REPO", repo ?? "")
+                .Line(RemoteEnvHost.Functions).Line(SelectEnvs).Line("""
+                for d in "$@"; do
                   d="${d%/}"
                   [ -d "$d" ] || continue
                   key="${d##*/}"; repo="${d%/env/*}"; repo="${repo##*/}"
@@ -90,7 +103,8 @@ public static class EnvCommand
                 done
                 [ "$PURGE" = 1 ] || exit 0
                 rc=0
-                for rec in "$FLOCK_HOME"/*/env/containers; do
+                if [ -n "$REPO" ]; then set -- "$FLOCK_HOME/$REPO/env/containers"; else set -- "$FLOCK_HOME"/*/env/containers; fi
+                for rec in "$@"; do
                   [ -f "$rec" ] || continue
                   out="$(__env_purge "$rec" "")" || rc=1
                   [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/removed /'
@@ -125,6 +139,14 @@ public static class EnvCommand
 
     private static string Unreachable(ScriptResult r) =>
         r.ExitCode == 255 && r.StdOut.Length == 0 ? "unreachable" : $"error: {r.ErrorText.Split('\n')[0]}";
+
+    private static bool ValidRepo(string? repo, TextWriter log)
+    {
+        if (repo is null || PlanParser.SafeName().IsMatch(repo))
+            return true;
+        log.WriteLine($"flock: --repo '{repo}' is not a repo name (letters, digits, '.', '_', '-')");
+        return false;
+    }
 
     private static IReadOnlyList<HostConfig>? SelectHosts(string? hostsFile, IReadOnlyList<string>? names, TextWriter log)
     {
