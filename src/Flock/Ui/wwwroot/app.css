@@ -279,7 +279,7 @@ button { font: inherit; color: inherit; }
 .lane + .lane { border-top: 1px solid var(--border); }
 
 .lane-head { padding: 10px 12px; border-right: 1px solid var(--border); min-width: 0; }
-.lane-head .name { font-weight: 650; display: flex; align-items: center; gap: 6px; }
+.lane-head .name { font-weight: 650; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .lane-head .detail { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 
 .lane-body { position: relative; padding: 6px 0; min-height: 44px; }
@@ -304,6 +304,7 @@ button { font: inherit; color: inherit; }
 a.env-badge.warm:hover { text-decoration: underline; }
 .env-badge.starting { border-color: transparent; background: var(--accent-soft); color: var(--accent); }
 .env-badge.failed { border-color: transparent; background: var(--fail-soft); color: var(--fail); }
+.env-badge.purged { border-color: transparent; background: var(--warn-soft); color: var(--warn); }
 .lane.off .lane-head { opacity: 0.65; }
 
 .block {

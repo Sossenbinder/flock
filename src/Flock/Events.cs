@@ -23,11 +23,12 @@ public static class EventTypes
     public const string ShardRetried = "shardRetried";
     public const string RunFinished = "runFinished";
 
-    // Warm environment (docs/warm-env.md). Named as in the design.
-    public const string EnvReused = "env_reused";
-    public const string EnvStarting = "env_starting";
-    public const string EnvReady = "env_ready";
-    public const string EnvFailed = "env_failed";
+    // Warm environment (docs/warm-env.md).
+    public const string EnvReused = "envReused";
+    public const string EnvStarting = "envStarting";
+    public const string EnvPurged = "envPurged";
+    public const string EnvReady = "envReady";
+    public const string EnvFailed = "envFailed";
 }
 
 public sealed record RunHostInfo(string Name, string? Ssh, int Slots);
@@ -70,10 +71,13 @@ public sealed record RunEvent
     public string? Trx { get; init; }
     public string? Error { get; init; }
 
-    // env_*
+    // env*
     public string? EnvKey { get; init; }
     public string? DashboardUrl { get; init; }
     public double? UptimeSeconds { get; init; }
+    public IReadOnlyList<string>? PreviousEnvKeys { get; init; }
+    public IReadOnlyList<string>? Containers { get; init; }
+    public IReadOnlyList<string>? Volumes { get; init; }
 }
 
 /// <summary>meta.json next to events.jsonl: what the run list needs without reading every event.</summary>

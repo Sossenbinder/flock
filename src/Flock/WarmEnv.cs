@@ -142,6 +142,32 @@ public static class ShardIds
     }
 }
 
+/// <summary>
+/// What starting a new environment cleared away: the other envKeys whose AppHost was still running, and the
+/// persistent containers and volumes recorded for other envKeys.
+/// </summary>
+public sealed record EnvCleanup(IReadOnlyList<string> PreviousEnvKeys, IReadOnlyList<string> Containers, IReadOnlyList<string> Volumes)
+{
+    public static readonly EnvCleanup None = new([], [], []);
+
+    public bool IsEmpty => PreviousEnvKeys.Count == 0 && Containers.Count == 0 && Volumes.Count == 0;
+
+    /// <summary>Parses the cleanup script's <c>old &lt;key&gt;</c>, <c>container &lt;name&gt;</c> and <c>volume &lt;name&gt;</c> lines.</summary>
+    public static EnvCleanup Parse(string stdout)
+    {
+        List<string> keys = [], containers = [], volumes = [];
+        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var space = line.IndexOf(' ');
+            if (space < 0)
+                continue;
+            var (kind, value) = (line[..space], line[(space + 1)..]);
+            (kind switch { "old" => keys, "container" => containers, "volume" => volumes, _ => null })?.Add(value);
+        }
+        return new EnvCleanup(keys, containers, volumes);
+    }
+}
+
 /// <summary>What one look at a host's environment directory found.</summary>
 public sealed record EnvProbe(bool Alive, int? Pid, double? UptimeSeconds, string? EnvJson, string? LogTail);
 
@@ -188,8 +214,11 @@ public interface IEnvHost
 
     Task<EnvProbe> ProbeAsync(string envKey, CancellationToken ct);
 
-    /// <summary>Stops every AppHost of the repo and removes the other env directories. Throws on failure.</summary>
-    Task StopOthersAsync(string envKey, CancellationToken ct);
+    /// <summary>
+    /// Stops every AppHost of the repo, removes the other env directories, and purges the persistent containers (and
+    /// their volumes) recorded for any other envKey. Throws when a recorded container cannot be removed.
+    /// </summary>
+    Task<EnvCleanup> StopOthersAsync(string envKey, CancellationToken ct);
 
     /// <summary>Builds the AppHost from the worktree into the env directory. Throws on failure.</summary>
     Task BuildAsync(string envKey, CancellationToken ct);
@@ -205,7 +234,7 @@ public interface IEnvHost
 
 /// <summary>
 /// Brings up or reuses a host's warm environment during host preparation. Never fails the host: any problem ends in
-/// an <c>env_failed</c> event and a null result, and the host runs its shards without the variables.
+/// an <c>envFailed</c> event and a null result, and the host runs its shards without the variables.
 /// </summary>
 public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKey, EnvironmentSpec spec,
     RunEventLog? events, Action<string> log)
@@ -243,7 +272,20 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
             log($"[{hostName}] starting environment {envKey} ({(probe.Alive ? "AppHost running but not ready" : "no AppHost running")})");
             events?.Append(new RunEvent { Type = EventTypes.EnvStarting, Host = hostName, EnvKey = envKey });
 
-            await host.StopOthersAsync(envKey, ct);
+            var cleanup = await host.StopOthersAsync(envKey, ct);
+            if (!cleanup.IsEmpty)
+            {
+                // A changed AppHost: its old containers would otherwise live on with stale settings (Aspire keeps
+                // an existing persistent container even when its arguments change).
+                log($"[{hostName}] replaced environment {string.Join(", ", cleanup.PreviousEnvKeys.DefaultIfEmpty("(none left)"))}: "
+                    + $"removed {Plural(cleanup.Containers.Count, "container")} and {Plural(cleanup.Volumes.Count, "volume")}"
+                    + (cleanup.Containers.Count > 0 ? $" ({string.Join(", ", cleanup.Containers)})" : ""));
+                events?.Append(new RunEvent
+                {
+                    Type = EventTypes.EnvPurged, Host = hostName, EnvKey = envKey, PreviousEnvKeys = cleanup.PreviousEnvKeys,
+                    Containers = cleanup.Containers, Volumes = cleanup.Volumes,
+                });
+            }
             await host.BuildAsync(envKey, ct);
             var dashboard = await host.StartAsync(envKey, ct);
             var ready = await EnvReadyWait.WaitAsync(c => host.ProbeAsync(envKey, c),
@@ -292,6 +334,8 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
 
     private static string FirstLine(string s) => s.Split('\n')[0];
 
+    private static string Plural(int n, string word) => $"{n} {word}{(n == 1 ? "" : "s")}";
+
     private static string Tail(string s, int max) => s.Length <= max ? s : "…" + s[^max..];
 
     private static double Seconds(TimeSpan t) => Math.Round(t.TotalSeconds, 1);
@@ -301,7 +345,7 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
 /// The warm environment's host side, as bash run through <see cref="Remote"/>. Layout:
 /// <c>~/.flock/&lt;repo&gt;/env/&lt;envKey&gt;/</c> holds <c>bin/</c> (the AppHost build), <c>env.json</c>,
 /// <c>apphost.pid</c> and <c>apphost.log</c>; <c>~/.flock/&lt;repo&gt;/env/containers</c> lists the persistent
-/// containers its AppHosts created; <c>~/.flock/&lt;repo&gt;/env/.lock</c> serialises runs.
+/// containers its AppHosts created, one <c>&lt;envKey&gt; &lt;container id&gt;</c> per line; <c>~/.flock/&lt;repo&gt;/env/.lock</c> serialises runs.
 /// </summary>
 public sealed class RemoteEnvHost(Remote remote, string repo, string runId, string appHost, Func<string> workDir) : IEnvHost
 {
@@ -334,6 +378,31 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
           for p in $(__env_session "$pid"); do kill -KILL "$p" 2>/dev/null; done
           rm -f "$1/apphost.pid"
           echo "stopped $1"
+        }
+        # Removes the persistent containers recorded in $1 (lines "<envKey> <container id>") except those of envKey $2
+        # (empty: all of them), and the volumes mounted into them. Prints "container <name>" and "volume <name>";
+        # returns 1 if a recorded container still exists and could not be removed (it stays recorded).
+        __env_purge() {
+          local rec="$1" keep="$2" key id name vols v rc=0
+          [ -s "$rec" ] || { rm -f -- "$rec"; return 0; }
+          : > "$rec.tmp"
+          while read -r key id; do
+            [ -n "$key" ] || continue
+            [ -n "$id" ] || { id="$key"; key="?"; }
+            if [ -n "$keep" ] && [ "$key" = "$keep" ]; then echo "$key $id" >> "$rec.tmp"; continue; fi
+            if ! command -v docker >/dev/null 2>&1; then
+              echo "docker not found; cannot remove container $id" >&2; echo "$key $id" >> "$rec.tmp"; rc=1; continue
+            fi
+            name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null < /dev/null)" || continue  # already gone
+            vols="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$id" < /dev/null)"
+            if ! docker rm -f "$id" >/dev/null < /dev/null; then
+              echo "could not remove container ${name#/}" >&2; echo "$key $id" >> "$rec.tmp"; rc=1; continue
+            fi
+            echo "container ${name#/}"
+            for v in $vols; do docker volume rm "$v" >/dev/null 2>&1 < /dev/null && echo "volume $v"; done
+          done < "$rec"
+          if [ -s "$rec.tmp" ]; then mv -f -- "$rec.tmp" "$rec"; else rm -f -- "$rec.tmp" "$rec"; fi
+          return "$rc"
         }
         # The dashboard URL of a running AppHost $1 (from its environment).
         __env_url() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^ASPNETCORE_URLS=//p' | head -n 1; }
@@ -376,22 +445,29 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             lines.Length > i && lines[i].Trim() is { Length: > 0 } b64 ? Encoding.UTF8.GetString(Convert.FromBase64String(b64)) : null;
     }
 
-    public async Task StopOthersAsync(string envKey, CancellationToken ct)
+    public async Task<EnvCleanup> StopOthersAsync(string envKey, CancellationToken ct)
     {
         var r = await remote.RunScriptAsync(Script(envKey).Line("""
             mkdir -p "$BASE" || exit 1
             for d in "$BASE"/*/; do
               d="${d%/}"
               [ -d "$d" ] || continue
-              __env_stop "$d"
-              [ "$d" = "$ENV_DIR" ] || rm -rf -- "$d"
+              stopped="$(__env_stop "$d")"
+              if [ "$d" != "$ENV_DIR" ]; then
+                rm -rf -- "$d"
+                [ -z "$stopped" ] || echo "old ${d##*/}"
+              fi
             done
+            # Containers recorded for another envKey belong to a changed AppHost: remove them, so the new AppHost
+            # creates fresh ones instead of reusing them with stale settings.
+            __env_purge "$BASE/containers" "$KEY" || exit 1
             rm -rf -- "$ENV_DIR/bin"
             rm -f -- "$ENV_DIR/env.json" "$ENV_DIR/env.json.tmp"
             mkdir -p "$ENV_DIR"
             """), ct);
         if (!r.Ok)
-            throw new EnvStartException($"could not stop the previous AppHost: {r.ErrorText}");
+            throw new EnvStartException($"could not stop the previous AppHost and remove its containers: {r.ErrorText}");
+        return EnvCleanup.Parse(r.StdOut);
     }
 
     public async Task BuildAsync(string envKey, CancellationToken ct)
@@ -457,7 +533,7 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
               cpid="$(docker inspect -f '{{index .Config.Labels "com.microsoft.developer.usvc-dev.creatorProcessId"}}' "$id" 2>/dev/null)"
               case "$cpid" in ''|*[!0-9]*) continue ;; esac
               [ "$(ps -o sid= -p "$cpid" 2>/dev/null | tr -d ' ')" = "$pid" ] || continue
-              grep -qxF "$id" "$REC" || echo "$id" >> "$REC"
+              awk -v id="$id" '$NF == id { found = 1 } END { exit !found }' "$REC" || echo "$KEY $id" >> "$REC"
             done
             exit 0
             """), ct);

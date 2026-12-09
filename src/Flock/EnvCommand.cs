@@ -89,19 +89,13 @@ public static class EnvCommand
                   [ -n "$(__env_stop "$d")" ] && echo "stopped the AppHost of $repo (envKey $key)"
                 done
                 [ "$PURGE" = 1 ] || exit 0
+                rc=0
                 for rec in "$FLOCK_HOME"/*/env/containers; do
                   [ -f "$rec" ] || continue
-                  if ! command -v docker >/dev/null 2>&1; then echo "docker not found; containers not removed" >&2; exit 1; fi
-                  while read -r id; do
-                    [ -n "$id" ] || continue
-                    name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)" || continue
-                    vols="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$id")"
-                    docker rm -f "$id" >/dev/null && echo "removed container ${name#/}"
-                    for v in $vols; do docker volume rm "$v" >/dev/null 2>&1 && echo "removed volume $v"; done
-                  done < "$rec"
-                  rm -f -- "$rec"
+                  out="$(__env_purge "$rec" "")" || rc=1
+                  [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/removed /'
                 done
-                exit 0
+                exit "$rc"
                 """);
             try
             {

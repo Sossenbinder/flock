@@ -121,8 +121,9 @@ Found or confirmed in the sandbox (below):
   mirror; nothing prunes old refs or `~/.flock/runs/` yet. The worktree lock frees once that host's sshd notices the
   dropped connection.
 - Warm environments use fixed ports (dashboard 18888, OTLP 18889, resource service 18890), so a host keeps one
-  repository's environment warm at a time. Aspire keeps an existing persistent container even when its arguments
-  change in the AppHost; use `flock env down --purge` after such a change.
+  repository's environment warm at a time. Changing the AppHost (a new envKey) removes the old environment's
+  containers and volumes on the next run, because Aspire would otherwise keep an existing persistent container
+  with its old settings; that run starts cold.
 - `dotnet build` leaves the C# compiler server (`VBCSCompiler`) running on each host; it exits by itself when idle.
 
 ## Development

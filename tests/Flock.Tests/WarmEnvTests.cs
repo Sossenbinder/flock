@@ -1,3 +1,4 @@
+using static Flock.Tests.EnvEventFilter;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -309,7 +310,13 @@ public sealed class EnvironmentPlanTests
     }
 }
 
-/// <summary>The decisions of <see cref="WarmEnvironment"/>: reuse, restart, and the fallback.</summary>
+internal static class EnvEventFilter
+{
+    public static bool IsEnvEvent(RunEvent e) => e.Type is EventTypes.EnvStarting or EventTypes.EnvPurged or EventTypes.EnvReady
+        or EventTypes.EnvReused or EventTypes.EnvFailed;
+}
+
+/// <summary>The decisions of <see cref="WarmEnvironment"/>: reuse, restart, purge, and the fallback.</summary>
 public sealed class WarmEnvironmentTests : IDisposable
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -332,6 +339,8 @@ public sealed class WarmEnvironmentTests : IDisposable
         public List<string> Calls { get; } = [];
         public Queue<EnvProbe> Probes { get; } = new();
         public Exception? BuildError { get; init; }
+        public EnvCleanup Cleanup { get; init; } = EnvCleanup.None;
+        public Exception? StopError { get; init; }
         public bool LockTimesOut { get; init; }
 
         public Task<IAsyncDisposable?> LockAsync(int waitSeconds, CancellationToken ct)
@@ -346,7 +355,11 @@ public sealed class WarmEnvironmentTests : IDisposable
             return Task.FromResult(Probes.Count > 1 ? Probes.Dequeue() : Probes.Peek());
         }
 
-        public Task StopOthersAsync(string envKey, CancellationToken ct) { Calls.Add("stop"); return Task.CompletedTask; }
+        public Task<EnvCleanup> StopOthersAsync(string envKey, CancellationToken ct)
+        {
+            Calls.Add("stop");
+            return StopError is null ? Task.FromResult(Cleanup) : Task.FromException<EnvCleanup>(StopError);
+        }
 
         public Task BuildAsync(string envKey, CancellationToken ct)
         {
@@ -383,7 +396,7 @@ public sealed class WarmEnvironmentTests : IDisposable
 
         Assert.Equal("Host=localhost;Port=5432", vars!["ConnectionStrings__postgres"]);
         Assert.Equal(["lock", "probe", "unlock"], host.Calls);
-        var e = Assert.Single(Events(), e => e.Type.StartsWith("env_", StringComparison.Ordinal));
+        var e = Assert.Single(Events(), e => IsEnvEvent(e));
         Assert.Equal(EventTypes.EnvReused, e.Type);
         Assert.Equal("abc123", e.EnvKey);
         Assert.Equal(600, e.UptimeSeconds);
@@ -407,7 +420,49 @@ public sealed class WarmEnvironmentTests : IDisposable
         Assert.NotNull(vars);
         Assert.Equal(["lock", "probe", "stop", "build", "start", "probe", "probe", "record", "unlock"], host.Calls);
         Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady],
-            Events().Where(e => e.Type.StartsWith("env_", StringComparison.Ordinal)).Select(e => e.Type));
+            Events().Where(e => IsEnvEvent(e)).Select(e => e.Type));
+    }
+
+    [Fact]
+    public async Task Changed_AppHost_purges_the_old_environment_and_says_so()
+    {
+        var host = new FakeHost { Cleanup = new EnvCleanup(["old123"], ["flock-next-postgres", "flock-next-neo4j"], ["pgdata", "neo4jdata"]) };
+        host.Probes.Enqueue(new EnvProbe(false, null, null, null, null));
+        host.Probes.Enqueue(new EnvProbe(true, 43, 1, ReadyJson, null));
+
+        Assert.NotNull(await Env(host).PrepareAsync(Ct));
+
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvPurged, EventTypes.EnvReady], Events().Where(IsEnvEvent).Select(e => e.Type));
+        var purged = Events().Single(e => e.Type == EventTypes.EnvPurged);
+        Assert.Equal("abc123", purged.EnvKey);
+        Assert.Equal(["old123"], purged.PreviousEnvKeys!);
+        Assert.Equal(["flock-next-postgres", "flock-next-neo4j"], purged.Containers!);
+        Assert.Equal(["pgdata", "neo4jdata"], purged.Volumes!);
+        Assert.Contains(_log, l => l.Contains("replaced environment old123: removed 2 containers and 2 volumes (flock-next-postgres, flock-next-neo4j)"));
+        // Purged before the new AppHost is built and started.
+        Assert.Equal(["lock", "probe", "stop", "build", "start", "probe", "record", "unlock"], host.Calls);
+    }
+
+    [Fact]
+    public async Task Stale_containers_that_cannot_be_removed_fail_the_environment_instead_of_starting_next_to_them()
+    {
+        var host = new FakeHost { StopError = new EnvStartException("could not stop the previous AppHost and remove its containers: docker not found; cannot remove container 0f3c") };
+        host.Probes.Enqueue(new EnvProbe(false, null, null, null, null));
+
+        Assert.Null(await Env(host).PrepareAsync(Ct));
+
+        Assert.DoesNotContain("build", host.Calls);
+        Assert.Contains("docker not found", Assert.Single(Events(), e => e.Type == EventTypes.EnvFailed).Error);
+    }
+
+    [Fact]
+    public void Cleanup_output_is_parsed_by_kind()
+    {
+        var c = EnvCleanup.Parse("old k1\ncontainer flock-next-postgres\nvolume v1\nvolume v2\nnoise\n");
+        Assert.Equal(["k1"], c.PreviousEnvKeys);
+        Assert.Equal(["flock-next-postgres"], c.Containers);
+        Assert.Equal(["v1", "v2"], c.Volumes);
+        Assert.True(EnvCleanup.Parse("").IsEmpty);
     }
 
     [Fact]
@@ -496,8 +551,11 @@ public sealed class RemoteEnvHostTests : IDisposable
           mkdir -p "$out" && echo stub > "$out/Fake.AppHost.dll" && echo '{}' > "$out/Fake.AppHost.runtimeconfig.json"
           exit 0
         fi
-        # dotnet <dll>: an AppHost. Becomes ready after a moment; stops on SIGTERM.
+        # dotnet <dll>: an AppHost. Creates a "persistent container" (see the fake docker) with itself as creator,
+        # like DCP in the AppHost's session; becomes ready after a moment; stops on SIGTERM.
         trap 'kill "$child" 2>/dev/null; exit 0' TERM
+        state="$(dirname "$0")/docker-state"; mkdir -p "$state"
+        printf 'pg-%s\n%s\nvol-%s \n' $$ $$ $$ > "$state/cid$$"
         sleep 0.3
         printf '{"ready":true,"variables":{"DASHBOARD":"%s","ConnectionStrings__db":"Host=localhost;Password=p'"'"'q"}}' "$ASPNETCORE_URLS" > "$FLOCK_ENV_FILE.tmp"
         mv "$FLOCK_ENV_FILE.tmp" "$FLOCK_ENV_FILE"
@@ -505,8 +563,35 @@ public sealed class RemoteEnvHostTests : IDisposable
         wait "$child"
         """;
 
+    /// <summary>Just enough docker for the env scripts: one file per container (name, creator pid, volumes).</summary>
+    private const string FakeDocker = """
+        #!/usr/bin/env bash
+        dir="$(dirname "$0")"; state="$dir/docker-state"; mkdir -p "$state"
+        case "$1" in
+          ps) ls "$state" ;;
+          inspect)
+            f="$3"; id="$4"
+            [ -f "$state/$id" ] || { echo "Error: No such object: $id" >&2; exit 1; }
+            case "$f" in
+              *Mounts*) sed -n 3p "$state/$id" ;;
+              *creatorProcessId*) sed -n 2p "$state/$id" ;;
+              *) echo "/$(sed -n 1p "$state/$id")" ;;
+            esac ;;
+          rm) id="${*: -1}"; rm "$state/$id" || exit 1 ;;
+          volume) echo "$3" >> "$dir/docker-removed-volumes" ;;
+        esac
+        """;
+
+    private string DockerState => _tools.Combine("docker-state");
+
+    private string[] RecordedContainers() =>
+        File.Exists(_home.Combine("R", "env", "containers")) ? File.ReadAllLines(_home.Combine("R", "env", "containers")) : [];
+
     public RemoteEnvHostTests()
     {
+        var docker = _tools.Combine("docker");
+        File.WriteAllText(docker, FakeDocker);
+        File.SetUnixFileMode(docker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var dotnet = _tools.Combine("dotnet");
         File.WriteAllText(dotnet, FakeDotnet);
         File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -547,7 +632,7 @@ public sealed class RemoteEnvHostTests : IDisposable
     }
 
     private List<string> EnvEvents() => EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile))
-        .Where(e => e.Type.StartsWith("env_", StringComparison.Ordinal)).Select(e => e.Type).ToList();
+        .Where(e => IsEnvEvent(e)).Select(e => e.Type).ToList();
 
     [Fact]
     public async Task Starts_reuses_replaces_reports_and_stops_the_AppHost()
@@ -589,7 +674,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path);
         Assert.Matches(@"local\s+R\s+key2\s+stopped", status.ToString());
 
-        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvReused, EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvReused, EventTypes.EnvStarting, EventTypes.EnvPurged, EventTypes.EnvReady], EnvEvents());
     }
 
     [Fact]
@@ -606,7 +691,58 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
 
         Assert.NotEqual(first, Pid("key1"));
+        // Same envKey: the containers are kept (no envPurged).
         Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
+        Assert.True(File.Exists(Path.Combine(DockerState, $"cid{first}")));
+        Assert.Contains($"key1 cid{first}", RecordedContainers());
+    }
+
+    [Fact]
+    public async Task Changed_envKey_stops_the_old_AppHost_and_purges_its_containers_before_starting()
+    {
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        var first = Pid("key1");
+        Assert.Equal([$"key1 cid{first}"], RecordedContainers());
+
+        Assert.NotNull(await Env("key2").PrepareAsync(Ct));
+        var second = Pid("key2");
+
+        Assert.False(Alive(first));
+        Assert.False(File.Exists(Path.Combine(DockerState, $"cid{first}")));
+        Assert.Equal([$"vol-{first}"], File.ReadAllLines(_tools.Combine("docker-removed-volumes")));
+        Assert.True(File.Exists(Path.Combine(DockerState, $"cid{second}")));
+        Assert.Equal([$"key2 cid{second}"], RecordedContainers());
+
+        var purged = EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile)).Single(e => e.Type == EventTypes.EnvPurged);
+        Assert.Equal("key2", purged.EnvKey);
+        Assert.Equal(["key1"], purged.PreviousEnvKeys!);
+        Assert.Equal([$"pg-{first}"], purged.Containers!);
+        Assert.Equal([$"vol-{first}"], purged.Volumes!);
+
+        // flock env down --purge removes the rest.
+        var down = new StringWriter();
+        Assert.Equal(0, await EnvCommand.DownAsync(_hostsFile, null, purge: true, down, TextWriter.Null, Ct, _home.Path));
+        Assert.Contains($"local: removed container pg-{second}", down.ToString());
+        Assert.Contains($"local: removed volume vol-{second}", down.ToString());
+        Assert.Empty(Directory.EnumerateFiles(DockerState));
+        Assert.Empty(RecordedContainers());
+    }
+
+    [Fact]
+    public async Task Containers_of_an_envKey_whose_new_AppHost_failed_to_build_are_still_purged_next_time()
+    {
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        var first = Pid("key1");
+
+        // The edit that changed the envKey does not compile: key1's AppHost and containers are gone anyway.
+        Assert.Null(await Env("keyB", "AppHost/Broken.AppHost.csproj").PrepareAsync(Ct));
+        Assert.False(Alive(first));
+        Assert.False(File.Exists(Path.Combine(DockerState, $"cid{first}")));
+
+        // Back to key1: a cold start, with nothing stale to purge.
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvStarting, EventTypes.EnvPurged, EventTypes.EnvFailed,
+            EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
     }
 
     [Fact]

@@ -33,10 +33,11 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `shardTimedOut` | same as `shardFinished`, `outcome` `timedOut` | the 900 s shard timeout fired |
 | `shardFinished` with `outcome` `hostLost` | `shard`, `attempt`, `host`, `error` | the SSH connection failed mid-attempt; the shard is queued again without using up its retry |
 | `shardRetried` | `shard`, `attempt` (the next one), `host` (where it failed or was lost) | followed by `shardQueued` |
-| `env_starting` | `host`, `envKey` | the plan has an `environment` and no warm AppHost with this envKey is ready on the host ([warm-env.md](warm-env.md)) |
-| `env_ready` | `host`, `envKey`, `dashboardUrl`, `durationSeconds` (build + start + ready wait) | the environment came up; shards get its variables |
-| `env_reused` | `host`, `envKey`, `dashboardUrl`, `uptimeSeconds` (of the AppHost), `durationSeconds` (of the check) | a warm AppHost with this envKey was ready |
-| `env_failed` | `host`, `envKey`, `error`, `reason` (`check`, `start`, `envKey`), `durationSeconds` | the host runs its shards without the environment |
+| `envStarting` | `host`, `envKey` | the plan has an `environment` and no warm AppHost with this envKey is ready on the host ([warm-env.md](warm-env.md)) |
+| `envPurged` | `host`, `envKey` (the new one), `previousEnvKeys` (whose AppHost was still running), `containers`, `volumes` (names removed) | the AppHost changed: flock stopped the old envKey's AppHost and removed its persistent containers and their volumes before starting the new one |
+| `envReady` | `host`, `envKey`, `dashboardUrl`, `durationSeconds` (purge + build + start + ready wait) | the environment came up; shards get its variables |
+| `envReused` | `host`, `envKey`, `dashboardUrl`, `uptimeSeconds` (of the AppHost), `durationSeconds` (of the check) | a warm AppHost with this envKey was ready |
+| `envFailed` | `host`, `envKey`, `error`, `reason` (`check`, `start`, `envKey`), `durationSeconds` | the host runs its shards without the environment |
 | `runFinished` | `outcome` (`passed`/`failed`/`cancelled`), `exitCode`, `durationSeconds`, `passed`, `failed`, `skipped` | always the last line |
 
 ## `flock ui` API

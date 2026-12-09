@@ -120,14 +120,17 @@ function apply(m, e) {
       if (prev) prev.retried = true;
       break;
     }
-    case "env_starting":
+    case "envStarting":
       host(m, e.host).env = { state: "starting", key: e.envKey };
       break;
-    case "env_reused":
-    case "env_ready":
-      host(m, e.host).env = { state: "warm", key: e.envKey, url: e.dashboardUrl, reused: e.type === "env_reused", seconds: e.durationSeconds, uptime: e.uptimeSeconds };
+    case "envPurged":
+      host(m, e.host).purged = { keys: e.previousEnvKeys || [], containers: e.containers || [], volumes: e.volumes || [] };
       break;
-    case "env_failed":
+    case "envReused":
+    case "envReady":
+      host(m, e.host).env = { state: "warm", key: e.envKey, url: e.dashboardUrl, reused: e.type === "envReused", seconds: e.durationSeconds, uptime: e.uptimeSeconds };
+      break;
+    case "envFailed":
       host(m, e.host).env = { state: "failed", key: e.envKey, error: e.error };
       break;
     case "runFinished":
@@ -340,9 +343,19 @@ function envBadge(m, h) {
     failed: `environment failed; shards run without it\n${(env.error ?? "").split("\n").slice(0, 6).join("\n")}`,
   }[env.state];
   const label = `env ${env.state}`;
-  return env.state === "warm" && /^https?:\/\//.test(env.url ?? "")
+  const badge = env.state === "warm" && /^https?:\/\//.test(env.url ?? "")
     ? `<a class="env-badge warm" href="${esc(env.url)}" target="_blank" rel="noopener" title="${esc(tip)}">${esc(label)}</a>`
     : `<span class="env-badge ${esc(env.state)}" title="${esc(tip)}">${esc(label)}</span>`;
+  return badge + purgedBadge(h.purged);
+}
+
+// The AppHost changed (new envKey): flock removed the old environment's containers before starting the new one.
+function purgedBadge(p) {
+  if (!p) return "";
+  const list = (word, xs) => (xs.length ? `\n${plural(xs.length, word)}: ${xs.join(", ")}` : "");
+  const tip = `AppHost changed: replaced environment ${p.keys.join(", ") || "(directory already gone)"}`
+    + list("container", p.containers) + list("volume", p.volumes);
+  return `<span class="env-badge purged" title="${esc(tip)}">old env purged</span>`;
 }
 
 function hostDetail(h) {
