@@ -53,6 +53,12 @@ flock test --plan plan.json       # run the plan; exit 0 if every shard passed, 
 ```
 
 ```sh
+flock env status [--host a,b]     # warm environments per host: repo, envKey, AppHost alive/ready, uptime, dashboard
+flock env down [--host a,b]       # stop their AppHosts (persistent containers keep running)
+               [--purge]          # also remove the containers and volumes those AppHosts created
+```
+
+```sh
 flock ui                          # live run view at http://localhost:5180
          [--port 5180]
          [--lan]                  # listen on 0.0.0.0 and print the LAN URLs
@@ -73,11 +79,24 @@ start it before, during or after a run, the run itself never depends on it. The 
 and shows the selected one live: one lane per host with its builds and shard attempts in time order, and the failed
 tests (message and stack trace) of a failed shard on click. Event format and API: [docs/events.md](docs/events.md).
 
+## Warm test environment
+
+A plan can name a test AppHost (`"environment": { "appHost": "src/tests/Tests.AppHost/Tests.AppHost.csproj" }`).
+During host preparation, alongside the test build, flock reuses that host's running AppHost if it was built from the
+same AppHost sources (the envKey) and says it is ready; otherwise it builds and starts it, detached, and waits for
+the AppHost to write `FLOCK_ENV_FILE`. Every shard then gets the file's variables (connection strings) plus
+`FLOCK_SHARD_ID`, so fixtures can use the warm Postgres or Neo4j in a namespace of their own instead of starting
+containers. If the environment does not come up on a host, that host runs its shards without it. The AppHost stays
+up after the run; its dashboard is on `http://<host>:18888`, and the live view shows a warm / starting / failed
+badge per host. Contract and details: [docs/warm-env.md](docs/warm-env.md). Try it with
+`samples/aspire-env/run.sh` (needs Docker), twice: the second run reuses the environment.
+
 ## What happens on a host
 
 ```
 ~/.flock/<repoName>/mirror.git      bare mirror; each run pushes refs/flock/<runId>
 ~/.flock/<repoName>/wt-0, wt-1      worktree pool, each guarded by wt-N.lock (flock -n)
+~/.flock/<repoName>/env/<envKey>/   warm environment: AppHost build, env.json, apphost.pid, apphost.log
 ~/.flock/runs/<runId>/              per-run logs, pidfiles, generated runsettings, TRX
 ```
 
@@ -101,6 +120,9 @@ Found or confirmed in the sandbox (below):
 - On a lost host, the job may keep running until it ends on its own, and `refs/flock/<runId>` stays behind in its
   mirror; nothing prunes old refs or `~/.flock/runs/` yet. The worktree lock frees once that host's sshd notices the
   dropped connection.
+- Warm environments use fixed ports (dashboard 18888, OTLP 18889, resource service 18890), so a host keeps one
+  repository's environment warm at a time. Aspire keeps an existing persistent container even when its arguments
+  change in the AppHost; use `flock env down --purge` after such a change.
 - `dotnet build` leaves the C# compiler server (`VBCSCompiler`) running on each host; it exits by itself when idle.
 
 ## Development

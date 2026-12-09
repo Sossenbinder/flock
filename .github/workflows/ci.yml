@@ -19,3 +19,7 @@ jobs:
         run: dotnet test --solution Flock.slnx -c Release --no-build
       - name: Build sandbox AppHost
         run: dotnet build sandbox/AppHost -c Release
+      - name: Build warm-environment sample
+        run: |
+          dotnet build samples/aspire-env/AppHost -c Release
+          dotnet build samples/aspire-env/Sample.Tests -c Release

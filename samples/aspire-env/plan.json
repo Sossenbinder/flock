@@ -1,0 +1,21 @@
+{
+  "repoName": "FlockAspireEnv",
+  "environment": {
+    "appHost": "AppHost/AspireEnv.AppHost.csproj",
+    "readyTimeoutSeconds": 180
+  },
+  "shards": [
+    {
+      "id": "Sample.Tests-orders",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.OrdersTests",
+      "estimatedSeconds": 5
+    },
+    {
+      "id": "Sample.Tests-customers",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.CustomersTests",
+      "estimatedSeconds": 5
+    }
+  ]
+}

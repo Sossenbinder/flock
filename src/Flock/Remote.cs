@@ -98,21 +98,32 @@ public sealed class Remote
     /// <summary>Token in job command arguments that is replaced with the host's absolute run directory.</summary>
     public const string RunDirToken = "@FLOCK_RUN_DIR@";
 
+    /// <summary>Token in job command arguments that is replaced with the host's absolute FLOCK_HOME (~/.flock).</summary>
+    public const string FlockHomeToken = "@FLOCK_HOME@";
+
     /// <summary>
     /// Runs <paramref name="command"/> in <c>$FLOCK_HOME/&lt;workDir&gt;</c> as a supervised job: a new session
     /// (<c>setsid</c>) whose leader writes <c>runs/&lt;runId&gt;/&lt;job&gt;.pid</c>. Output goes to
     /// <c>&lt;job&gt;.log</c>. <paramref name="files"/> (name → content) are written into the run directory first;
     /// <see cref="RunDirToken"/> in arguments is replaced with that directory. When <paramref name="ct"/> fires, the
     /// job's process group is killed through the pidfile before this method throws
-    /// <see cref="OperationCanceledException"/>.
+    /// <see cref="OperationCanceledException"/>. <paramref name="environment"/> is exported to the job.
     /// </summary>
     public async Task<JobResult> RunJobAsync(string runId, string job, string workDir, IReadOnlyList<string> command,
-        IReadOnlyDictionary<string, string>? files, CancellationToken ct)
+        IReadOnlyDictionary<string, string>? files, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         var script = NewScript()
             .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir)
-            .Var("RUN_DIR_TOKEN", RunDirToken)
-            .Array("CMD", command)
+            .Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
+            .Array("CMD", command);
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>())
+        {
+            if (!EnvFile.IsValidVariableName(name))
+                throw new ArgumentException($"invalid environment variable name '{name}'", nameof(environment));
+            script.Line("export " + name + "=\"$(__flock_d '" + BashScript.B64(value) + "')\"");
+        }
+        script
             .Line("""
                 __flock_exit() { echo "__FLOCK_JOB_EXIT=$1"; exit "$1"; }
                 RUN_DIR="$FLOCK_HOME/runs/$RUN_ID"
@@ -131,6 +142,7 @@ public sealed class Remote
         script.Line("""
                 cd "$FLOCK_HOME/$WORKDIR" || __flock_exit 97
                 CMD=( "${CMD[@]//"$RUN_DIR_TOKEN"/"$RUN_DIR"}" )
+                CMD=( "${CMD[@]//"$FLOCK_HOME_TOKEN"/"$FLOCK_HOME"}" )
                 setsid -w bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
                   "$PIDFILE" "$CANCEL" "${CMD[@]}" > "$LOG" 2>&1 < /dev/null &
                 FLOCK_CHILD=$!
@@ -368,7 +380,7 @@ public sealed class Remote
     /// the lease is disposed, when the connection drops, or when this process dies. Returns null if all
     /// <paramref name="poolSize"/> worktrees are taken.
     /// </summary>
-    public async Task<WorktreeLease?> AcquireWorktreeAsync(string repo, int poolSize, CancellationToken ct)
+    public async Task<LockLease?> AcquireWorktreeAsync(string repo, int poolSize, CancellationToken ct)
     {
         var script = NewScript().Var("REPO", repo).Var("POOL", poolSize.ToString()).Line(UtilLinuxFlock).Line("""
             BASE="$FLOCK_HOME/$REPO"
@@ -387,6 +399,41 @@ public sealed class Remote
             echo BUSY
             """);
 
+        var lease = await HoldLockAsync(script, ct);
+        if (lease is null)
+            return null;
+        lease.Index = int.Parse(lease.Status!.AsSpan(7));
+        return lease;
+    }
+
+    /// <summary>
+    /// Waits up to <paramref name="waitSeconds"/> for the warm-environment lock of <paramref name="repo"/>
+    /// (<c>~/.flock/&lt;repo&gt;/env/.lock</c>), so that only one run at a time checks, builds or starts a host's
+    /// environment. Returns null when the wait times out.
+    /// </summary>
+    public async Task<LockLease?> AcquireEnvLockAsync(string repo, int waitSeconds, CancellationToken ct)
+    {
+        var script = NewScript().Var("REPO", repo).Var("WAIT", waitSeconds.ToString()).Line(UtilLinuxFlock).Line("""
+            DIR="$FLOCK_HOME/$REPO/env"
+            mkdir -p "$DIR" || exit 1
+            exec 9>"$DIR/.lock"
+            if __flock_util -w "$WAIT" 9; then
+              echo "LOCKED 0"
+              read -r _ || true
+              exit 0
+            fi
+            echo BUSY
+            """);
+        return await HoldLockAsync(script, ct);
+    }
+
+    /// <summary>
+    /// Runs a lock script that prints <c>LOCKED …</c> and then blocks reading stdin, or prints <c>BUSY</c>. The lock
+    /// is held by that remote bash, so it is released when the lease is disposed, when the connection drops, or when
+    /// this process dies.
+    /// </summary>
+    private async Task<LockLease?> HoldLockAsync(BashScript script, CancellationToken ct)
+    {
         var release = new CancellationTokenSource();
         var kill = new CancellationTokenSource();
         var firstLine = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -419,14 +466,14 @@ public sealed class Remote
             throw;
         }
 
-        var lease = new WorktreeLease(this, process, release, kill);
+        var lease = new LockLease(this, process, release, kill);
         try
         {
             var done = await Task.WhenAny(firstLine.Task, process).WaitAsync(ct);
             if (done == firstLine.Task && firstLine.Task.Result.StartsWith("LOCKED ", StringComparison.Ordinal)
-                && int.TryParse(firstLine.Task.Result.AsSpan(7), out var index))
+                && int.TryParse(firstLine.Task.Result.AsSpan(7), out _))
             {
-                lease.Index = index;
+                lease.Status = firstLine.Task.Result;
                 return lease;
             }
 
@@ -434,7 +481,7 @@ public sealed class Remote
             if (firstLine.Task.IsCompletedSuccessfully && firstLine.Task.Result == "BUSY")
                 return null;
             throw new InvalidOperationException(
-                $"could not take a worktree lock on {Name}: {stderr.ToString().Trim()}".TrimEnd(' ', ':'));
+                $"could not take a lock on {Name}: {stderr.ToString().Trim()}".TrimEnd(' ', ':'));
         }
         catch
         {
@@ -444,8 +491,8 @@ public sealed class Remote
     }
 }
 
-/// <summary>A held worktree lock. Disposing releases it (gracefully, then by killing the holder).</summary>
-public sealed class WorktreeLease : IAsyncDisposable
+/// <summary>A held lock (worktree or environment). Disposing releases it (gracefully, then by killing the holder).</summary>
+public sealed class LockLease : IAsyncDisposable
 {
     private readonly Remote _remote;
     private readonly Task<CommandResult> _holder;
@@ -453,7 +500,7 @@ public sealed class WorktreeLease : IAsyncDisposable
     private readonly CancellationTokenSource _kill;
     private int _disposed;
 
-    internal WorktreeLease(Remote remote, Task<CommandResult> holder, CancellationTokenSource release, CancellationTokenSource kill)
+    internal LockLease(Remote remote, Task<CommandResult> holder, CancellationTokenSource release, CancellationTokenSource kill)
     {
         _remote = remote;
         _holder = holder;
@@ -464,6 +511,9 @@ public sealed class WorktreeLease : IAsyncDisposable
     public int Index { get; internal set; } = -1;
 
     public string HostName => _remote.Name;
+
+    /// <summary>The first line the holder script printed (<c>LOCKED …</c>).</summary>
+    public string? Status { get; internal set; }
 
     /// <summary>True while the lock-holder process is alive (the lock is held).</summary>
     public bool IsHeld => !_holder.IsCompleted;

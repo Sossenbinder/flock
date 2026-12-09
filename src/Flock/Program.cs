@@ -19,9 +19,7 @@ var busyOption = new Option<bool>("--include-busy") { Description = "Also use ho
 var test = new Command("test", "Run a shard plan across the configured hosts") { planOption, jsonOption, hostOption, busyOption };
 test.SetAction((parse, ct) =>
 {
-    var hostNames = parse.GetValue(hostOption)?
-        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-        .ToList();
+    var hostNames = HostNames(parse.GetValue(hostOption));
     var options = new TestRunOptions(
         parse.GetValue(planOption)!,
         parse.GetValue(jsonOption),
@@ -37,7 +35,21 @@ var ui = new Command("ui", "Serve the live run view of flock test runs") { portO
 ui.SetAction((parse, ct) =>
     UiCommand.RunAsync(new UiOptions(parse.GetValue(portOption), parse.GetValue(lanOption)), Console.Out, Console.Error, ct));
 
-var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, ui, hostsOption };
+List<string>? HostNames(string? value) =>
+    value?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
+var envHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
+var purgeOption = new Option<bool>("--purge") { Description = "Also remove the environment's persistent containers and their volumes" };
+var envStatus = new Command("status", "Show each host's warm environments: repo, envKey, AppHost alive and ready, uptime, dashboard") { envHostOption };
+envStatus.SetAction((parse, ct) =>
+    EnvCommand.StatusAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), Console.Out, Console.Error, ct));
+var envDown = new Command("down", "Stop the warm environments' AppHosts") { envHostOption, purgeOption };
+envDown.SetAction((parse, ct) =>
+    EnvCommand.DownAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), parse.GetValue(purgeOption),
+        Console.Out, Console.Error, ct));
+var env = new Command("env", "Manage the warm test environments flock keeps on each host (docs/warm-env.md)") { envStatus, envDown };
+
+var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, ui, env, hostsOption };
 
 // Ctrl-C / SIGTERM cancel the run; cleanup (killing remote process groups, deleting refs, releasing locks) then runs
 // to completion. System.CommandLine's own handling would force-exit after 2 s, so it is turned off. A second

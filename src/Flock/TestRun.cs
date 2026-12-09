@@ -19,7 +19,9 @@ public sealed record RunContext(
     string RepoRoot,
     string Commit,
     string LocalRunDir,
-    string? BaseRunsettings);
+    string? BaseRunsettings,
+    string? EnvKey = null,
+    string? EnvKeyError = null);
 
 public static class ExitCodes
 {
@@ -35,8 +37,11 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 {
     public const int WorktreePoolSize = 2;
 
-    private WorktreeLease? _lease;
+    private LockLease? _lease;
     private bool _refPushed;
+    private IReadOnlyDictionary<string, string>? _envVariables;
+    private readonly Dictionary<string, int> _shardIndex = run.Plan.Shards
+        .Select((s, i) => (s.Id, i)).ToDictionary(x => x.Id, x => x.i, StringComparer.Ordinal);
 
     public string Name => remote.Name;
     public int Slots => remote.Host.Slots;
@@ -64,6 +69,39 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         if (!checkout.Ok)
             throw new InvalidOperationException($"checkout failed: {checkout.ErrorText}");
 
+        // The warm environment comes up alongside the test build (docs/warm-env.md).
+        using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var envTask = PrepareEnvironmentAsync(envCts.Token);
+        try
+        {
+            await BuildTestsAsync(ct);
+        }
+        catch
+        {
+            await envCts.CancelAsync();
+            try { await envTask; } catch (OperationCanceledException) { }
+            throw;
+        }
+        _envVariables = await envTask;
+        return true;
+    }
+
+    private Task<IReadOnlyDictionary<string, string>?> PrepareEnvironmentAsync(CancellationToken ct)
+    {
+        if (run.Plan.Environment is not { } spec)
+            return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
+        if (run.EnvKey is null)
+        {
+            log($"[{Name}] warning: no environment for this run: {run.EnvKeyError}");
+            events?.Append(new RunEvent { Type = EventTypes.EnvFailed, Host = Name, Error = run.EnvKeyError, Reason = "envKey" });
+            return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
+        }
+        var host = new RemoteEnvHost(remote, Repo, run.RunId, spec.AppHost, () => WorkDir);
+        return Task.Run(() => new WarmEnvironment(host, Name, run.EnvKey, spec, events, log).PrepareAsync(ct), ct);
+    }
+
+    private async Task BuildTestsAsync(CancellationToken ct)
+    {
         var projects = run.Plan.Shards.Select(s => s.Project).Distinct(StringComparer.Ordinal).ToList();
         for (var i = 0; i < projects.Count; i++)
         {
@@ -101,7 +139,6 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 Type = EventTypes.BuildFinished, Host = Name, Project = projects[i], DurationSeconds = Seconds(sw.Elapsed),
             });
         }
-        return true;
     }
 
     public async Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct)
@@ -112,14 +149,29 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         var job = $"{Name}.{shard.Id}.a{attempt}";
         var trx = attempt == 1 ? $"{shard.Id}.trx" : $"{shard.Id}.attempt{attempt}.trx";
         var (command, files) = ShardCommand(shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings);
+        var environment = ShardEnvironment(_envVariables, run.RunId, _shardIndex[shard.Id], attempt);
 
-        var result = await remote.RunJobAsync(run.RunId, job, WorkDir, command, files, ct);
+        var result = await remote.RunJobAsync(run.RunId, job, WorkDir, command, files, ct, environment);
         if (result.HostLost)
             throw new HostLostException(result.OutputTail);
 
         var localTrx = Path.Combine(run.LocalRunDir, Name, trx);
         var fetched = await remote.FetchAsync(run.RunId, trx, localTrx, ct);
         return new ShardExecution(result.ExitCode, fetched ? localTrx : null, result.ExitCode == 0 ? null : result.OutputTail);
+    }
+
+    /// <summary>
+    /// The environment of one shard attempt: the warm environment's variables (when it is up on this host) plus
+    /// <c>FLOCK_SHARD_ID</c>, which every attempt gets.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> ShardEnvironment(IReadOnlyDictionary<string, string>? envVariables,
+        string runId, int shardIndex, int attempt)
+    {
+        var env = new Dictionary<string, string>(envVariables ?? new Dictionary<string, string>(), StringComparer.Ordinal)
+        {
+            [ShardIds.Variable] = ShardIds.For(runId, shardIndex, attempt),
+        };
+        return env;
     }
 
     /// <summary>
@@ -293,7 +345,26 @@ public static class TestCommand
             return ExitCodes.Cancelled;
         }
 
-        var run = new RunContext(runId, plan, repoRoot, snapshot.Commit, localRunDir, baseRunsettings);
+        string? envKey = null, envKeyError = null;
+        if (plan.Environment is { } environment)
+        {
+            try
+            {
+                envKey = await EnvKey.ComputeAsync(repoRoot, snapshot.Commit, environment.AppHost, ct);
+                Log($"environment {environment.AppHost}: envKey {envKey}");
+            }
+            catch (Exception ex) when (ex is GitException or PlanException)
+            {
+                envKeyError = ex.Message;
+                Log($"warning: no warm environment for this run: {ex.Message}");
+            }
+            catch (OperationCanceledException)
+            {
+                return ExitCodes.Cancelled;
+            }
+        }
+
+        var run = new RunContext(runId, plan, repoRoot, snapshot.Commit, localRunDir, baseRunsettings, envKey, envKeyError);
 
         // The event log is written for every run, UI or not; nothing below depends on a UI process.
         using var events = RunEventLog.Create(o.StateDir ?? StateDir.Default, runId, repoRoot, plan.RepoName, Log);
@@ -308,6 +379,7 @@ public static class TestCommand
             ResultsDir = localRunDir,
             Hosts = hosts.Select(h => new RunHostInfo(h.Name, h.Ssh, h.Slots)).ToList(),
             Shards = plan.Shards.Select(s => new RunShardInfo(s.Id, s.Project, s.EstimatedSeconds)).ToList(),
+            EnvKey = envKey,
         });
         Log($"live view: {UiCommand.RunUrl(runId)} (while `flock ui` runs)");
 

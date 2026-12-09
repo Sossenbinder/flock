@@ -1,0 +1,630 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Flock.Tests;
+
+public sealed class EnvKeyTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static Task<string> Git(string dir, params string[] args) => Flock.Git.RunAsync(dir, args, Ct);
+
+    private sealed class Repo : IDisposable
+    {
+        public TempDir Dir { get; } = new();
+
+        public async Task WriteAsync(string path, string content)
+        {
+            var full = Dir.Combine(path.Split('/'));
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            await File.WriteAllTextAsync(full, content, Ct);
+        }
+
+        public void Delete(string path) => File.Delete(Dir.Combine(path.Split('/')));
+
+        /// <summary>The envKey of the working tree as flock computes it: on a snapshot commit.</summary>
+        public async Task<string> KeyAsync(string appHost = "src/tests/AppHost/AppHost.csproj")
+        {
+            var snapshot = await Snapshot.CreateAsync(Dir.Path, Ct);
+            return await EnvKey.ComputeAsync(Dir.Path, snapshot.Commit, appHost, Ct);
+        }
+
+        public void Dispose() => Dir.Dispose();
+    }
+
+    private static async Task<Repo> NewRepoAsync()
+    {
+        var repo = new Repo();
+        await Git(repo.Dir.Path, "init", "-q", "-b", "main");
+        await repo.WriteAsync("src/tests/AppHost/AppHost.csproj", "<Project />");
+        await repo.WriteAsync("src/tests/AppHost/Program.cs", "// v1");
+        await repo.WriteAsync("src/tests/Other.Tests/Tests.cs", "// tests");
+        await repo.WriteAsync("README.md", "readme");
+        return repo;
+    }
+
+    [Fact]
+    public async Task Key_is_16_hex_chars_and_stable_across_snapshots_of_the_same_content()
+    {
+        using var repo = await NewRepoAsync();
+
+        var first = await repo.KeyAsync();
+        var second = await repo.KeyAsync();
+
+        Assert.Matches("^[0-9a-f]{16}$", first);
+        Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public async Task Changes_outside_the_AppHost_and_its_build_files_keep_the_key()
+    {
+        using var repo = await NewRepoAsync();
+        var before = await repo.KeyAsync();
+
+        await repo.WriteAsync("README.md", "changed");
+        await repo.WriteAsync("src/tests/Other.Tests/Tests.cs", "// changed");
+        await repo.WriteAsync("src/tests/Other.Tests/Directory.Build.props", "<Project />"); // not on the AppHost's path
+
+        Assert.Equal(before, await repo.KeyAsync());
+    }
+
+    [Theory]
+    [InlineData("src/tests/AppHost/Program.cs")]               // a file of the AppHost project
+    [InlineData("src/tests/AppHost/Properties/launch.json")]   // a new file in its directory
+    [InlineData("Directory.Build.props")]                       // repo root
+    [InlineData("Directory.Packages.props")]
+    [InlineData("global.json")]
+    [InlineData("src/Directory.Build.props")]                   // a parent directory
+    [InlineData("src/tests/AppHost/Directory.Build.props")]     // the AppHost's own directory
+    public async Task Changing_the_AppHost_directory_or_a_build_file_on_its_path_changes_the_key(string path)
+    {
+        using var repo = await NewRepoAsync();
+        var before = await repo.KeyAsync();
+
+        await repo.WriteAsync(path, "<!-- new -->");
+        var after = await repo.KeyAsync();
+
+        Assert.NotEqual(before, after);
+    }
+
+    [Fact]
+    public async Task Removing_a_build_file_changes_the_key()
+    {
+        using var repo = await NewRepoAsync();
+        await repo.WriteAsync("global.json", "{}");
+        var with = await repo.KeyAsync();
+
+        repo.Delete("global.json");
+
+        Assert.NotEqual(with, await repo.KeyAsync());
+    }
+
+    [Fact]
+    public async Task AppHost_at_the_repo_root_is_keyed_on_the_whole_tree()
+    {
+        using var repo = await NewRepoAsync();
+        await repo.WriteAsync("AppHost.csproj", "<Project />");
+        var before = await repo.KeyAsync("AppHost.csproj");
+
+        await repo.WriteAsync("README.md", "changed");
+
+        Assert.NotEqual(before, await repo.KeyAsync("AppHost.csproj"));
+    }
+
+    [Fact]
+    public async Task AppHost_missing_from_the_snapshot_is_a_plan_error()
+    {
+        using var repo = await NewRepoAsync();
+
+        var ex = await Assert.ThrowsAsync<PlanException>(() => repo.KeyAsync("src/tests/Nope/Nope.csproj"));
+        Assert.Contains("not in the snapshot", ex.Message);
+    }
+}
+
+public sealed class EnvFileTests
+{
+    [Fact]
+    public void Ready_file_with_variables()
+    {
+        var env = EnvFile.Parse("""
+            { "ready": true, "variables": { "ConnectionStrings__postgres": "Host=localhost;Port=5432;Password=a\"b", "NEO4J_URI": "bolt://localhost:7687" } }
+            """);
+
+        Assert.True(env.Ready);
+        Assert.Equal("Host=localhost;Port=5432;Password=a\"b", env.Variables["ConnectionStrings__postgres"]);
+        Assert.Equal("bolt://localhost:7687", env.Variables["NEO4J_URI"]);
+    }
+
+    [Theory]
+    [InlineData("""{ "ready": false, "variables": {} }""")]
+    [InlineData("""{ "variables": { "A": "1" } }""")]
+    [InlineData("""{ "ready": "true" }""")]
+    public void Anything_but_ready_true_is_not_ready(string json) => Assert.False(EnvFile.Parse(json).Ready);
+
+    [Fact]
+    public void Missing_variables_is_an_empty_set() => Assert.Empty(EnvFile.Parse("""{ "ready": true }""").Variables);
+
+    [Theory]
+    [InlineData("""{ "ready": true""", "not valid JSON")]
+    [InlineData("""[ "ready" ]""", "must be a JSON object")]
+    [InlineData("""{ "ready": true, "variables": [ "A" ] }""", "variables must be an object")]
+    [InlineData("""{ "ready": true, "variables": { "A": 1 } }""", "'A' must be a string")]
+    [InlineData("""{ "ready": true, "variables": { "has space": "x" } }""", "'has space' is not a usable")]
+    [InlineData("""{ "ready": true, "variables": { "1A": "x" } }""", "'1A' is not a usable")]
+    [InlineData("""{ "ready": true, "variables": { "FLOCK_SHARD_ID": "x" } }""", "set by flock")]
+    public void Invalid_files_are_rejected(string json, string message)
+    {
+        var ex = Assert.Throws<EnvFileException>(() => EnvFile.Parse(json));
+        Assert.Contains(message, ex.Message);
+    }
+}
+
+public sealed class EnvReadyWaitTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(10);
+
+    private static Func<CancellationToken, Task<EnvProbe>> Sequence(params EnvProbe[] probes)
+    {
+        var i = 0;
+        return _ => Task.FromResult(probes[Math.Min(i++, probes.Length - 1)]);
+    }
+
+    private static EnvProbe Alive(string? json = null, string? log = null) => new(true, 42, 1, json, log);
+
+    [Fact]
+    public async Task Waits_until_the_file_says_ready()
+    {
+        var calls = 0;
+        var probes = Sequence(Alive(), Alive("""{ "ready": false }"""), Alive("""{ "ready": true, "variables": { "A": "1" } }"""));
+
+        var env = await EnvReadyWait.WaitAsync(c => { calls++; return probes(c); }, TimeSpan.FromSeconds(10), Interval, Ct);
+
+        Assert.Equal(3, calls);
+        Assert.Equal("1", env.Variables["A"]);
+    }
+
+    [Fact]
+    public async Task Times_out_with_the_end_of_the_AppHost_log()
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var ex = await Assert.ThrowsAsync<EnvStartException>(() =>
+            EnvReadyWait.WaitAsync(Sequence(Alive(log: "pulling neo4j:5-enterprise")), TimeSpan.FromMilliseconds(300), Interval, Ct));
+
+        Assert.StartsWith("not ready after 0 s", ex.Message);
+        Assert.Contains("pulling neo4j:5-enterprise", ex.Message);
+        Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Fails_at_once_when_the_AppHost_exits()
+    {
+        var ex = await Assert.ThrowsAsync<EnvStartException>(() =>
+            EnvReadyWait.WaitAsync(Sequence(Alive(), new EnvProbe(false, null, null, null, "Unhandled exception: port 18888 in use")),
+                TimeSpan.FromMinutes(5), Interval, Ct));
+
+        Assert.Contains("exited before it was ready", ex.Message);
+        Assert.Contains("port 18888 in use", ex.Message);
+    }
+
+    [Fact]
+    public async Task Ready_file_left_by_an_AppHost_that_then_exited_still_counts()
+    {
+        // The probe reads env.json and the pid separately; ready wins over a race with a late exit.
+        var env = await EnvReadyWait.WaitAsync(Sequence(new EnvProbe(false, null, null, """{ "ready": true }""", null)),
+            TimeSpan.FromSeconds(1), Interval, Ct);
+        Assert.True(env.Ready);
+    }
+
+    [Fact]
+    public async Task Unparsable_env_file_fails_at_once()
+    {
+        var ex = await Assert.ThrowsAsync<EnvStartException>(() =>
+            EnvReadyWait.WaitAsync(Sequence(Alive("""{ "ready": true, "variables": { "A": 1 } }""")), TimeSpan.FromMinutes(5), Interval, Ct));
+        Assert.Contains("must be a string", ex.Message);
+    }
+
+    [Fact]
+    public async Task Cancellation_stops_the_wait()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            EnvReadyWait.WaitAsync(Sequence(Alive()), TimeSpan.FromMinutes(5), Interval, cts.Token));
+    }
+}
+
+public sealed class ShardIdTests
+{
+    private static readonly Regex Format = new("^[a-z][a-z0-9]{0,29}$");
+
+    [Fact]
+    public void Ids_are_lowercase_alphanumeric_start_with_a_letter_and_fit_in_30_chars()
+    {
+        foreach (var runId in new[] { "20261209-100150-d15a18", "x", new string('r', 128) })
+            foreach (var (index, attempt) in new[] { (0, 1), (5, 2), (9999, 99), (99_999, 999) })
+            {
+                var id = ShardIds.For(runId, index, attempt);
+                Assert.Matches(Format, id);
+                Assert.True(id.Length <= ShardIds.MaxLength, id);
+            }
+    }
+
+    [Fact]
+    public void Ids_are_unique_per_shard_attempt_and_run()
+    {
+        var ids = new HashSet<string>();
+        foreach (var runId in new[] { "20261209-100150-d15a18", "20261209-100150-d15a19" })
+            for (var index = 0; index < 200; index++)
+                for (var attempt = 1; attempt <= 12; attempt++)
+                    Assert.True(ids.Add(ShardIds.For(runId, index, attempt)), $"{runId} {index} {attempt}");
+    }
+
+    [Fact]
+    public void Same_run_shard_and_attempt_give_the_same_id() =>
+        Assert.Equal(ShardIds.For("20261209-100150-d15a18", 3, 2), ShardIds.For("20261209-100150-d15a18", 3, 2));
+
+    [Fact]
+    public void Every_shard_attempt_gets_FLOCK_SHARD_ID_and_the_environment_variables_when_there_are_some()
+    {
+        var with = RemoteHostExecutor.ShardEnvironment(new Dictionary<string, string> { ["ConnectionStrings__postgres"] = "Host=x" }, "run1", 4, 2);
+        var without = RemoteHostExecutor.ShardEnvironment(null, "run1", 4, 2);
+
+        Assert.Equal(ShardIds.For("run1", 4, 2), with[ShardIds.Variable]);
+        Assert.Equal("Host=x", with["ConnectionStrings__postgres"]);
+        Assert.Equal([ShardIds.Variable], without.Keys);
+    }
+}
+
+public sealed class EnvironmentPlanTests
+{
+    private const string Shards = """ "shards": [ { "id": "a", "project": "A/A.csproj" } ] """;
+
+    [Fact]
+    public void Plan_without_environment_has_none() => Assert.Null(PlanParser.Parse($$"""{ "repoName": "R", {{Shards}} }""").Environment);
+
+    [Fact]
+    public void Environment_with_default_timeout()
+    {
+        var plan = PlanParser.Parse($$"""{ "repoName": "R", "environment": { "appHost": "src/tests/AppHost/AppHost.csproj" }, {{Shards}} }""");
+        Assert.Equal(new EnvironmentSpec("src/tests/AppHost/AppHost.csproj", 180), plan.Environment);
+    }
+
+    [Fact]
+    public void Environment_with_timeout() =>
+        Assert.Equal(30, PlanParser.Parse($$"""{ "repoName": "R", "environment": { "appHost": "A.csproj", "readyTimeoutSeconds": 30 }, {{Shards}} }""")
+            .Environment!.ReadyTimeoutSeconds);
+
+    [Theory]
+    [InlineData("""{ }""", "appHost is required")]
+    [InlineData("""{ "appHost": "/abs/A.csproj" }""", "relative to the repository root")]
+    [InlineData("""{ "appHost": "../A.csproj" }""", "must not contain '..'")]
+    [InlineData("""{ "appHost": "src/AppHost" }""", "must be a .csproj")]
+    [InlineData("""{ "appHost": "A.csproj", "readyTimeoutSeconds": 0 }""", "at least 1")]
+    public void Invalid_environment_is_a_plan_error(string environment, string message)
+    {
+        var ex = Assert.Throws<PlanException>(() => PlanParser.Parse($$"""{ "repoName": "R", "environment": {{environment}}, {{Shards}} }"""));
+        Assert.Contains(message, ex.Message);
+    }
+}
+
+/// <summary>The decisions of <see cref="WarmEnvironment"/>: reuse, restart, and the fallback.</summary>
+public sealed class WarmEnvironmentTests : IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly TempDir _state = new();
+    private readonly RunEventLog _events;
+    private readonly List<string> _log = [];
+
+    public WarmEnvironmentTests() =>
+        _events = RunEventLog.Create(_state.Path, "run1", "/repo", "R", _ => { });
+
+    public void Dispose()
+    {
+        _events.Dispose();
+        _state.Dispose();
+    }
+
+    private sealed class FakeHost : IEnvHost
+    {
+        public List<string> Calls { get; } = [];
+        public Queue<EnvProbe> Probes { get; } = new();
+        public Exception? BuildError { get; init; }
+        public bool LockTimesOut { get; init; }
+
+        public Task<IAsyncDisposable?> LockAsync(int waitSeconds, CancellationToken ct)
+        {
+            Calls.Add("lock");
+            return Task.FromResult<IAsyncDisposable?>(LockTimesOut ? null : new Releaser(Calls));
+        }
+
+        public Task<EnvProbe> ProbeAsync(string envKey, CancellationToken ct)
+        {
+            Calls.Add("probe");
+            return Task.FromResult(Probes.Count > 1 ? Probes.Dequeue() : Probes.Peek());
+        }
+
+        public Task StopOthersAsync(string envKey, CancellationToken ct) { Calls.Add("stop"); return Task.CompletedTask; }
+
+        public Task BuildAsync(string envKey, CancellationToken ct)
+        {
+            Calls.Add("build");
+            return BuildError is null ? Task.CompletedTask : Task.FromException(BuildError);
+        }
+
+        public Task<string> StartAsync(string envKey, CancellationToken ct) { Calls.Add("start"); return Task.FromResult("http://10.0.0.5:18888"); }
+
+        public Task RecordContainersAsync(string envKey, CancellationToken ct) { Calls.Add("record"); return Task.CompletedTask; }
+
+        public Task<string?> DashboardUrlAsync(string envKey, CancellationToken ct) => Task.FromResult<string?>("http://10.0.0.5:18888");
+
+        private sealed class Releaser(List<string> calls) : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() { calls.Add("unlock"); return ValueTask.CompletedTask; }
+        }
+    }
+
+    private const string ReadyJson = """{ "ready": true, "variables": { "ConnectionStrings__postgres": "Host=localhost;Port=5432" } }""";
+
+    private WarmEnvironment Env(FakeHost host) =>
+        new(host, "h1", "abc123", new EnvironmentSpec("AppHost/AppHost.csproj", 5), _events, _log.Add) { PollInterval = TimeSpan.FromMilliseconds(10) };
+
+    private List<RunEvent> Events() => EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile)).ToList();
+
+    [Fact]
+    public async Task Warm_AppHost_with_a_ready_file_is_reused_without_building()
+    {
+        var host = new FakeHost();
+        host.Probes.Enqueue(new EnvProbe(true, 42, 600, ReadyJson, null));
+
+        var vars = await Env(host).PrepareAsync(Ct);
+
+        Assert.Equal("Host=localhost;Port=5432", vars!["ConnectionStrings__postgres"]);
+        Assert.Equal(["lock", "probe", "unlock"], host.Calls);
+        var e = Assert.Single(Events(), e => e.Type.StartsWith("env_", StringComparison.Ordinal));
+        Assert.Equal(EventTypes.EnvReused, e.Type);
+        Assert.Equal("abc123", e.EnvKey);
+        Assert.Equal(600, e.UptimeSeconds);
+        Assert.Equal("http://10.0.0.5:18888", e.DashboardUrl);
+    }
+
+    [Theory]
+    [InlineData(false, ReadyJson)]                 // AppHost gone, stale file
+    [InlineData(true, null)]                       // running, no file yet (a run that gave up waiting)
+    [InlineData(true, """{ "ready": false }""")]
+    [InlineData(true, "{ not json")]
+    public async Task Anything_but_alive_and_ready_restarts_the_AppHost(bool alive, string? json)
+    {
+        var host = new FakeHost();
+        host.Probes.Enqueue(new EnvProbe(alive, alive ? 42 : null, null, json, null));
+        host.Probes.Enqueue(new EnvProbe(true, 43, 1, null, null));
+        host.Probes.Enqueue(new EnvProbe(true, 43, 2, ReadyJson, null));
+
+        var vars = await Env(host).PrepareAsync(Ct);
+
+        Assert.NotNull(vars);
+        Assert.Equal(["lock", "probe", "stop", "build", "start", "probe", "probe", "record", "unlock"], host.Calls);
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady],
+            Events().Where(e => e.Type.StartsWith("env_", StringComparison.Ordinal)).Select(e => e.Type));
+    }
+
+    [Fact]
+    public async Task Failed_AppHost_build_falls_back_to_no_environment_with_a_warning_event()
+    {
+        var host = new FakeHost { BuildError = new EnvStartException("building AppHost/AppHost.csproj failed (exit 1):\nerror CS1002") };
+        host.Probes.Enqueue(new EnvProbe(false, null, null, null, null));
+
+        var vars = await Env(host).PrepareAsync(Ct);
+
+        Assert.Null(vars);
+        var failed = Assert.Single(Events(), e => e.Type == EventTypes.EnvFailed);
+        Assert.Equal("h1", failed.Host);
+        Assert.Contains("error CS1002", failed.Error);
+        Assert.Contains(_log, l => l.Contains("warning: environment abc123 is not available, running shards without it"));
+        Assert.Equal("unlock", host.Calls[^1]);
+    }
+
+    [Fact]
+    public async Task AppHost_that_never_gets_ready_falls_back_after_the_timeout()
+    {
+        var host = new FakeHost();
+        host.Probes.Enqueue(new EnvProbe(false, null, null, null, null));
+        host.Probes.Enqueue(new EnvProbe(true, 43, 1, null, "waiting for neo4j"));
+        var env = new WarmEnvironment(host, "h1", "abc123", new EnvironmentSpec("A.csproj", 1), _events, _log.Add)
+        {
+            PollInterval = TimeSpan.FromMilliseconds(50),
+        };
+
+        var vars = await env.PrepareAsync(Ct);
+
+        Assert.Null(vars);
+        var failed = Assert.Single(Events(), e => e.Type == EventTypes.EnvFailed);
+        Assert.Contains("not ready after 1 s", failed.Error);
+        Assert.Contains("waiting for neo4j", failed.Error);
+    }
+
+    [Fact]
+    public async Task Lock_held_too_long_by_another_run_falls_back()
+    {
+        var vars = await Env(new FakeHost { LockTimesOut = true }).PrepareAsync(Ct);
+
+        Assert.Null(vars);
+        Assert.Contains("environment lock", Assert.Single(Events(), e => e.Type == EventTypes.EnvFailed).Error);
+    }
+
+    [Fact]
+    public async Task Cancellation_is_not_swallowed_by_the_fallback()
+    {
+        using var cts = new CancellationTokenSource();
+        var host = new FakeHost();
+        host.Probes.Enqueue(new EnvProbe(false, null, null, null, null));
+        host.Probes.Enqueue(new EnvProbe(true, 43, 1, null, null));
+        var prepare = Env(host).PrepareAsync(cts.Token);
+
+        await Task.Delay(100, Ct);
+        await cts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prepare);
+        Assert.DoesNotContain(Events(), e => e.Type == EventTypes.EnvFailed);
+    }
+}
+
+/// <summary>
+/// The host-side env scripts against the local host, with a fake <c>dotnet</c>: <c>dotnet build</c> writes a stub
+/// build output and <c>dotnet &lt;dll&gt;</c> plays an AppHost that writes the environment file.
+/// </summary>
+[System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+public sealed class RemoteEnvHostTests : IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly TempDir _home = new();
+    private readonly TempDir _tools = new();
+    private readonly TempDir _state = new();
+    private readonly RunEventLog _events;
+    private readonly Remote _remote;
+    private readonly string _hostsFile;
+
+    private const string FakeDotnet = """
+        #!/usr/bin/env bash
+        if [ "$1" = build ]; then
+          out=""; proj="$2"
+          while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+          case "$proj" in *Broken*) echo "Program.cs(3,1): error CS1002: ; expected"; exit 1 ;; esac
+          mkdir -p "$out" && echo stub > "$out/Fake.AppHost.dll" && echo '{}' > "$out/Fake.AppHost.runtimeconfig.json"
+          exit 0
+        fi
+        # dotnet <dll>: an AppHost. Becomes ready after a moment; stops on SIGTERM.
+        trap 'kill "$child" 2>/dev/null; exit 0' TERM
+        sleep 0.3
+        printf '{"ready":true,"variables":{"DASHBOARD":"%s","ConnectionStrings__db":"Host=localhost;Password=p'"'"'q"}}' "$ASPNETCORE_URLS" > "$FLOCK_ENV_FILE.tmp"
+        mv "$FLOCK_ENV_FILE.tmp" "$FLOCK_ENV_FILE"
+        sleep 300 & child=$!
+        wait "$child"
+        """;
+
+    public RemoteEnvHostTests()
+    {
+        var dotnet = _tools.Combine("dotnet");
+        File.WriteAllText(dotnet, FakeDotnet);
+        File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var host = new HostConfig("local", null, 1, dotnet);
+        _remote = new Remote(host, _home.Path);
+        Directory.CreateDirectory(_home.Combine("R", "wt-0"));
+        _events = RunEventLog.Create(_state.Path, "run1", "/repo", "R", _ => { });
+        _hostsFile = _state.Combine("hosts.json");
+        File.WriteAllText(_hostsFile, JsonSerializer.Serialize(new[] { new { name = "local", slots = 1, dotnet } }));
+    }
+
+    public void Dispose()
+    {
+        // Stop whatever fake AppHost a failed test left behind.
+        foreach (var pidFile in Directory.EnumerateFiles(_home.Path, "apphost.pid", SearchOption.AllDirectories))
+            if (int.TryParse(File.ReadAllText(pidFile).Trim(), out var pid))
+                try { System.Diagnostics.Process.GetProcessById(pid).Kill(entireProcessTree: true); } catch { /* gone */ }
+        _events.Dispose();
+        _home.Dispose();
+        _tools.Dispose();
+        _state.Dispose();
+    }
+
+    private WarmEnvironment Env(string key, string appHost = "AppHost/Fake.AppHost.csproj") =>
+        new(new RemoteEnvHost(_remote, "R", "run1", appHost, () => "R/wt-0"), "local", key, new EnvironmentSpec(appHost, 20), _events, _ => { })
+        {
+            PollInterval = TimeSpan.FromMilliseconds(100),
+        };
+
+    private string EnvDir(string key) => _home.Combine("R", "env", key);
+
+    private int Pid(string key) => int.Parse(File.ReadAllText(Path.Combine(EnvDir(key), "apphost.pid")).Trim());
+
+    private static bool Alive(int pid)
+    {
+        try { return !System.Diagnostics.Process.GetProcessById(pid).HasExited; }
+        catch (ArgumentException) { return false; }
+    }
+
+    private List<string> EnvEvents() => EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile))
+        .Where(e => e.Type.StartsWith("env_", StringComparison.Ordinal)).Select(e => e.Type).ToList();
+
+    [Fact]
+    public async Task Starts_reuses_replaces_reports_and_stops_the_AppHost()
+    {
+        // Start: built into the env dir, started detached with FLOCK_ENV_FILE and the dashboard URL.
+        var vars = await Env("key1").PrepareAsync(Ct);
+        Assert.NotNull(vars);
+        Assert.Matches(@"^http://[0-9.]+:18888$", vars["DASHBOARD"]);
+        Assert.Equal("Host=localhost;Password=p'q", vars["ConnectionStrings__db"]);
+        Assert.True(File.Exists(Path.Combine(EnvDir("key1"), "bin", "Fake.AppHost.dll")));
+        var first = Pid("key1");
+        Assert.True(Alive(first));
+
+        // Reuse: same AppHost, nothing rebuilt.
+        File.Delete(Path.Combine(EnvDir("key1"), "bin", "Fake.AppHost.runtimeconfig.json"));
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        Assert.Equal(first, Pid("key1"));
+        Assert.False(File.Exists(Path.Combine(EnvDir("key1"), "bin", "Fake.AppHost.runtimeconfig.json")));
+
+        // flock env status sees it.
+        var status = new StringWriter();
+        Assert.Equal(0, await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path));
+        Assert.Matches(@"local\s+R\s+key1\s+running\s+yes\s+\d+ s\s+http://[0-9.]+:18888", status.ToString());
+
+        // A new envKey stops the old AppHost and removes its directory.
+        Assert.NotNull(await Env("key2").PrepareAsync(Ct));
+        Assert.False(Alive(first));
+        Assert.False(Directory.Exists(EnvDir("key1")));
+        var second = Pid("key2");
+        Assert.True(Alive(second));
+
+        // The AppHost outlives the run, so stopping it is flock env down's job.
+        var down = new StringWriter();
+        Assert.Equal(0, await EnvCommand.DownAsync(_hostsFile, null, purge: false, down, TextWriter.Null, Ct, _home.Path));
+        Assert.Contains("local: stopped the AppHost of R (envKey key2)", down.ToString());
+        Assert.False(Alive(second));
+
+        status = new StringWriter();
+        await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path);
+        Assert.Matches(@"local\s+R\s+key2\s+stopped", status.ToString());
+
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvReused, EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
+    }
+
+    [Fact]
+    public async Task Dead_AppHost_is_restarted()
+    {
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        var first = Pid("key1");
+        using (var apphost = System.Diagnostics.Process.GetProcessById(first))
+        {
+            apphost.Kill(entireProcessTree: true);
+            await apphost.WaitForExitAsync(Ct);
+        }
+
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+
+        Assert.NotEqual(first, Pid("key1"));
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
+    }
+
+    [Fact]
+    public async Task AppHost_that_does_not_build_falls_back()
+    {
+        var vars = await Env("key1", "AppHost/Broken.AppHost.csproj").PrepareAsync(Ct);
+
+        Assert.Null(vars);
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvFailed], EnvEvents());
+        var failed = EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile)).Single(e => e.Type == EventTypes.EnvFailed);
+        Assert.Contains("error CS1002", failed.Error);
+    }
+
+    [Fact]
+    public async Task Status_with_no_environments_says_none()
+    {
+        var status = new StringWriter();
+        Assert.Equal(0, await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path));
+        Assert.Matches(@"local\s+-\s+-\s+none", status.ToString());
+    }
+}

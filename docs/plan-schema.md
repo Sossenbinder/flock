@@ -26,6 +26,7 @@ Example: [`samples/plan.json`](../samples/plan.json).
 | `repoName` | string | yes | Names the per-host directory `~/.flock/<repoName>/` (bare mirror and worktree pool). Letters, digits, `.`, `_`, `-`. |
 | `runsettings` | string or null | no | Repo-relative path of a `.runsettings` file. Used as the base for each shard's generated runsettings (see below). Read from the snapshot commit, so uncommitted edits count. |
 | `shards` | array | yes | At least one shard. |
+| `environment` | object or null | no | A test AppHost each host keeps warm across runs: `{ "appHost": "<repo-relative .csproj>", "readyTimeoutSeconds": 180 }` (timeout optional, default 180). See [warm-env.md](warm-env.md). |
 
 ## Shard
 

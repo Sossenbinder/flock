@@ -288,6 +288,22 @@ button { font: inherit; color: inherit; }
 .lane-body .row { position: relative; height: 34px; }
 .lane-body .row + .row { margin-top: 4px; }
 .lane-note { padding: 12px; font-size: 13px; color: var(--muted); }
+
+.env-badge {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+  text-decoration: none;
+}
+.env-badge.warm { border-color: transparent; background: var(--pass-soft); color: var(--pass); }
+a.env-badge.warm:hover { text-decoration: underline; }
+.env-badge.starting { border-color: transparent; background: var(--accent-soft); color: var(--accent); }
+.env-badge.failed { border-color: transparent; background: var(--fail-soft); color: var(--fail); }
 .lane.off .lane-head { opacity: 0.65; }
 
 .block {

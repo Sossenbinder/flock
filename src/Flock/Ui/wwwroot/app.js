@@ -120,6 +120,16 @@ function apply(m, e) {
       if (prev) prev.retried = true;
       break;
     }
+    case "env_starting":
+      host(m, e.host).env = { state: "starting", key: e.envKey };
+      break;
+    case "env_reused":
+    case "env_ready":
+      host(m, e.host).env = { state: "warm", key: e.envKey, url: e.dashboardUrl, reused: e.type === "env_reused", seconds: e.durationSeconds, uptime: e.uptimeSeconds };
+      break;
+    case "env_failed":
+      host(m, e.host).env = { state: "failed", key: e.envKey, error: e.error };
+      break;
     case "runFinished":
       m.finished = e;
       m.end = t;
@@ -318,6 +328,23 @@ function hostAttempts(m, name) {
   return [...m.attempts.values()].filter((a) => a.host === name).sort((a, b) => a.start - b.start);
 }
 
+// Warm environment badge (docs/warm-env.md): warm, starting, failed, or none. Only shown for runs whose plan has
+// an environment.
+function envBadge(m, h) {
+  if (!m.info?.envKey && ![...m.hosts.values()].some((x) => x.env)) return "";
+  const env = h.env ?? { state: "none" };
+  const tip = {
+    none: "no warm environment on this host (yet)",
+    starting: `starting environment ${env.key ?? ""}`,
+    warm: `${env.reused ? `reused environment ${env.key}, AppHost up ${fmtDur(env.uptime)}` : `started environment ${env.key} in ${fmtDur(env.seconds)}`}${env.url ? `\ndashboard ${env.url}` : ""}`,
+    failed: `environment failed; shards run without it\n${(env.error ?? "").split("\n").slice(0, 6).join("\n")}`,
+  }[env.state];
+  const label = `env ${env.state}`;
+  return env.state === "warm" && /^https?:\/\//.test(env.url ?? "")
+    ? `<a class="env-badge warm" href="${esc(env.url)}" target="_blank" rel="noopener" title="${esc(tip)}">${esc(label)}</a>`
+    : `<span class="env-badge ${esc(env.state)}" title="${esc(tip)}">${esc(label)}</span>`;
+}
+
 function hostDetail(h) {
   if (h.status === "joined") return [h.ssh || "this machine", plural(h.slots, "slot")].join(" · ");
   if (h.status === "pending") return "probing…";
@@ -341,7 +368,7 @@ function renderTimeline(m, span, now) {
   const gridHtml = `<div class="grid">${ticks.map((s) => `<i style="left:${(100 * s) / span}%"></i>`).join("")}</div>`;
 
   const lanes = [...m.hosts.values()].map((h) => {
-    const head = `<div class="lane-head"><div class="name"><span class="dot ${h.status === "joined" ? "passed" : h.status === "pending" ? "" : "failed"}"></span>${esc(h.name)}</div>
+    const head = `<div class="lane-head"><div class="name"><span class="dot ${h.status === "joined" ? "passed" : h.status === "pending" ? "" : "failed"}"></span>${esc(h.name)}${envBadge(m, h)}</div>
       <div class="detail" title="${esc(h.reason || "")}">${esc(hostDetail(h))}</div></div>`;
     if (h.status === "skipped" || (h.status === "pending" && !h.builds.length)) {
       return `<div class="lane off">${head}<div class="lane-body">${gridHtml}<div class="lane-note">${esc(h.status === "skipped" ? "not used in this run" : "waiting…")}</div></div></div>`;
@@ -403,7 +430,7 @@ function renderList(m, span, now) {
     items.sort((p, q) => p.start - q.start);
     const body = items.length ? items.map((i) => i.html).join("")
       : `<div class="lane-note">${esc(h.status === "skipped" ? "not used in this run" : h.status === "dropped" ? (h.reason?.split("\n")[0] || "dropped") : "waiting…")}</div>`;
-    return `<section class="host-card"><div class="lane-head"><span class="name">${esc(h.name)}</span><span class="detail">${esc(hostDetail(h))}</span></div>${body}</section>`;
+    return `<section class="host-card"><div class="lane-head"><span class="name">${esc(h.name)}</span>${envBadge(m, h)}<span class="detail">${esc(hostDetail(h))}</span></div>${body}</section>`;
   }).join("")}</div>`;
 }
 

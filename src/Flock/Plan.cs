@@ -5,7 +5,15 @@ using System.Text.RegularExpressions;
 namespace Flock;
 
 /// <summary>A shard plan as emitted by the planner (see docs/plan-schema.md).</summary>
-public sealed record TestPlan(string RepoName, string? Runsettings, IReadOnlyList<Shard> Shards);
+public sealed record TestPlan(string RepoName, string? Runsettings, IReadOnlyList<Shard> Shards, EnvironmentSpec? Environment = null);
+
+/// <summary>
+/// The plan's optional <c>environment</c>: a test AppHost that each host keeps warm across runs (docs/warm-env.md).
+/// </summary>
+public sealed record EnvironmentSpec(string AppHost, int ReadyTimeoutSeconds = EnvironmentSpec.DefaultReadyTimeoutSeconds)
+{
+    public const int DefaultReadyTimeoutSeconds = 180;
+}
 
 /// <summary>One shard. <see cref="Filter"/> is opaque and passed to <c>dotnet test --filter</c> unchanged.</summary>
 public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds)
@@ -36,6 +44,13 @@ public static partial class PlanParser
         public string? RepoName { get; set; }
         public string? Runsettings { get; set; }
         public List<RawShard?>? Shards { get; set; }
+        public RawEnvironment? Environment { get; set; }
+    }
+
+    private sealed class RawEnvironment
+    {
+        public string? AppHost { get; set; }
+        public int? ReadyTimeoutSeconds { get; set; }
     }
 
     private sealed class RawShard
@@ -97,7 +112,22 @@ public static partial class PlanParser
             shards.Add(new Shard(s.Id, s.Project, string.IsNullOrEmpty(s.Filter) ? null : s.Filter, estimate));
         }
 
-        return new TestPlan(raw.RepoName, raw.Runsettings, shards);
+        return new TestPlan(raw.RepoName, raw.Runsettings, shards, ParseEnvironment(raw.Environment));
+    }
+
+    private static EnvironmentSpec? ParseEnvironment(RawEnvironment? env)
+    {
+        if (env is null)
+            return null;
+        if (string.IsNullOrWhiteSpace(env.AppHost))
+            throw new PlanException("plan.environment.appHost is required");
+        ValidateRelativePath(env.AppHost, "plan.environment.appHost");
+        if (!env.AppHost.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+            throw new PlanException($"plan.environment.appHost '{env.AppHost}' must be a .csproj file");
+        var timeout = env.ReadyTimeoutSeconds ?? EnvironmentSpec.DefaultReadyTimeoutSeconds;
+        if (timeout < 1)
+            throw new PlanException("plan.environment.readyTimeoutSeconds must be at least 1");
+        return new EnvironmentSpec(env.AppHost, timeout);
     }
 
     private static void ValidateRelativePath(string path, string what)

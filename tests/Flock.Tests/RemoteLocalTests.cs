@@ -42,6 +42,25 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact]
+    public async Task Job_environment_arrives_verbatim_and_tokens_are_replaced()
+    {
+        var env = new Dictionary<string, string>
+        {
+            ["ConnectionStrings__postgres"] = "Host=localhost;Password=a'b\"c$HOME`id`;",
+            ["FLOCK_SHARD_ID"] = "fabc123a1",
+            ["MULTI"] = "line1\nline2",
+        };
+
+        var result = await _remote.RunJobAsync("run1", "envjob", "work",
+            ["bash", "-c", "printf '%s\\0' \"$ConnectionStrings__postgres\" \"$FLOCK_SHARD_ID\" \"$MULTI\" \"$1\" > env.bin", "-", $"{Remote.FlockHomeToken}/x"],
+            null, Ct, env);
+
+        Assert.Equal(0, result.ExitCode);
+        var received = (await File.ReadAllTextAsync(_home.Combine("work", "env.bin"), Ct)).Split('\0')[..^1];
+        Assert.Equal([env["ConnectionStrings__postgres"], "fabc123a1", "line1\nline2", _home.Combine("x")], received);
+    }
+
+    [Fact]
     public async Task Failed_job_reports_exit_code_and_log_tail()
     {
         var result = await _remote.RunJobAsync("run1", "failjob", "work", ["bash", "-c", "echo building; echo 'error CS1002' >&2; exit 3"], null, Ct);
