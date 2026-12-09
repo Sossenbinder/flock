@@ -370,7 +370,7 @@ public sealed class Remote
     /// util-linux <c>flock</c>, looked up on the system's default PATH (<c>command -p</c>), so a <c>flock</c> earlier on
     /// the user's PATH (this tool, installed as a .NET global tool in ~/.dotnet/tools) cannot shadow it.
     /// </summary>
-    private const string UtilLinuxFlock = """
+    internal const string UtilLinuxFlock = """
         if command -pv flock >/dev/null 2>&1; then __flock_util() { command -p flock "$@"; }; else __flock_util() { flock "$@"; }; fi
         """;
 

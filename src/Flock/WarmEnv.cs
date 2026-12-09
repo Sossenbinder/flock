@@ -168,6 +168,102 @@ public sealed record EnvCleanup(IReadOnlyList<string> PreviousEnvKeys, IReadOnly
     }
 }
 
+/// <summary>
+/// The ports of one environment's AppHost (<c>ports.json</c> in its env directory): the dashboard (on the host's LAN
+/// address), the dashboard's OTLP endpoint and the AppHost's resource service (both on localhost).
+/// </summary>
+public sealed record EnvPorts(int Dashboard, int Otlp, int ResourceService)
+{
+    /// <summary>Allocation starts here: Aspire's usual dashboard port, so a host's first environment keeps it.</summary>
+    public const int First = 18888;
+    public const int Last = 19887;
+
+    private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IEnumerable<int> All => [Dashboard, Otlp, ResourceService];
+
+    public string ToJson() => JsonSerializer.Serialize(this, Json);
+
+    /// <summary>Null when <paramref name="json"/> is not a ports.json with three valid ports.</summary>
+    public static EnvPorts? TryParse(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            var p = JsonSerializer.Deserialize<EnvPorts>(json, Json);
+            return p is not null && p.All.All(x => x is > 0 and < 65536) && p.All.Distinct().Count() == 3 ? p : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Ports for an environment that is about to start. Each of <paramref name="previous"/>'s ports is kept while it is
+    /// free (not listening and not recorded by another environment), so a restarted AppHost keeps its dashboard URL;
+    /// the others are the lowest free ports from <see cref="First"/>.
+    /// </summary>
+    public static EnvPorts Allocate(EnvPorts? previous, IReadOnlySet<int> listening, IReadOnlySet<int> reserved)
+    {
+        var taken = new HashSet<int>(listening);
+        taken.UnionWith(reserved);
+        int? Keep(int? port) => port is { } p && !taken.Contains(p) && taken.Add(p) ? p : null;
+        var (dashboard, otlp, resources) = (Keep(previous?.Dashboard), Keep(previous?.Otlp), Keep(previous?.ResourceService));
+
+        int Next()
+        {
+            for (var port = First; port <= Last; port++)
+                if (taken.Add(port))
+                    return port;
+            throw new EnvStartException($"no free port between {First} and {Last} for the AppHost");
+        }
+        return new EnvPorts(dashboard ?? Next(), otlp ?? Next(), resources ?? Next());
+    }
+}
+
+/// <summary>What the host said about ports before an AppHost starts.</summary>
+public sealed record EnvPortsQuery(EnvPorts? Previous, IReadOnlySet<int> Listening, IReadOnlySet<int> Reserved)
+{
+    /// <summary>
+    /// Parses <c>previous &lt;base64 ports.json&gt;</c>, <c>reserved &lt;base64 ports.json&gt;</c> and
+    /// <c>listen &lt;hex port&gt;</c> (from /proc/net/tcp) lines.
+    /// </summary>
+    public static EnvPortsQuery Parse(string stdout)
+    {
+        EnvPorts? previous = null;
+        HashSet<int> listening = [], reserved = [];
+        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var space = line.IndexOf(' ');
+            if (space < 0)
+                continue;
+            var (kind, value) = (line[..space], line[(space + 1)..]);
+            switch (kind)
+            {
+                case "listen" when int.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var port):
+                    listening.Add(port);
+                    break;
+                case "previous":
+                    previous = EnvPorts.TryParse(Decode(value));
+                    break;
+                case "reserved" when EnvPorts.TryParse(Decode(value)) is { } other:
+                    reserved.UnionWith(other.All);
+                    break;
+            }
+        }
+        return new EnvPortsQuery(previous, listening, reserved);
+
+        static string? Decode(string b64)
+        {
+            try { return Encoding.UTF8.GetString(Convert.FromBase64String(b64)); }
+            catch (FormatException) { return null; }
+        }
+    }
+}
+
 /// <summary>What one look at a host's environment directory found.</summary>
 public sealed record EnvProbe(bool Alive, int? Pid, double? UptimeSeconds, string? EnvJson, string? LogTail);
 
@@ -349,9 +445,8 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
 /// </summary>
 public sealed class RemoteEnvHost(Remote remote, string repo, string runId, string appHost, Func<string> workDir) : IEnvHost
 {
-    public const int DashboardPort = 18888;
-    public const int OtlpPort = 18889;
-    public const int ResourceServicePort = 18890;
+    /// <summary>Exit code of the start script when another environment took one of the chosen ports meanwhile.</summary>
+    private const int PortsTakenExit = 75;
 
     /// <summary>Shell helpers shared by the env scripts (also used by <c>flock env</c>).</summary>
     internal const string Functions = """
@@ -481,13 +576,48 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             throw new EnvStartException($"building {appHost} failed (exit {result.ExitCode}):\n{string.Join('\n', result.OutputTail.Split('\n').TakeLast(25))}");
     }
 
+    /// <summary>What the host says about ports: this env's ports.json, other envs' ports.json, listening TCP ports.</summary>
+    public async Task<EnvPortsQuery> QueryPortsAsync(string envKey, CancellationToken ct)
+    {
+        var r = await remote.RunScriptAsync(Script(envKey).Line("""
+            [ -s "$ENV_DIR/ports.json" ] && echo "previous $(base64 -w0 < "$ENV_DIR/ports.json")"
+            for f in "$FLOCK_HOME"/*/env/*/ports.json; do
+              [ -f "$f" ] && [ "$f" != "$ENV_DIR/ports.json" ] && echo "reserved $(base64 -w0 < "$f")"
+            done
+            # Listening TCP sockets (state 0A), any address; the port is hex.
+            awk '$4 == "0A" { n = split($2, a, ":"); print "listen " a[n] }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+            exit 0
+            """), ct);
+        if (!r.Ok)
+            throw new EnvStartException($"could not look at the host's ports: {r.ErrorText}");
+        return EnvPortsQuery.Parse(r.StdOut);
+    }
+
     public async Task<string> StartAsync(string envKey, CancellationToken ct)
     {
+        for (var attempt = 1; ; attempt++)
+        {
+            var query = await QueryPortsAsync(envKey, ct);
+            var ports = EnvPorts.Allocate(query.Previous, query.Listening, query.Reserved);
+            var r = await StartWithPortsAsync(envKey, ports, ct);
+            if (r.ExitCode == PortsTakenExit && attempt < 3)
+                continue; // another environment on this host recorded one of them in between; choose again
+            if (!r.Ok)
+                throw new EnvStartException($"could not start the AppHost: {r.ErrorText}");
+            return r.StdOut.Trim().Split('\n')[^1];
+        }
+    }
+
+    private async Task<ScriptResult> StartWithPortsAsync(string envKey, EnvPorts ports, CancellationToken ct)
+    {
         var stem = Path.GetFileNameWithoutExtension(appHost.Split('/')[^1]);
-        var r = await remote.RunScriptAsync(Script(envKey).Var("STEM", stem)
-            .Var("DASH_PORT", DashboardPort.ToString(CultureInfo.InvariantCulture))
-            .Var("OTLP_PORT", OtlpPort.ToString(CultureInfo.InvariantCulture))
-            .Var("RES_PORT", ResourceServicePort.ToString(CultureInfo.InvariantCulture))
+        return await remote.RunScriptAsync(Script(envKey).Var("STEM", stem)
+            .Var("DASH_PORT", ports.Dashboard.ToString(CultureInfo.InvariantCulture))
+            .Var("OTLP_PORT", ports.Otlp.ToString(CultureInfo.InvariantCulture))
+            .Var("RES_PORT", ports.ResourceService.ToString(CultureInfo.InvariantCulture))
+            .Var("PORTS_JSON", ports.ToJson())
+            .Var("PORTS_TAKEN", PortsTakenExit.ToString(CultureInfo.InvariantCulture))
+            .Line(Remote.UtilLinuxFlock)
             .Line("""
             cd "$ENV_DIR" || exit 1
             DLL="$ENV_DIR/bin/$STEM.dll"
@@ -496,6 +626,17 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
               [ -n "$rc" ] || { echo "no AppHost build output in $ENV_DIR/bin" >&2; exit 1; }
               DLL="$ENV_DIR/${rc%.runtimeconfig.json}.dll"
             fi
+            # Record the ports under a host-wide lock, so two repos starting at once cannot both take them.
+            exec 8>"$FLOCK_HOME/.env-ports.lock"
+            __flock_util -w 30 8 || { echo "could not take $FLOCK_HOME/.env-ports.lock" >&2; exit 1; }
+            for f in "$FLOCK_HOME"/*/env/*/ports.json; do
+              [ -f "$f" ] && [ "$f" != "$ENV_DIR/ports.json" ] || continue
+              for p in $(grep -o '[0-9][0-9]*' "$f"); do
+                case " $DASH_PORT $OTLP_PORT $RES_PORT " in *" $p "*) echo "port $p is taken by $f" >&2; exit "$PORTS_TAKEN" ;; esac
+              done
+            done
+            printf '%s\n' "$PORTS_JSON" > ports.json.tmp && mv -f ports.json.tmp ports.json || exit 1
+            exec 8>&-
             # The dashboard listens on the host's LAN address, so it can be opened from other machines.
             LAN="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
             [ -n "$LAN" ] || LAN="$(hostname -I 2>/dev/null | awk '{ print $1 }')"
@@ -515,9 +656,6 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             [ -s apphost.pid ] || { echo "the AppHost did not start" >&2; exit 1; }
             echo "http://$LAN:$DASH_PORT"
             """), ct);
-        if (!r.Ok)
-            throw new EnvStartException($"could not start the AppHost: {r.ErrorText}");
-        return r.StdOut.Trim().Split('\n')[^1];
     }
 
     public async Task RecordContainersAsync(string envKey, CancellationToken ct)

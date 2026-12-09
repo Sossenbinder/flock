@@ -87,9 +87,11 @@ same AppHost sources (the envKey) and says it is ready; otherwise it builds and 
 the AppHost to write `FLOCK_ENV_FILE`. Every shard then gets the file's variables (connection strings) plus
 `FLOCK_SHARD_ID`, so fixtures can use the warm Postgres or Neo4j in a namespace of their own instead of starting
 containers. If the environment does not come up on a host, that host runs its shards without it. The AppHost stays
-up after the run; its dashboard is on `http://<host>:18888`, and the live view shows a warm / starting / failed
-badge per host. Contract and details: [docs/warm-env.md](docs/warm-env.md). Try it with
+up after the run. Each environment gets its own dashboard port (18888 for a host's first, then the next free ones),
+so several repos can stay warm on one host; `flock env status` prints the URLs, and the live view shows a warm /
+starting / failed badge per host that links to the dashboard. Contract and details: [docs/warm-env.md](docs/warm-env.md). Try it with
 `samples/aspire-env/run.sh` (needs Docker), twice: the second run reuses the environment.
+`FLOCK_SAMPLE_NAME=Other samples/aspire-env/run.sh` runs a copy as a second repository next to it.
 
 ## What happens on a host
 
@@ -120,10 +122,9 @@ Found or confirmed in the sandbox (below):
 - On a lost host, the job may keep running until it ends on its own, and `refs/flock/<runId>` stays behind in its
   mirror; nothing prunes old refs or `~/.flock/runs/` yet. The worktree lock frees once that host's sshd notices the
   dropped connection.
-- Warm environments use fixed ports (dashboard 18888, OTLP 18889, resource service 18890), so a host keeps one
-  repository's environment warm at a time. Changing the AppHost (a new envKey) removes the old environment's
-  containers and volumes on the next run, because Aspire would otherwise keep an existing persistent container
-  with its old settings; that run starts cold.
+- Changing the AppHost (a new envKey) removes the old environment's containers and volumes on the next run, because
+  Aspire would otherwise keep an existing persistent container with its old settings; that run starts cold.
+- `flock env down` acts on every repository's environment on the selected hosts; there is no per-repo filter yet.
 - `dotnet build` leaves the C# compiler server (`VBCSCompiler`) running on each host; it exits by itself when idle.
 
 ## Development

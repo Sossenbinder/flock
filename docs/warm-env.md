@@ -30,7 +30,7 @@ Today every shard starts its own Postgres, Neo4j, MinIO and Redis containers thr
 - **The AppHost outlives the run.** It is NOT stopped when the run ends; staying warm is the point.
 - **`flock env status [--host]`** shows, per host, the repo, envKey, whether the AppHost is alive and ready, its uptime and its dashboard URL. **`flock env down [--host] [--purge]`** stops the AppHost; `--purge` also removes its persistent containers and volumes.
 - **Events and UI.** New events `envReused`, `envStarting`, `envPurged`, `envReady`, `envFailed`, camelCase like flock's other events (an earlier draft of this design named them `env_reused` and so on). In the UI, each host lane shows a small badge: warm, starting, failed, or none, plus "old env purged" when `envPurged` happened.
-- **Dashboard.** The AppHost dashboard runs on a fixed port per host (18888, anonymous access, bound to the host's LAN address) and `flock env status` prints its URL.
+- **Dashboard.** Each environment's AppHost dashboard runs on its own port (anonymous access, bound to the host's LAN address), so several repos can keep an environment warm on one host at once. flock picks free ports when the environment starts, records them in `~/.flock/<repo>/env/<envKey>/ports.json` and reuses them on restart while they are still free. `flock env status` prints each environment's dashboard URL and the UI host badge links to it. (An earlier draft fixed the port at 18888 per host.)
 
 ## NEXT side
 
@@ -52,7 +52,7 @@ What the flock side does where the design above leaves a detail to the implement
   parent up to the repository root (MSBuild and the SDK pick these up from any parent). It is computed once per run on
   the snapshot commit, so uncommitted changes count. If `appHost` is not in the snapshot, every host logs
   `envFailed` and the run goes on without the environment.
-- **Layout.** Besides `bin/`, `env.json`, `apphost.pid` and `apphost.log` in `~/.flock/<repo>/env/<envKey>/`,
+- **Layout.** Besides `bin/`, `env.json`, `apphost.pid`, `apphost.log` and `ports.json` in `~/.flock/<repo>/env/<envKey>/`,
   `~/.flock/<repo>/env/` holds `.lock` (one run at a time checks, builds or starts a host's environment; another
   run waits for it, then reuses what it started) and `containers` (one `<envKey> <container id>` line per persistent
   container flock's AppHosts created; see `--purge`).
@@ -67,12 +67,23 @@ What the flock side does where the design above leaves a detail to the implement
 - **Build.** `dotnet build <appHost> -c Release -o ~/.flock/<repo>/env/<envKey>/bin` in the run's worktree, in
   parallel with the test build. Shards on a host start once both are done (or the environment has failed).
 - **Start.** `setsid` makes the AppHost a session leader; it runs `dotnet <envDir>/bin/<AppHost>.dll` with
-  `FLOCK_ENV_FILE`, `DOTNET_ENVIRONMENT=Development`, `ASPNETCORE_URLS=http://<LAN address>:18888`,
-  `ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL=http://localhost:18889`, `ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL=http://localhost:18890`,
+  `FLOCK_ENV_FILE`, `DOTNET_ENVIRONMENT=Development`, `ASPNETCORE_URLS=http://<LAN address>:<dashboard>`,
+  `ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL=http://localhost:<otlp>`, `ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL=http://localhost:<resourceService>`,
   `ASPIRE_ALLOW_UNSECURED_TRANSPORT=true` and `ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true`. The LAN address is
   the source address of the host's default route (`ip -4 route get`), else the first of `hostname -I`, else
-  127.0.0.1. These ports are fixed per host, so one host can keep one repository's environment warm at a time;
-  a second repository's AppHost would fail to bind and fall back.
+  127.0.0.1.
+- **Ports.** `ports.json` is `{"dashboard":18888,"otlp":18889,"resourceService":18890}`. Before each start flock
+  reads the host's listening TCP ports (`/proc/net/tcp`, `/proc/net/tcp6`) and every other environment's
+  `ports.json` (all repos). Each port of this environment's previous `ports.json` is kept while it is in neither set,
+  so a restarted AppHost keeps its dashboard URL; any other port is the lowest free one from 18888 up (to 19887). A
+  host's first environment therefore gets 18888-18890, a second one 18891-18893. The start script re-checks the
+  other environments' `ports.json` and writes its own under a host-wide lock (`~/.flock/.env-ports.lock`) and picks
+  again if another repo took a port meanwhile. Ports of a stopped environment stay reserved until its directory goes
+  (a new envKey deletes the old one). A new envKey starts with no `ports.json`, but usually gets the same ports
+  back, as the old directory's were freed just before.
+- **Several repos on one host.** Each repo has its own env directory, lock, ports and containers record. Their
+  AppHosts must not use the same container names (Aspire would share a fixed-name persistent container between
+  them, and purging one would break the other), so give each repo's test AppHost its own names.
 - **Ready wait.** flock looks at `env.json` once a second. It gives up when the AppHost exits or after
   `readyTimeoutSeconds`, with the end of `apphost.log` in the `envFailed` event. An AppHost that timed out is left
   running (a slow first image pull can still finish); the next run restarts it unless it is ready by then.

@@ -316,6 +316,80 @@ internal static class EnvEventFilter
         or EventTypes.EnvReused or EventTypes.EnvFailed;
 }
 
+public sealed class EnvPortsTests
+{
+    private static readonly IReadOnlySet<int> None = new HashSet<int>();
+
+    [Fact]
+    public void First_environment_gets_the_first_three_ports() =>
+        Assert.Equal(new EnvPorts(18888, 18889, 18890), EnvPorts.Allocate(null, None, None));
+
+    [Fact]
+    public void Listening_and_other_environments_ports_are_skipped() =>
+        Assert.Equal(new EnvPorts(18890, 18893, 18894),
+            EnvPorts.Allocate(null, new HashSet<int> { 18888, 18892 }, new HashSet<int> { 18889, 18891 }));
+
+    [Fact]
+    public void Previous_ports_are_reused_while_free_even_when_lower_ones_are()
+    {
+        var previous = new EnvPorts(18900, 18901, 18902);
+        Assert.Equal(previous, EnvPorts.Allocate(previous, new HashSet<int> { 18950 }, None));
+    }
+
+    [Fact]
+    public void Only_the_taken_previous_port_moves_and_never_onto_a_kept_one()
+    {
+        var previous = new EnvPorts(18889, 18888, 18890);
+
+        var ports = EnvPorts.Allocate(previous, new HashSet<int> { 18889 }, None);
+
+        Assert.Equal(new EnvPorts(18891, 18888, 18890), ports);
+    }
+
+    [Fact]
+    public void Previous_port_recorded_by_another_environment_is_not_reused() =>
+        Assert.Equal(new EnvPorts(18888, 18901, 18902),
+            EnvPorts.Allocate(new EnvPorts(18900, 18901, 18902), None, new HashSet<int> { 18900 }));
+
+    [Fact]
+    public void No_free_port_left_is_an_environment_failure()
+    {
+        var all = Enumerable.Range(EnvPorts.First, EnvPorts.Last - EnvPorts.First).ToHashSet(); // leaves one
+        var ex = Assert.Throws<EnvStartException>(() => EnvPorts.Allocate(null, all, None));
+        Assert.Contains("no free port", ex.Message);
+    }
+
+    [Fact]
+    public void Ports_json_round_trips_and_bad_files_are_ignored()
+    {
+        var ports = new EnvPorts(18888, 18889, 18890);
+        Assert.Equal("""{"dashboard":18888,"otlp":18889,"resourceService":18890}""", ports.ToJson());
+        Assert.Equal(ports, EnvPorts.TryParse(ports.ToJson()));
+        Assert.Null(EnvPorts.TryParse(""));
+        Assert.Null(EnvPorts.TryParse("{ nope"));
+        Assert.Null(EnvPorts.TryParse("""{"dashboard":18888,"otlp":18888,"resourceService":18890}"""));
+        Assert.Null(EnvPorts.TryParse("""{"dashboard":0,"otlp":18889,"resourceService":18890}"""));
+    }
+
+    [Fact]
+    public void Host_query_output_is_parsed()
+    {
+        string B64(EnvPorts p) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(p.ToJson()));
+        var q = EnvPortsQuery.Parse($"""
+            previous {B64(new EnvPorts(18900, 18901, 18902))}
+            reserved {B64(new EnvPorts(18888, 18889, 18890))}
+            reserved not-base64
+            listen 49D0
+            listen 0016
+            garbage
+            """);
+
+        Assert.Equal(new EnvPorts(18900, 18901, 18902), q.Previous);
+        Assert.Equal(new HashSet<int> { 18888, 18889, 18890 }, q.Reserved);
+        Assert.Equal(new HashSet<int> { 0x49D0, 22 }, q.Listening);
+    }
+}
+
 /// <summary>The decisions of <see cref="WarmEnvironment"/>: reuse, restart, purge, and the fallback.</summary>
 public sealed class WarmEnvironmentTests : IDisposable
 {
@@ -598,6 +672,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         var host = new HostConfig("local", null, 1, dotnet);
         _remote = new Remote(host, _home.Path);
         Directory.CreateDirectory(_home.Combine("R", "wt-0"));
+        Directory.CreateDirectory(_home.Combine("R2", "wt-0"));
         _events = RunEventLog.Create(_state.Path, "run1", "/repo", "R", _ => { });
         _hostsFile = _state.Combine("hosts.json");
         File.WriteAllText(_hostsFile, JsonSerializer.Serialize(new[] { new { name = "local", slots = 1, dotnet } }));
@@ -615,15 +690,17 @@ public sealed class RemoteEnvHostTests : IDisposable
         _state.Dispose();
     }
 
-    private WarmEnvironment Env(string key, string appHost = "AppHost/Fake.AppHost.csproj") =>
-        new(new RemoteEnvHost(_remote, "R", "run1", appHost, () => "R/wt-0"), "local", key, new EnvironmentSpec(appHost, 20), _events, _ => { })
+    private WarmEnvironment Env(string key, string appHost = "AppHost/Fake.AppHost.csproj", string repo = "R") =>
+        new(new RemoteEnvHost(_remote, repo, "run1", appHost, () => $"{repo}/wt-0"), "local", key, new EnvironmentSpec(appHost, 20), _events, _ => { })
         {
             PollInterval = TimeSpan.FromMilliseconds(100),
         };
 
-    private string EnvDir(string key) => _home.Combine("R", "env", key);
+    private string EnvDir(string key, string repo = "R") => _home.Combine(repo, "env", key);
 
-    private int Pid(string key) => int.Parse(File.ReadAllText(Path.Combine(EnvDir(key), "apphost.pid")).Trim());
+    private int Pid(string key, string repo = "R") => int.Parse(File.ReadAllText(Path.Combine(EnvDir(key, repo), "apphost.pid")).Trim());
+
+    private EnvPorts Ports(string key, string repo = "R") => EnvPorts.TryParse(File.ReadAllText(Path.Combine(EnvDir(key, repo), "ports.json")))!;
 
     private static bool Alive(int pid)
     {
@@ -640,7 +717,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         // Start: built into the env dir, started detached with FLOCK_ENV_FILE and the dashboard URL.
         var vars = await Env("key1").PrepareAsync(Ct);
         Assert.NotNull(vars);
-        Assert.Matches(@"^http://[0-9.]+:18888$", vars["DASHBOARD"]);
+        Assert.Matches(@"^http://[0-9.]+:\d+$", vars["DASHBOARD"]);
         Assert.Equal("Host=localhost;Password=p'q", vars["ConnectionStrings__db"]);
         Assert.True(File.Exists(Path.Combine(EnvDir("key1"), "bin", "Fake.AppHost.dll")));
         var first = Pid("key1");
@@ -655,7 +732,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         // flock env status sees it.
         var status = new StringWriter();
         Assert.Equal(0, await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path));
-        Assert.Matches(@"local\s+R\s+key1\s+running\s+yes\s+\d+ s\s+http://[0-9.]+:18888", status.ToString());
+        Assert.Matches(@"local\s+R\s+key1\s+running\s+yes\s+\d+ s\s+http://[0-9.]+:\d+", status.ToString());
 
         // A new envKey stops the old AppHost and removes its directory.
         Assert.NotNull(await Env("key2").PrepareAsync(Ct));
@@ -743,6 +820,61 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
         Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvStarting, EventTypes.EnvPurged, EventTypes.EnvFailed,
             EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
+    }
+
+    [Fact]
+    public async Task Two_repos_keep_their_environments_warm_at_once_on_their_own_ports()
+    {
+        var r1 = await Env("key1").PrepareAsync(Ct);
+        var r2 = await Env("key9", repo: "R2").PrepareAsync(Ct);
+
+        var (p1, p2) = (Ports("key1"), Ports("key9", "R2"));
+        Assert.Empty(p1.All.Intersect(p2.All));
+        Assert.EndsWith($":{p1.Dashboard}", r1!["DASHBOARD"]);
+        Assert.EndsWith($":{p2.Dashboard}", r2!["DASHBOARD"]);
+        Assert.True(Alive(Pid("key1")));
+        Assert.True(Alive(Pid("key9", "R2")));
+
+        // Both are reused on the next run.
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        Assert.NotNull(await Env("key9", repo: "R2").PrepareAsync(Ct));
+        Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvReused, EventTypes.EnvReused],
+            EnvEvents());
+
+        var status = new StringWriter();
+        await EnvCommand.StatusAsync(_hostsFile, null, status, TextWriter.Null, Ct, _home.Path);
+        Assert.Matches($@"local\s+R\s+key1\s+running\s+yes\s+\d+ s\s+http://[0-9.]+:{p1.Dashboard}\b", status.ToString());
+        Assert.Matches($@"local\s+R2\s+key9\s+running\s+yes\s+\d+ s\s+http://[0-9.]+:{p2.Dashboard}\b", status.ToString());
+    }
+
+    [Fact]
+    public async Task Restarted_AppHost_keeps_its_ports_while_they_are_free()
+    {
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        var before = Ports("key1");
+
+        await KillAsync(Pid("key1"));
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        Assert.Equal(before, Ports("key1"));
+
+        // Something else now listens on the dashboard port: only that one moves.
+        using var squatter = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, before.Dashboard);
+        squatter.Start();
+        await KillAsync(Pid("key1"));
+        var vars = await Env("key1").PrepareAsync(Ct);
+
+        var after = Ports("key1");
+        Assert.NotEqual(before.Dashboard, after.Dashboard);
+        Assert.Equal(before.Otlp, after.Otlp);
+        Assert.Equal(before.ResourceService, after.ResourceService);
+        Assert.EndsWith($":{after.Dashboard}", vars!["DASHBOARD"]);
+    }
+
+    private static async Task KillAsync(int pid)
+    {
+        using var p = System.Diagnostics.Process.GetProcessById(pid);
+        p.Kill(entireProcessTree: true);
+        await p.WaitForExitAsync(Ct);
     }
 
     [Fact]
