@@ -342,6 +342,7 @@ a.env-badge.warm:hover { text-decoration: underline; }
 .block.failed, .block.timedOut { background: var(--fail-soft); color: var(--fail); border-color: var(--fail); }
 .block.timedOut { background-image: repeating-linear-gradient(45deg, transparent 0 6px, color-mix(in srgb, var(--fail) 15%, transparent) 6px 12px); }
 .block.retried { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.block.passed.flaky { border-style: dashed; border-color: var(--warn); }
 .block.cancelled { background: var(--panel-2); color: var(--muted); border-color: var(--border); }
 .block.lost { background: var(--panel-2); color: var(--muted); border: 1px dashed var(--faint); }
 button.block { cursor: pointer; }
@@ -355,6 +356,7 @@ button.block:hover, button.block:focus-visible { outline: 2px solid currentColor
 .legend .build { background: var(--build-soft); border-color: var(--build); }
 .legend .running { background: var(--accent-soft); border-color: var(--accent); }
 .legend .passed { background: var(--pass-soft); border-color: var(--pass); }
+.legend .passed.flaky { border-style: dashed; border-color: var(--warn); }
 .legend .failed { background: var(--fail-soft); border-color: var(--fail); }
 .legend .retried { background: var(--warn-soft); border-color: var(--warn); }
 .legend .lost { background: var(--panel-2); border: 1px dashed var(--faint); }

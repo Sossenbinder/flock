@@ -54,12 +54,15 @@ dotnet test <project> --no-build -c Release -s <generated.runsettings>
 ```
 
 A shard without a `filter` gets `-s <runsettings>` only when the plan has `runsettings`.
-Retries write `<id>.attempt<n>.trx`.
+Retries write `<id>.attempt<n>.trx`. A partial retry (only the failed tests, see the README) uses
+`FullyQualifiedName=<a>|FullyQualifiedName=<b>` as its filter instead of the shard's, with VSTest's filter operators
+(`\ ( ) & | = ! ~`) escaped by a backslash.
 
 ## Output: class-timings.json
 
 Every run writes `.flock/runs/<runId>/class-timings.json` next to the TRX files, in the planner's timing-cache
-format, built from each shard's final attempt:
+format, built from each shard's per-test results: after a partial retry, the tests it did not rerun keep the first
+attempt's durations; after a full retry, the last full attempt counts:
 
 ```json
 { "version": 1, "projects": { "Cloud.Tests": { "Cloud.Tests.Media.UploadTests": 1.75 } } }

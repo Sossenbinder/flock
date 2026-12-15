@@ -258,8 +258,8 @@ public sealed class SchedulerTests
 
         public void ShardQueued(Shard shard, int attempt) => Calls.Enqueue($"queued {shard.Id}#{attempt}");
         public void ShardStarted(Shard shard, int attempt, string host, int slot) => Calls.Enqueue($"started {shard.Id}#{attempt} {host}/{slot}");
-        public void ShardFinished(ShardAttempt a, int slot, bool retry) =>
-            Calls.Enqueue($"finished {a.Shard.Id}#{a.Attempt} {a.Outcome}{(retry ? " retry" : "")}");
+        public void ShardFinished(ShardAttempt a, int slot, RetryPlan? retry) =>
+            Calls.Enqueue($"finished {a.Shard.Id}#{a.Attempt} {a.Outcome}{(retry is null ? "" : " retry")}");
         public void HostPrepared(string host) => Calls.Enqueue($"prepared {host}");
         public void HostDropped(string host, string reason) => Calls.Enqueue($"dropped {host}: {reason}");
     }

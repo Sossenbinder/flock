@@ -66,6 +66,16 @@ public sealed record RunEvent
     public int? Passed { get; init; }
     public int? Failed { get; init; }
     public int? Skipped { get; init; }
+
+    /// <summary>shardFinished: tests that failed in one attempt and passed in another (display names).</summary>
+    public IReadOnlyList<string>? Flaky { get; init; }
+
+    /// <summary>
+    /// shardFinished / shardRetried: the fully qualified names a partial retry runs. Absent when the attempt runs the
+    /// whole shard.
+    /// </summary>
+    public IReadOnlyList<string>? RetriedTests { get; init; }
+
     public double? DurationSeconds { get; init; }
     public int? ExitCode { get; init; }
     public string? Trx { get; init; }

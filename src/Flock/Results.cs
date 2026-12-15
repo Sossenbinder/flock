@@ -1,13 +1,28 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace Flock;
 
-public sealed record TestCaseResult(string Name, string? ClassName, string Outcome, TimeSpan Duration, string? Message, string? StackTrace = null);
+/// <param name="Name">The display name: for a parameterized case it carries the arguments, so it tells cases apart.</param>
+/// <param name="FullyQualifiedName">
+/// <c>TestMethod/@className</c> + "." + <c>TestMethod/@name</c>: the name the <c>FullyQualifiedName</c> filter
+/// property matches. All cases of an xUnit theory share it.
+/// </param>
+public sealed record TestCaseResult(string Name, string? ClassName, string Outcome, TimeSpan Duration, string? Message,
+    string? StackTrace = null, string? FullyQualifiedName = null)
+{
+    /// <summary>Identifies one test case across the attempts of a shard.</summary>
+    public string Key => $"{ClassName}\u0001{Name}";
+}
 
-public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests)
+/// <param name="Aborted">
+/// The test run did not finish: the test host crashed or the run was aborted, so tests may be missing from
+/// <see cref="Tests"/>.
+/// </param>
+public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests, bool Aborted = false)
 {
     public int Passed => Tests.Count(t => t.Outcome == "Passed");
     public int Failed => Tests.Count(t => IsFailure(t.Outcome));
@@ -20,9 +35,18 @@ public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests)
 }
 
 /// <summary>Reads VSTest TRX files (<c>--logger trx</c>).</summary>
-public static class Trx
+public static partial class Trx
 {
     private static readonly XNamespace Ns = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
+
+    /// <summary>
+    /// What VSTest and the xUnit adapter print when a run dies part-way: VSTest's "Test Run Aborted" and "The active
+    /// test run was aborted. Reason: Test host process crashed", xUnit v3's "[FATAL ERROR]" when its test process
+    /// exits, and the runtime's "Process terminated." from <c>Environment.FailFast</c>.
+    /// </summary>
+    [GeneratedRegex(@"\[FATAL ERROR\]|test run was aborted|Test Run Aborted|test host process crashed|^\s*Process terminated\.",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline)]
+    public static partial Regex AbortedMarker();
 
     public static TrxReport Load(string path) => Parse(File.ReadAllText(path));
 
@@ -32,13 +56,14 @@ public static class Trx
         var root = doc.Root ?? throw new FormatException("TRX has no root element");
         var ns = root.Name.Namespace == XNamespace.None ? XNamespace.None : Ns;
 
-        var classes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var classes = new Dictionary<string, (string Class, string? Method)>(StringComparer.OrdinalIgnoreCase);
         foreach (var test in root.Descendants(ns + "UnitTest"))
         {
             var id = (string?)test.Attribute("id");
-            var className = (string?)test.Element(ns + "TestMethod")?.Attribute("className");
+            var method = test.Element(ns + "TestMethod");
+            var className = (string?)method?.Attribute("className");
             if (id is not null && className is not null)
-                classes[id] = NormalizeClassName(className);
+                classes[id] = (NormalizeClassName(className), (string?)method!.Attribute("name"));
         }
 
         var tests = new List<TestCaseResult>();
@@ -51,14 +76,21 @@ public static class Trx
             var outcome = (string?)r.Attribute("outcome") ?? "NotExecuted";
             var duration = TimeSpan.TryParse((string?)r.Attribute("duration"), CultureInfo.InvariantCulture, out var d) ? d : TimeSpan.Zero;
             var testId = (string?)r.Attribute("testId");
-            var className = testId is not null && classes.TryGetValue(testId, out var c) ? c : null;
+            var (className, method) = testId is not null && classes.TryGetValue(testId, out var c) ? c : (null, null);
             var errorInfo = r.Element(ns + "Output")?.Element(ns + "ErrorInfo");
             var message = errorInfo?.Element(ns + "Message")?.Value;
             var stack = errorInfo?.Element(ns + "StackTrace")?.Value;
-            tests.Add(new TestCaseResult(name, className, outcome, duration, message?.Trim(), string.IsNullOrWhiteSpace(stack) ? null : stack.TrimEnd()));
+            var fqn = className is not null && !string.IsNullOrEmpty(method) ? $"{className}.{method}" : null;
+            tests.Add(new TestCaseResult(name, className, outcome, duration, message?.Trim(),
+                string.IsNullOrWhiteSpace(stack) ? null : stack.TrimEnd(), fqn));
         }
 
-        return new TrxReport(tests);
+        var summary = root.Element(ns + "ResultSummary");
+        var aborted = (string?)summary?.Attribute("outcome") == "Aborted"
+            || (int?)summary?.Element(ns + "Counters")?.Attribute("aborted") > 0
+            || summary?.Descendants(ns + "RunInfo").Any(i => AbortedMarker().IsMatch(i.Value)) == true
+            || summary?.Element(ns + "Output")?.Element(ns + "StdOut")?.Value is { } stdout && AbortedMarker().IsMatch(stdout);
+        return new TrxReport(tests, aborted);
     }
 
     // Some adapters write "Namespace.Class, Assembly, Version=..."; keep the type name only.
@@ -71,6 +103,12 @@ public static class Trx
 
 // ------------------------------------------------------------------ summary
 
+/// <param name="Passed">Counts are per test over all attempts: a test that passed on retry counts as passed.</param>
+/// <param name="Flaky">Tests that failed in one attempt and passed in another.</param>
+/// <param name="RetriedTests">
+/// When the final attempt was a partial retry: how many tests (fully qualified names) it ran. Null when it ran the
+/// whole shard.
+/// </param>
 public sealed record ShardSummary(
     string Id,
     string Project,
@@ -83,9 +121,14 @@ public sealed record ShardSummary(
     int Skipped,
     int? ExitCode,
     string? Trx,
-    string? Error);
+    string? Error,
+    int Flaky = 0,
+    int? RetriedTests = null);
 
 public sealed record FailedTest(string Shard, string Host, string Name, string? Message);
+
+/// <summary>A test that failed in one attempt and passed in another; it counts as passed.</summary>
+public sealed record FlakyTest(string Shard, string Name);
 
 public sealed record HostSummary(string Name, string Status, string? Error);
 
@@ -100,7 +143,8 @@ public sealed record RunSummary(
     IReadOnlyList<ShardSummary> Shards,
     IReadOnlyList<string> NotRun,
     IReadOnlyList<FailedTest> FailedTests,
-    string ResultsDirectory);
+    string ResultsDirectory,
+    IReadOnlyList<FlakyTest>? FlakyTests = null);
 
 public static class Results
 {
@@ -116,56 +160,78 @@ public static class Results
     {
         var shards = new List<ShardSummary>();
         var failedTests = new List<FailedTest>();
+        var flakyTests = new List<FlakyTest>();
         foreach (var final in schedule.FinalAttempts(plan))
         {
-            var attempts = schedule.Attempts.Count(a => a.Shard.Id == final.Shard.Id);
-            TrxReport? report = null;
+            var attempts = schedule.Attempts.Where(a => a.Shard.Id == final.Shard.Id).ToList();
             string? error = null;
             if (final.TrxPath is not null && File.Exists(final.TrxPath))
             {
-                try { report = Trx.Load(final.TrxPath); }
+                try { Trx.Load(final.TrxPath); }
                 catch (Exception ex) { error = $"unreadable TRX: {ex.Message}"; }
             }
+            var results = MergedResults(attempts);
 
             if (final.Outcome == AttemptOutcome.Cancelled)
                 error ??= "cancelled";
-            else if (final.Outcome != AttemptOutcome.Passed && (report is null || report.Failed == 0))
+            else if (final.Outcome != AttemptOutcome.Passed && (results is null || results.Failed == 0
+                     || final is { RetriedTests: not null, ExitCode: 0 })) // a partial retry that did not run its tests
                 error ??= string.IsNullOrWhiteSpace(final.Output) ? $"exit code {final.ExitCode?.ToString() ?? "?"}, no failed tests reported" : final.Output.Trim();
 
             shards.Add(new ShardSummary(
-                final.Shard.Id, final.Shard.Project, final.Host, final.Outcome.ToString().ToLowerInvariant(), attempts,
-                Math.Round(final.Duration.TotalSeconds, 1), report?.Passed ?? 0, report?.Failed ?? 0, report?.Skipped ?? 0,
-                final.ExitCode, final.TrxPath is null ? null : Path.GetRelativePath(resultsDirectory, final.TrxPath), error));
+                final.Shard.Id, final.Shard.Project, final.Host, final.Outcome.ToString().ToLowerInvariant(), attempts.Count,
+                Math.Round(final.Duration.TotalSeconds, 1), results?.Passed ?? 0, results?.Failed ?? 0, results?.Skipped ?? 0,
+                final.ExitCode, final.TrxPath is null ? null : Path.GetRelativePath(resultsDirectory, final.TrxPath), error,
+                results?.Flaky.Count() ?? 0, final.RetriedTests?.Count));
 
-            if (report is not null && final.Outcome != AttemptOutcome.Passed)
-                failedTests.AddRange(report.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message)));
+            if (results is not null && final.Outcome != AttemptOutcome.Passed)
+                failedTests.AddRange(results.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message)));
+            if (results is not null)
+                flakyTests.AddRange(results.Flaky.Select(t => new FlakyTest(final.Shard.Id, t.Name)));
         }
 
         var success = schedule.AllPassed(plan);
         return new RunSummary(runId, commit, success, success ? 0 : 1, schedule.Cancelled,
             Math.Round(duration.TotalSeconds, 1), hosts, shards, schedule.NotRun.Select(s => s.Id).ToList(), failedTests,
-            resultsDirectory);
+            resultsDirectory, flakyTests);
+    }
+
+    /// <summary>
+    /// The shard's per-test results over its attempts (oldest first), or null when no attempt left a readable TRX.
+    /// </summary>
+    public static ShardResults? MergedResults(IEnumerable<ShardAttempt> attemptsOfOneShard)
+    {
+        var reports = new List<TrxReport>();
+        foreach (var a in attemptsOfOneShard.OrderBy(a => a.Attempt))
+        {
+            if (a.TrxPath is null || !File.Exists(a.TrxPath))
+                continue;
+            try { reports.Add(Trx.Load(a.TrxPath)); }
+            catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { }
+        }
+        return reports.Count == 0 ? null : ShardResults.Merge(reports);
     }
 
     /// <summary>
     /// Builds class-timings.json in the planner's cache format:
-    /// <c>{"version":1,"projects":{"&lt;csproj stem&gt;":{"&lt;FQ class&gt;":seconds}}}</c>, from each shard's final TRX.
+    /// <c>{"version":1,"projects":{"&lt;csproj stem&gt;":{"&lt;FQ class&gt;":seconds}}}</c>, from each shard's
+    /// per-test results merged over its attempts (a test a partial retry did not rerun keeps its first duration).
     /// </summary>
     public static ClassTimings ClassTimingsFrom(IReadOnlyList<Shard> plan, ScheduleResult schedule)
     {
         var projects = new SortedDictionary<string, SortedDictionary<string, double>>(StringComparer.Ordinal);
         foreach (var final in schedule.FinalAttempts(plan))
         {
-            if (final.TrxPath is null || !File.Exists(final.TrxPath))
+            var attempts = schedule.Attempts.Where(a => a.Shard.Id == final.Shard.Id).ToList();
+            // A full retry repeats every test: time the shard by that attempt alone, as before.
+            var lastFull = attempts.LastOrDefault(a => a.RetriedTests is null && a.TrxPath is not null && File.Exists(a.TrxPath));
+            if (MergedResults(attempts.Where(a => lastFull is null || a.Attempt >= lastFull.Attempt)) is not { } results)
                 continue;
-            TrxReport report;
-            try { report = Trx.Load(final.TrxPath); }
-            catch { continue; }
 
             var stem = final.Shard.ProjectStem;
             if (!projects.TryGetValue(stem, out var classes))
                 projects[stem] = classes = new SortedDictionary<string, double>(StringComparer.Ordinal);
-            foreach (var t in report.Tests.Where(t => t.ClassName is not null))
+            foreach (var t in results.Tests.Select(t => t.Final).Where(t => t.ClassName is not null))
                 classes[t.ClassName!] = classes.GetValueOrDefault(t.ClassName!) + t.Duration.TotalSeconds;
         }
 
@@ -180,9 +246,12 @@ public static class Results
         var rows = s.Shards.Select(x => new[]
         {
             x.Id, x.Host, $"{x.DurationSeconds:0}s", x.Passed.ToString(), x.Failed.ToString(),
-            x.Attempts > 1 ? $"{x.Outcome} (attempt {x.Attempts})" : x.Outcome,
+            x.Attempts <= 1 ? x.Outcome
+                : x.RetriedTests is { } n ? $"{x.Outcome} (attempt {x.Attempts}: retried {Scheduler.Plural(n, "failed test")})"
+                : $"{x.Outcome} (attempt {x.Attempts}: retried the whole shard)",
+            x.Flaky == 0 ? "" : x.Flaky.ToString(),
         }).ToList();
-        WriteTable(w, ["SHARD", "HOST", "DURATION", "PASSED", "FAILED", "RESULT"], rows);
+        WriteTable(w, ["SHARD", "HOST", "DURATION", "PASSED", "FAILED", "RESULT", "FLAKY"], rows);
 
         foreach (var id in s.NotRun)
             w.WriteLine($"not run: {id}");
@@ -195,6 +264,14 @@ public static class Results
                 w.WriteLine($"  {t.Name}  [{t.Shard} on {t.Host}]");
         }
 
+        if (s.FlakyTests is { Count: > 0 } flaky)
+        {
+            w.WriteLine();
+            w.WriteLine("Flaky tests (failed, then passed on retry; counted as passed):");
+            foreach (var t in flaky)
+                w.WriteLine($"  {t.Name}  [{t.Shard}]");
+        }
+
         foreach (var x in s.Shards.Where(x => x.Error is not null))
         {
             w.WriteLine();
@@ -205,7 +282,8 @@ public static class Results
 
         w.WriteLine();
         var verdict = s.Cancelled ? "CANCELLED" : s.Success ? "PASSED" : "FAILED";
-        w.WriteLine($"{verdict}: {s.Shards.Sum(x => x.Passed)} passed, {s.Shards.Sum(x => x.Failed)} failed, " +
+        var flakyCount = s.Shards.Sum(x => x.Flaky);
+        w.WriteLine($"{verdict}: {s.Shards.Sum(x => x.Passed)} passed{(flakyCount > 0 ? $" ({flakyCount} flaky)" : "")}, {s.Shards.Sum(x => x.Failed)} failed, " +
                     $"{s.Shards.Sum(x => x.Skipped)} skipped in {s.DurationSeconds:0}s (run {s.RunId}, results in {s.ResultsDirectory})");
     }
 

@@ -108,7 +108,15 @@ starting / failed badge per host that links to the dashboard. Contract and detai
   run ends, when the SSH connection drops, or when flock dies.
 - Builds and shards run under `setsid` with a pidfile. Ctrl-C (or SIGTERM) and the 900 s shard timeout kill
   the whole process group (TERM, then KILL after 10 s); Testcontainers' Ryuk removes the containers.
-- A failed or timed-out shard is retried once, on another host while one is available.
+- A failed or timed-out shard is retried once, on another host while one is available. When the failed attempt's
+  TRX names its failed tests, the retry runs only those (`FullyQualifiedName=…`, in the runsettings like every
+  filter). It reruns the whole shard when the attempt timed out or crashed (the TRX is missing or unreadable, lists
+  no failure, or shows an aborted run: VSTest's "Test Run Aborted", xUnit v3's "[FATAL ERROR]"). All cases of a
+  failed theory rerun, since they share one fully qualified name.
+- Results are merged per test over the attempts: a test that failed and then passed on retry counts as passed and
+  is listed as flaky (the table's `FLAKY` column and "Flaky tests" list, `flaky` and `flakyTests` in summary.json,
+  a dashed outline in the UI). A partial retry that exits 0 without running all of its tests (the filter matched
+  nothing) does not pass the shard.
 - A host that becomes unreachable mid-run (SSH fails before the job reports) leaves the run. Its shards go back to
   the queue for the other hosts without using up their retry; flock still tries to kill the job on it in the
   background before exiting. Detecting a silent drop takes about a minute (SSH keep-alive: 4 x 15 s).

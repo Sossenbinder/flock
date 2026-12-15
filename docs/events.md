@@ -29,10 +29,10 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `buildFailed` | `host`, `project`, `durationSeconds`, `exitCode`, `error` (log tail) | followed by `hostDropped` |
 | `shardQueued` | `shard`, `attempt` | at the start (longest first) and for each retry |
 | `shardStarted` | `shard`, `attempt`, `host`, `slot` (0-based) | |
-| `shardFinished` | `shard`, `attempt`, `host`, `slot`, `outcome` (`passed`/`failed`/`cancelled`), `passed`, `failed`, `skipped`, `durationSeconds`, `exitCode`, `trx`, `error` (output tail when not passed) | counts are absent when there is no TRX |
+| `shardFinished` | `shard`, `attempt`, `host`, `slot`, `outcome` (`passed`/`failed`/`cancelled`), `passed`, `failed`, `skipped`, `flaky`, `retriedTests`, `durationSeconds`, `exitCode`, `trx`, `error` (output tail when not passed) | counts are the shard's per-test results over its attempts so far (a test that passed on retry counts as passed) and are absent when this attempt left no TRX; `flaky` lists the display names of tests that failed in one attempt and passed in another; `retriedTests` (fully qualified names) is present when the attempt was a partial retry |
 | `shardTimedOut` | same as `shardFinished`, `outcome` `timedOut` | the 900 s shard timeout fired |
 | `shardFinished` with `outcome` `hostLost` | `shard`, `attempt`, `host`, `error` | the SSH connection failed mid-attempt; the shard is queued again without using up its retry |
-| `shardRetried` | `shard`, `attempt` (the next one), `host` (where it failed or was lost) | followed by `shardQueued` |
+| `shardRetried` | `shard`, `attempt` (the next one), `host` (where it failed or was lost), `retriedTests` | followed by `shardQueued`; `retriedTests` (fully qualified names) is present when the retry runs only the failed tests, absent when it reruns the whole shard |
 | `envStarting` | `host`, `envKey` | the plan has an `environment` and no warm AppHost with this envKey is ready on the host ([warm-env.md](warm-env.md)) |
 | `envPurged` | `host`, `envKey` (the new one), `previousEnvKeys` (whose AppHost was still running), `containers`, `volumes` (names removed) | the AppHost changed: flock stopped the old envKey's AppHost and removed its persistent containers and their volumes before starting the new one |
 | `envReady` | `host`, `envKey`, `dashboardUrl`, `durationSeconds` (purge + build + start + ready wait) | the environment came up; shards get its variables |

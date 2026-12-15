@@ -134,8 +134,8 @@ public sealed class EventsTests : IDisposable
         using var log = RunEventLog.Create(_state.Path, "r1", "/r", "R");
         var recorder = new RunRecorder(log);
 
-        recorder.ShardFinished(new ShardAttempt(shard, "local", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(9.04), 1, trx, "exit 1"), 1, retry: true);
-        recorder.ShardFinished(new ShardAttempt(shard, "desk", 2, AttemptOutcome.TimedOut, TimeSpan.FromSeconds(900), null, null, "timed out after 900 s"), 0, retry: false);
+        recorder.ShardFinished(new ShardAttempt(shard, "local", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(9.04), 1, trx, "exit 1"), 1, new RetryPlan(2, null));
+        recorder.ShardFinished(new ShardAttempt(shard, "desk", 2, AttemptOutcome.TimedOut, TimeSpan.FromSeconds(900), null, null, "timed out after 900 s"), 0, null);
 
         var events = EventFileReader.ReadAll(log.EventsPath);
         Assert.Equal([EventTypes.ShardFinished, EventTypes.ShardRetried, EventTypes.ShardTimedOut], events.Select(e => e.Type));

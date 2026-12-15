@@ -231,6 +231,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 public sealed class RunRecorder(RunEventLog events) : ISchedulerObserver
 {
     private const int MaxErrorChars = 4000;
+    private readonly Dictionary<string, List<ShardAttempt>> _history = new(StringComparer.Ordinal);
 
     public void ShardQueued(Shard shard, int attempt) =>
         events.Append(new RunEvent { Type = EventTypes.ShardQueued, Shard = shard.Id, Attempt = attempt });
@@ -238,19 +239,24 @@ public sealed class RunRecorder(RunEventLog events) : ISchedulerObserver
     public void ShardStarted(Shard shard, int attempt, string host, int slot) =>
         events.Append(new RunEvent { Type = EventTypes.ShardStarted, Shard = shard.Id, Attempt = attempt, Host = host, Slot = slot });
 
-    public void ShardFinished(ShardAttempt a, int slot, bool retry)
+    public void ShardFinished(ShardAttempt a, int slot, RetryPlan? retry)
     {
-        TrxReport? report = null;
-        if (a.TrxPath is not null && File.Exists(a.TrxPath))
+        // Counts are the shard's per-test results over its attempts so far: after a partial retry they still cover
+        // the tests that passed in the first attempt.
+        ShardResults? results;
+        lock (_history)
         {
-            try { report = Trx.Load(a.TrxPath); }
-            catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { /* counts stay unknown */ }
+            if (!_history.TryGetValue(a.Shard.Id, out var attempts))
+                _history[a.Shard.Id] = attempts = [];
+            attempts.Add(a);
+            results = HasReadableTrx(a) ? Results.MergedResults(attempts) : null;
         }
 
         var error = a.Outcome == AttemptOutcome.Passed || string.IsNullOrWhiteSpace(a.Output) ? null : a.Output.Trim();
         if (error is { Length: > MaxErrorChars })
             error = "…" + error[^MaxErrorChars..];
 
+        var flaky = results?.Flaky.Select(t => t.Name).ToList();
         events.Append(new RunEvent
         {
             Type = a.Outcome == AttemptOutcome.TimedOut ? EventTypes.ShardTimedOut : EventTypes.ShardFinished,
@@ -266,17 +272,30 @@ public sealed class RunRecorder(RunEventLog events) : ISchedulerObserver
                 AttemptOutcome.HostLost => "hostLost",
                 _ => "cancelled",
             },
-            Passed = report?.Passed,
-            Failed = report?.Failed,
-            Skipped = report?.Skipped,
+            Passed = results?.Passed,
+            Failed = results?.Failed,
+            Skipped = results?.Skipped,
+            Flaky = flaky is { Count: > 0 } ? flaky : null,
+            RetriedTests = a.RetriedTests,
             DurationSeconds = Math.Round(a.Duration.TotalSeconds, 1),
             ExitCode = a.ExitCode,
             Trx = a.TrxPath,
             Error = error,
         });
 
-        if (retry)
-            events.Append(new RunEvent { Type = EventTypes.ShardRetried, Shard = a.Shard.Id, Attempt = a.Attempt + 1, Host = a.Host });
+        if (retry is not null)
+            events.Append(new RunEvent
+            {
+                Type = EventTypes.ShardRetried, Shard = a.Shard.Id, Attempt = retry.Attempt, Host = a.Host, RetriedTests = retry.Tests,
+            });
+    }
+
+    private static bool HasReadableTrx(ShardAttempt a)
+    {
+        if (a.TrxPath is null || !File.Exists(a.TrxPath))
+            return false;
+        try { Trx.Load(a.TrxPath); return true; }
+        catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { return false; }
     }
 
     public void HostDropped(string host, string reason) =>

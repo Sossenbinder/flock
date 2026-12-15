@@ -55,7 +55,8 @@ function newModel(id) {
     hosts: new Map(),     // name -> { name, ssh, slots, status, reason, builds: [] }
     shards: new Map(),    // id -> { id, project, estimatedSeconds }
     attempts: new Map(),  // "shard#n" -> { shard, attempt, host, slot, start, end, state, retried, ... }
-    queue: new Map(),     // "shard#n" -> { shard, attempt }
+    queue: new Map(),     // "shard#n" -> { shard, attempt, retriedTests }
+    retryScope: new Map(), // "shard#n" -> fully qualified names a partial retry runs (shardRetried)
   };
 }
 
@@ -98,11 +99,14 @@ function apply(m, e) {
       break;
     }
     case "shardQueued":
-      m.queue.set(key(e.shard, e.attempt), { shard: e.shard, attempt: e.attempt });
+      m.queue.set(key(e.shard, e.attempt), { shard: e.shard, attempt: e.attempt, retriedTests: m.retryScope.get(key(e.shard, e.attempt)) });
       break;
     case "shardStarted":
       m.queue.delete(key(e.shard, e.attempt));
-      m.attempts.set(key(e.shard, e.attempt), { shard: e.shard, attempt: e.attempt, host: e.host, slot: e.slot ?? 0, start: t, end: null, state: "running" });
+      m.attempts.set(key(e.shard, e.attempt), {
+        shard: e.shard, attempt: e.attempt, host: e.host, slot: e.slot ?? 0, start: t, end: null, state: "running",
+        retriedTests: m.retryScope.get(key(e.shard, e.attempt)),
+      });
       break;
     case "shardFinished":
     case "shardTimedOut": {
@@ -111,6 +115,7 @@ function apply(m, e) {
       Object.assign(a, {
         end: t, state: e.outcome || (e.type === "shardTimedOut" ? "timedOut" : "failed"),
         passed: e.passed, failed: e.failed, skipped: e.skipped, duration: e.durationSeconds, exitCode: e.exitCode, error: e.error,
+        flaky: e.flaky ?? [], retriedTests: e.retriedTests ?? a.retriedTests,
       });
       m.attempts.set(key(e.shard, e.attempt), a);
       break;
@@ -118,6 +123,7 @@ function apply(m, e) {
     case "shardRetried": {
       const prev = m.attempts.get(key(e.shard, e.attempt - 1));
       if (prev) prev.retried = true;
+      if (e.retriedTests) m.retryScope.set(key(e.shard, e.attempt), e.retriedTests);
       break;
     }
     case "envStarting":
@@ -153,12 +159,13 @@ function finalAttempts(m) {
 }
 
 function totals(m) {
-  const t = { passed: 0, failed: 0, skipped: 0, shardsPassed: 0, shardsFailed: 0, shardsRunning: 0 };
+  const t = { passed: 0, failed: 0, skipped: 0, flaky: 0, shardsPassed: 0, shardsFailed: 0, shardsRunning: 0 };
   for (const a of finalAttempts(m).values()) {
     if (a.state === "running") { t.shardsRunning++; continue; }
     t.passed += a.passed || 0;
     t.failed += a.failed || 0;
     t.skipped += a.skipped || 0;
+    t.flaky += a.flaky?.length || 0;
     if (a.retried) continue; // its retry is queued; not decided yet
     if (a.state === "passed") t.shardsPassed++; else t.shardsFailed++;
   }
@@ -300,7 +307,7 @@ function render() {
           <div class="value">${t.shardsPassed + t.shardsFailed}<small> / ${total} done</small></div>
           <div class="progress" aria-hidden="true"><i class="p" style="width:${pct(t.shardsPassed)}%"></i><i class="f" style="width:${pct(t.shardsFailed)}%"></i><i class="r" style="width:${pct(t.shardsRunning)}%"></i></div>
         </div>
-        <div class="stat"><div class="label">Passed</div><div class="value pass">${t.passed}</div></div>
+        <div class="stat"><div class="label">Passed</div><div class="value pass">${t.passed}${t.flaky ? `<small title="failed, then passed on retry"> · ${t.flaky} flaky</small>` : ""}</div></div>
         <div class="stat"><div class="label">Failed</div><div class="value ${t.failed ? "fail" : ""}">${t.failed}${t.skipped ? `<small> · ${t.skipped} skipped</small>` : ""}</div></div>
       </div>
     </header>`;
@@ -308,7 +315,7 @@ function render() {
   const queued = [...m.queue.values()];
   const queue = queued.length
     ? `<div class="section-title">Queued <span>${queued.length}</span></div>
-       <div class="queue">${queued.map((q) => `<span class="chip ${q.attempt > 1 ? "retry" : ""}" title="${esc(q.shard)}">${esc(q.shard)}${q.attempt > 1 ? ` · attempt ${q.attempt}` : ""}</span>`).join("")}</div>`
+       <div class="queue">${queued.map((q) => `<span class="chip ${q.attempt > 1 ? "retry" : ""}" title="${esc(q.shard)}">${esc(q.shard)}${q.attempt > 1 ? ` · attempt ${q.attempt}${q.retriedTests ? ` · ${plural(q.retriedTests.length, "failed test")}` : ""}` : ""}</span>`).join("")}</div>`
     : "";
 
   const span = Math.max(elapsed, 10);
@@ -367,10 +374,19 @@ function hostDetail(h) {
 function blockLabel(a, now) {
   const end = a.end ?? now;
   const dur = fmtDur((end - a.start) / 1000);
-  if (a.state === "running") return `${dur} · attempt ${a.attempt}`;
+  const scope = a.retriedTests ? ` · ${plural(a.retriedTests.length, "failed test")}` : "";
+  if (a.state === "running") return `${dur} · attempt ${a.attempt}${scope}`;
   const counts = a.passed != null ? ` · ${a.passed}✓${a.failed ? ` ${a.failed}✗` : ""}` : "";
+  const flaky = a.flaky?.length ? ` · ${a.flaky.length} flaky` : "";
   const what = { retried: "failed, retried", timedOut: "timed out", lost: "host lost, queued again" }[blockState(a)] ?? a.state;
-  return `${dur} · ${what}${counts}`;
+  return `${dur} · ${what}${scope}${counts}${flaky}`;
+}
+
+/** Tooltip lines naming a partial retry's tests and the flaky ones (first few of each). */
+function retryDetail(a) {
+  const list = (title, names) => names?.length
+    ? `\n${title}:\n${names.slice(0, 8).map((n) => `  ${n}`).join("\n")}${names.length > 8 ? `\n  … ${names.length - 8} more` : ""}` : "";
+  return list("retried only", a.retriedTests) + list("flaky (failed, then passed)", a.flaky);
 }
 
 function renderTimeline(m, span, now) {
@@ -400,9 +416,9 @@ function renderTimeline(m, span, now) {
       const cls = blockState(a);
       const tag = clickable(a) ? "button" : "div";
       const label = blockLabel(a, now);
-      const title = `${a.shard} (attempt ${a.attempt})\n${label}${clickable(a) ? "\nclick for failed tests" : ""}`;
+      const title = `${a.shard} (attempt ${a.attempt})\n${label}${retryDetail(a)}${clickable(a) ? "\nclick for failed tests" : ""}`;
       const row = rows[Math.min(a.slot, rows.length - 1)];
-      row.push(`<${tag} class="block ${esc(cls)}" style="left:${x(a.start)};width:${w(a.start, end)}" title="${esc(title)}"
+      row.push(`<${tag} class="block ${esc(cls)}${a.flaky?.length ? " flaky" : ""}" style="left:${x(a.start)};width:${w(a.start, end)}" title="${esc(title)}"
         ${clickable(a) ? `data-shard="${esc(a.shard)}" data-attempt="${a.attempt}" aria-label="${esc(`${a.shard}, ${label}. Show failed tests`)}"` : ""}>
         <span class="t">${esc(blockName(m, a.shard))}</span><span class="s">${esc(label)}</span></${tag}>`);
     }
@@ -414,7 +430,7 @@ function renderTimeline(m, span, now) {
       <div class="axis"><div></div><div class="track">${tickHtml}</div></div>
       ${lanes}
     </div>
-    <div class="legend"><span><i class="build"></i>build</span><span><i class="running"></i>running</span><span><i class="passed"></i>passed</span><span><i class="failed"></i>failed / timed out</span><span><i class="retried"></i>failed, retried</span><span><i class="lost"></i>host lost</span></div>`;
+    <div class="legend"><span><i class="build"></i>build</span><span><i class="running"></i>running</span><span><i class="passed"></i>passed</span><span><i class="passed flaky"></i>passed, with flaky tests</span><span><i class="failed"></i>failed / timed out</span><span><i class="retried"></i>failed, retried</span><span><i class="lost"></i>host lost</span></div>`;
 }
 
 function renderList(m, span, now) {
@@ -433,11 +449,11 @@ function renderList(m, span, now) {
       const end = a.end ?? now;
       const cls = blockState(a);
       const tag = clickable(a) ? "button" : "div";
-      const counts = a.passed != null ? `${a.passed} passed${a.failed ? ` · ${a.failed} failed` : ""}${a.skipped ? ` · ${a.skipped} skipped` : ""}` : "";
+      const counts = a.passed != null ? `${a.passed} passed${a.failed ? ` · ${a.failed} failed` : ""}${a.skipped ? ` · ${a.skipped} skipped` : ""}${a.flaky?.length ? ` · ${a.flaky.length} flaky` : ""}` : "";
       items.push({ start: a.start, html: `<${tag} class="item" ${clickable(a) ? `data-shard="${esc(a.shard)}" data-attempt="${a.attempt}"` : ""}>
         <span class="t"><span class="tag ${esc(cls)}">${esc({ timedOut: "timed out", lost: "host lost" }[cls] ?? cls)}</span>${esc(a.shard)}</span>
         <span class="d">${esc(fmtDur((end - a.start) / 1000))}</span>
-        <span class="s">slot ${a.slot + 1}${a.attempt > 1 ? ` · attempt ${a.attempt}` : ""}${counts ? ` · ${esc(counts)}` : ""}${clickable(a) ? " · tap for failed tests" : ""}</span>
+        <span class="s" title="${esc(retryDetail(a).trim())}">slot ${a.slot + 1}${a.attempt > 1 ? ` · attempt ${a.attempt}` : ""}${a.retriedTests ? ` · retried ${esc(plural(a.retriedTests.length, "failed test"))}` : ""}${counts ? ` · ${esc(counts)}` : ""}${clickable(a) ? " · tap for failed tests" : ""}</span>
         ${bar(a.start, end, cls)}</${tag}>` });
     }
     items.sort((p, q) => p.start - q.start);

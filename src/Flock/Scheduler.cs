@@ -34,9 +34,10 @@ public interface ISchedulerObserver
     void ShardStarted(Shard shard, int attempt, string host, int slot) { }
 
     /// <summary>
-    /// An attempt ended. <paramref name="retry"/> says whether it is queued again (after a failure or a lost host).
+    /// An attempt ended. <paramref name="retry"/> is the next attempt when the shard is queued again (after a failure
+    /// or a lost host), or null.
     /// </summary>
-    void ShardFinished(ShardAttempt attempt, int slot, bool retry) { }
+    void ShardFinished(ShardAttempt attempt, int slot, RetryPlan? retry) { }
 
     void HostPrepared(string host) { }
     void HostDropped(string host, string reason) { }
@@ -62,6 +63,11 @@ public enum AttemptOutcome
 /// <summary>Thrown by <see cref="IHostExecutor.RunShardAsync"/> when the host itself became unreachable.</summary>
 public sealed class HostLostException(string message) : Exception(message);
 
+/// <param name="Shard">The shard as planned (its full filter), also for a partial retry.</param>
+/// <param name="RetriedTests">
+/// For a partial retry: the fully qualified names of the tests this attempt was limited to. Null when the attempt ran
+/// the whole shard.
+/// </param>
 public sealed record ShardAttempt(
     Shard Shard,
     string Host,
@@ -70,7 +76,11 @@ public sealed record ShardAttempt(
     TimeSpan Duration,
     int? ExitCode,
     string? TrxPath,
-    string? Output);
+    string? Output,
+    IReadOnlyList<string>? RetriedTests = null);
+
+/// <summary>A queued retry: its attempt number and, for a partial retry, the tests it runs (null: the whole shard).</summary>
+public sealed record RetryPlan(int Attempt, IReadOnlyList<string>? Tests);
 
 public sealed record HostRunStatus(string Name, bool Prepared, string? Error);
 
@@ -95,12 +105,19 @@ public sealed record SchedulerOptions
 
     /// <summary>Total attempts per shard: the first run plus one retry.</summary>
     public int MaxAttempts { get; init; } = 2;
+
+    /// <summary>
+    /// Retry only the failed tests when the failed attempt's TRX names them (<see cref="Retry.FailedTests"/>);
+    /// otherwise, or when this is off, the whole shard runs again.
+    /// </summary>
+    public bool RetryFailedTestsOnly { get; init; } = true;
 }
 
 /// <summary>
 /// Client-side work-stealing scheduler. Every host prepares in parallel and, once ready, runs <c>Slots</c> worker
 /// loops that take the next shard from one shared queue (longest estimate first). A failed or timed-out attempt is
-/// queued again at the front, avoiding the host it failed on while any other host is still in the run.
+/// queued again at the front, avoiding the host it failed on while any other host is still in the run. A retry runs
+/// only the failed tests when the failed attempt's TRX lists them, and the whole shard otherwise.
 /// </summary>
 public sealed class Scheduler(
     IReadOnlyList<IHostExecutor> hosts,
@@ -116,7 +133,8 @@ public sealed class Scheduler(
 
     /// <param name="Attempt">Attempt number, 1-based; unique per shard (TRX names and events use it).</param>
     /// <param name="Failures">Failed or timed-out attempts so far. Attempts lost with their host do not count.</param>
-    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost, int Failures = 0);
+    /// <param name="Tests">A partial retry's tests (fully qualified names); null runs the whole shard.</param>
+    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost, int Failures = 0, IReadOnlyList<string>? Tests = null);
 
     /// <summary>Plan order for the queue: estimatedSeconds descending, unknown estimates last, stable otherwise.</summary>
     public static IReadOnlyList<Shard> Order(IReadOnlyList<Shard> shards) =>
@@ -224,13 +242,19 @@ public sealed class Scheduler(
             catch (Exception ex)
             {
                 // RunAttemptAsync handles executor failures; this is a scheduler bug guard so InFlight never leaks.
-                attempt = new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Failed, TimeSpan.Zero, null, null, ex.ToString());
+                attempt = new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Failed, TimeSpan.Zero, null, null,
+                    ex.ToString(), item.Tests);
             }
 
             var hostLost = attempt.Outcome == AttemptOutcome.HostLost;
             var failed = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut;
             var retry = !ct.IsCancellationRequested && (hostLost || (failed && item.Failures + 1 < _options.MaxAttempts));
-            var next = new WorkItem(item.Shard, item.Attempt + 1, host.Name, item.Failures + (failed ? 1 : 0));
+            // A lost attempt says nothing about the tests, so it is repeated as it was; a failed one narrows to its
+            // failed tests when the TRX allows it.
+            var nextTests = hostLost ? item.Tests
+                : retry && _options.RetryFailedTestsOnly ? Retry.FailedTests(attempt)
+                : null;
+            var next = new WorkItem(item.Shard, item.Attempt + 1, host.Name, item.Failures + (failed ? 1 : 0), nextTests);
 
             var firstLoss = false;
             if (hostLost)
@@ -244,7 +268,7 @@ public sealed class Scheduler(
             }
 
             // Observer first, before the retry becomes visible, so its "started" can never precede this "finished".
-            _observer.ShardFinished(attempt, slot, retry);
+            _observer.ShardFinished(attempt, slot, retry ? new RetryPlan(next.Attempt, next.Tests) : null);
             if (firstLoss)
                 _observer.HostDropped(host.Name, FirstLine(attempt.Output));
             if (retry)
@@ -259,7 +283,8 @@ public sealed class Scheduler(
                 run.Pulse();
             }
 
-            _log($"[{host.Name}] {item.Shard.Id} {Describe(attempt)}");
+            _log($"[{host.Name}] {item.Shard.Id} {Describe(attempt)}" +
+                 (retry && failed ? next.Tests is null ? "; retrying the whole shard" : $"; retrying {Plural(next.Tests.Count, "failed test")}" : ""));
             if (hostLost)
             {
                 if (firstLoss)
@@ -277,32 +302,41 @@ public sealed class Scheduler(
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(_options.ShardTimeout);
         var sw = Stopwatch.StartNew();
-        _log($"[{host.Name}] {item.Shard.Id} started{(item.Attempt > 1 ? $" (attempt {item.Attempt})" : "")}");
+        var tests = item.Tests;
+        _log($"[{host.Name}] {item.Shard.Id} started{(item.Attempt > 1 ? $" (attempt {item.Attempt}{(tests is null ? "" : $", {Plural(tests.Count, "failed test")} only")})" : "")}");
+        // The executor sees the narrowed filter; everything recorded keeps the planned shard.
+        var toRun = tests is null ? item.Shard : item.Shard with { Filter = Retry.Filter(tests) };
         try
         {
-            var r = await host.RunShardAsync(item.Shard, item.Attempt, timeout.Token);
+            var r = await host.RunShardAsync(toRun, item.Attempt, timeout.Token);
             // Ctrl-C can kill the local ssh process before the token is observed; that is a cancellation, not a failure.
             if (ct.IsCancellationRequested)
-                return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Cancelled, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output);
-            return new ShardAttempt(item.Shard, host.Name, item.Attempt,
-                r.Succeeded ? AttemptOutcome.Passed : AttemptOutcome.Failed, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output);
+                return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.Cancelled, sw.Elapsed, r.ExitCode, r.TrxPath, r.Output, tests);
+            var outcome = r.Succeeded ? AttemptOutcome.Passed : AttemptOutcome.Failed;
+            var output = r.Output;
+            // A filter that matched nothing exits 0 too; a partial retry passes only if every retried test ran.
+            if (outcome == AttemptOutcome.Passed && tests is not null && Retry.CheckCoverage(r.TrxPath, tests) is { } gap)
+                (outcome, output) = (AttemptOutcome.Failed, gap);
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, r.ExitCode, r.TrxPath, output, tests);
         }
         catch (HostLostException ex) when (!ct.IsCancellationRequested)
         {
-            return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.HostLost, sw.Elapsed, null, null, ex.Message);
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, AttemptOutcome.HostLost, sw.Elapsed, null, null, ex.Message, tests);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
             var outcome = ct.IsCancellationRequested ? AttemptOutcome.Cancelled : AttemptOutcome.TimedOut;
             return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, null, null,
-                outcome == AttemptOutcome.TimedOut ? $"timed out after {_options.ShardTimeout.TotalSeconds:0} s" : null);
+                outcome == AttemptOutcome.TimedOut ? $"timed out after {_options.ShardTimeout.TotalSeconds:0} s" : null, tests);
         }
         catch (Exception ex)
         {
             var outcome = ct.IsCancellationRequested ? AttemptOutcome.Cancelled : AttemptOutcome.Failed;
-            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, null, null, ex.Message);
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, null, null, ex.Message, tests);
         }
     }
+
+    internal static string Plural(int n, string noun) => n == 1 ? $"1 {noun}" : $"{n} {noun}s";
 
     private static string Describe(ShardAttempt a) => a.Outcome switch
     {
