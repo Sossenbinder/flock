@@ -51,7 +51,17 @@ envDown.SetAction((parse, ct) =>
         Console.Out, Console.Error, ct, repo: parse.GetValue(envRepoOption)));
 var env = new Command("env", "Manage the warm test environments flock keeps on each host (docs/warm-env.md)") { envStatus, envDown };
 
-var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, ui, env, hostsOption };
+var setupHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
+var setupPlanOption = new Option<string?>("--plan") { Description = "Shard plan: also install the runtimes its test projects target" };
+var hostsSetup = new Command("setup",
+    "Make hosts ready without root: install the global.json SDK and the test projects' runtimes into ~/.dotnet, " +
+    "check git, util-linux and docker, and print the commands that need root. Safe to run again.") { setupHostOption, setupPlanOption };
+hostsSetup.SetAction((parse, ct) =>
+    HostSetup.RunAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(setupHostOption)), parse.GetValue(setupPlanOption),
+        Console.Out, Console.Error, ct));
+var hostsCommand = new Command("hosts", "Manage the configured hosts") { hostsSetup };
+
+var root = new RootCommand("flock: run a test shard plan across your own machines over SSH") { doctor, test, ui, env, hostsCommand, hostsOption };
 
 // Ctrl-C / SIGTERM cancel the run; cleanup (killing remote process groups, deleting refs, releasing locks) then runs
 // to completion. System.CommandLine's own handling would force-exit after 2 s, so it is turned off. A second

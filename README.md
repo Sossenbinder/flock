@@ -35,17 +35,45 @@ dotnet tool update --global --add-source artifacts/nupkg Flock.Cli    # after pu
 - `dotnet` (optional) is the dotnet executable on that host. When it is a path, commands on that host run with
   `DOTNET_ROOT` set to its directory and that directory first on `PATH`. `~/` means the host user's home.
 - SSH runs with `BatchMode=yes`: keys must work without prompts and host keys must already be in `known_hosts`.
-- Hosts need `bash`, `git`, `flock`/`setsid` (util-linux), `dotnet` and `docker`. Nothing else is installed.
+- Hosts need `bash`, `git`, `flock`/`setsid` (util-linux), `dotnet` and `docker`. `flock hosts setup` (below)
+  installs .NET without root and prints the rest as commands.
   This tool's `flock` command shares its name with util-linux `flock`; the host scripts always call the system one
   (`command -p flock`), so installing the tool on a host is safe. In your own shell, whichever comes first on `PATH`
   wins: `~/.dotnet/tools` is usually first.
 
 `--hosts-file <path>` uses another config.
 
+### Setting up a host
+
+```sh
+flock hosts setup --plan plan.json [--host desktop]   # run inside the repository
+```
+
+For each host, over SSH and without sudo:
+
+- Installs into `~/.dotnet` (with [dotnet-install.sh](https://dot.net/v1/dotnet-install.sh), downloaded on the host)
+  the SDK the repo's `global.json` asks for, honoring its `rollForward` (pinned policies get that exact version,
+  the others the newest SDK of the allowed line). Without a `global.json` version: the newest SDK of the highest
+  `netX.Y` the plan's test projects target. Then the `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` runtimes
+  of the test projects' other target frameworks. Target frameworks are evaluated with MSBuild on this machine, or read
+  from the project file and the `Directory.Build.props` files above it when that fails.
+- Leaves the host alone when the dotnet flock already uses there has everything. When it installed into
+  `~/.dotnet` but `hosts.json` points elsewhere, it says to set `"dotnet": "~/.dotnet/dotnet"`.
+- Checks git, util-linux (`flock`, `setsid`), `curl` or `wget`, and docker (installed, daemon running, user in the
+  `docker` group). Anything that needs root is printed as exact commands for the host's package manager (pacman,
+  apt-get, dnf, zypper, apk), not run.
+- When SSH itself fails it says why (timed out, refused, key not authorized, unknown host key, name does not resolve)
+  and prints the commands for the host's console (start sshd, open port 22) and for this machine (`ssh-copy-id`).
+
+It only installs what is missing, so it is safe to run again; a host that is ready takes about a second. Exit 0
+when every selected host is ready, 1 otherwise.
+
 ## Commands
 
 ```sh
 flock doctor                      # SSH, git, dotnet SDKs, docker per host; exit 1 on any FAIL
+flock hosts setup [--plan p.json] # install .NET into ~/.dotnet on each host, print what needs root
+                  [--host desktop]
 flock test --plan plan.json       # run the plan; exit 0 if every shard passed, 1 otherwise
            [--json]               # print the summary as JSON (and write summary.json)
            [--host desktop,local] # only these hosts
