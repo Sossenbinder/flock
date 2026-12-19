@@ -147,8 +147,13 @@ Each decision with its reason. "Verified" means checked in this session against 
    each other form separate clusters and never host each other's grains. Within one protocol, `Join` also refuses a
    protocol mismatch with a `hostSkipped` event, and `hostJoined` records each agent's build.
 10. **Resource-aware placement is the agent's decision, fed by the fleet's live state.**
-    - A slot only asks for a shard when the machine has at least half of one slot's share of CPU free
-      (`free CPUs = quota × (1 − load)`, share = CPUs ÷ slots) and at least 768 MB of free memory.
+    - A slot only asks for a shard when the CPU left for one more shard is at least half of one slot's share, and at
+      least 768 MB of memory is free. Share = CPUs ÷ slots. CPU left = quota − max(load × quota, running shards ×
+      share): the machine's own shards count at their share, so only CPU used by something else makes it step aside.
+      The load is smoothed, and attempts that ended in the last 4 s still count as running, because their CPU
+      lingers in the average. An earlier version left an idle single-slot agent deferring right after its own shard
+      ended; using the raw sample instead let a busy agent slip through whenever the overloaded host denied it its
+      quota.
     - When it is busy, it leaves the shard to another online machine in the run with clearly more free CPU,
       according to that machine's `MachineGrain` status. In the first 10 s of a run it waits to see who joins.
     - The deferral is capped at 30 s, so a loaded machine still helps on long runs, and a machine alone in a run
@@ -215,7 +220,7 @@ Times are seconds from the run's start. Every run passed.
 | Join mid-run | 12 shards started with agent-1 and agent-2; agent-3 started 5.8 s in | agent-3 joined at 6.9 s, fetched 383 B, built, ran its first shard at 13.2 s, and ran 2 shards; 45.5 s, 32 tests passed |
 | Agent killed mid-shard | `docker kill agent-2` at 6.3 s while it ran `delivery-1` | Declared dead and requeued at 12.4 s (6.1 s), rerun on another agent; 63.3 s, 32 passed |
 | Agent hosting the coordinator killed | `docker kill agent-1` (run grain and two shards on it) at 6.2 s | Run grain back on agent-2 at 12.3 s from its Redis state; both shards requeued; 89.6 s (only 2 slots left), 32 passed |
-| Resource-aware placement | agent-1 (4 CPUs, 2 slots) loaded with 4 busy loops, 99 % CPU | Unloaded: agent-1 ran 5 of 12 shards. Loaded: 2 of 12, the first at 33.3 s after deferring 30 s (agent-2 4, agent-3 6); 42.9 s vs 73.1 s, because these sample tests only sleep (see risks) |
+| Resource-aware placement | agent-1 (4 CPUs, 2 slots) loaded with 4 busy loops, 99 % CPU | Unloaded: agent-1 ran 5 of 12 shards. Loaded: 2 of 12, the first at 33.3 s after deferring 30 s (agent-2 4, agent-3 6); 42.9 s vs 73.1 s, because these sample tests only sleep (see risks). With the final rule (own shards counted at their share): 4 of 12, the first at 34.8 s, every one after the 30 s cap; unloaded 5 |
 | Warm Aspire environment | `samples/aspire-env` twice on three agents, each with its own `flock-sample-postgres-<agent>` | Cold start earlier in the day: AppHost build + start 32.6 s on agent-1. In this suite, run 1 restarted the AppHosts (they had died with restarted agent containers; Postgres containers had stayed up): ready in 5.7 s and 6.8 s. Run 2: `envReused` on all three, whole run 5.7 s |
 | Incremental transfer | Sample repo plus ~4 MB of generated sources (3.4 MB `.git`); agents' mirrors deleted first | Run 1: 1,238,231 to 1,238,291 B per agent (0.2 s). Run 2, one line changed in one file: 570 B per agent. Run 3, nothing changed: 570 B |
 | Redis restart | `docker restart redis` 6.8 s into a 12-shard run | AOF reloaded in 0.09 s; no agent dropped; 44.6 s (normal), 32 passed |
@@ -295,6 +300,23 @@ measured on an idle laptop: the shards alone took 656 slot-seconds then and 1,22
 - **Restart mid-run.** In one run the agent was restarted (to move its flock home) while preparing. It left the run,
   rejoined as a new silo, fetched and built from scratch, and the run passed: 669 s.
 
+## Mixed fleet: the laptop as a real agent plus simulated machines
+
+The laptop ran `flock agent` natively, installed with `flock fleet install-agent --start` as a systemd user unit (no
+root): 3 slots, all 24 CPUs, its own flock home, Redis in a container. agent-1 (4 CPUs, 1 slot, with ffmpeg and the
+Playwright Chromium cache) and agent-3 (1 CPU, 1 slot, no Chromium cache) ran as sandbox containers. The plan was the
+timed NEXT plan with `requires` on the Cloud.Tests shards (`ffmpeg`, `~/.cache/ms-playwright/chromium_headless_shell-*`).
+
+| Run | Wall | Load at start | What happened |
+| --- | --- | --- | --- |
+| mixed 1 (agent-1 and agent-3 cold) | 543 s | about 50 | 5,862 passed, 0 failed. agent-3 joined reporting it lacks the Chromium cache and got no Cloud.Tests shard. agent-1 and agent-3 fetched 241.6 MiB each (8 to 10 s) and started their environments (73 s, 109 s) |
+| mixed 2 (warm) | 460 s | 43 | 5,862 passed, 0 failed. Every machine reused its environment (fetch 104.7 KiB each). Cloud.Tests built in 4 to 9 s on every machine. Cloud.Tests shards ran on the laptop and agent-1; agent-3 ran the two Profiles shards. 88 % slot utilisation; hand-over gaps 49.5 s in total, from the deferral flaw described under decision 10 |
+| mixed 3 (warm, final deferral rule) | 273 s | 13 | 5,862 passed, 0 failed. Hand-over gaps 18.7 s in total (mean 2.7 s, from 6.2 s); 90 % slot utilisation; agent-3 ran the small shards and one Profiles shard, never a Cloud.Tests shard |
+
+On one shared laptop the mixed fleet adds slots, not CPUs, so it shows placement and requirements at work, not a
+speed-up. The agents also compare different things here: the native agent reports the whole host's free CPU, the
+containers their own cgroup's. On separate machines both mean the same thing.
+
 ## Builds on later runs
 
 Every run used to rebuild NEXT's test projects from scratch: Cloud.Tests took 80 to 135 s on every run in the sandbox,
@@ -338,6 +360,31 @@ this machine's `fleet.json`, runs `systemctl --user daemon-reload`, and with `--
 Keep an agent's flock home outside any other repository. `dotnet test` looks for `global.json` in parent
 directories, and a native agent whose flock home sat inside the Flock checkout picked up Flock's own `global.json`,
 which selects Microsoft.Testing.Platform; it then refused NEXT's VSTest projects in under a second.
+
+## CI
+
+`.github/workflows/ci.yml` builds and runs both test projects on every push. Every test has a hard limit:
+- each async test has `Timeout = 120 s` (`TestTimeout.cs` in both projects);
+- each test assembly runs under Microsoft.Testing.Platform's `--timeout 5m`;
+- the step under `timeout-minutes: 10`, and the job under 20.
+
+Two fixes came out of CI:
+- **The cgroup CPU test was environment-dependent.** It compared the monitor's clock with the test's own and failed
+  on a loaded GitHub runner (0.755 against an expected 0.8–1). The resource monitor now takes an injectable clock,
+  and the test is exact.
+- **Run 50498435078 was not hung.** It showed `in_progress` when someone looked, and completed green in 59 s.
+
+## Warm environment: containers of Aspire 13's detached DCP
+
+`flock env down --purge`, and the purge when an AppHost changes, remove the persistent containers flock recorded for
+an environment. The recording matched a container's creator PID (Aspire's label) against the AppHost's session,
+which held when DCP ran in that session. Aspire 13.6.5 starts DCP with `--detach`:
+- it runs in a session of its own, reparented to the user's systemd;
+- the creator is `dcp run-controllers`, a child of `dcp start-apiserver --monitor <AppHost pid>`.
+
+So nothing was recorded, and `--purge` removed nothing, in SSH mode too. flock now walks up from the creator a few
+parents, looking for the AppHost's session or `--monitor <AppHost pid>`. A test fakes the detached DCP; the rule
+was checked against live containers of three agents and the owner's untouched `flock-next-*` containers.
 
 ## Security
 
