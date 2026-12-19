@@ -119,9 +119,11 @@ public static class FleetRun
             var stuck = page.Running == 0 && page.Pending > 0 && page.Unplaceable == page.Pending;
             if (stuck && page.MissingTools is { Length: > 0 } tools && !(lastMissing ?? []).SequenceEqual(tools))
             {
-                log($"warning: no machine in the run has {string.Join(", ", tools)}; {page.Pending} shard(s) wait for one");
+                log($"warning: no machine in the run can take the {page.Pending} queued shard(s); missing: {string.Join(", ", tools)}");
                 lastMissing = tools;
             }
+            if (!stuck)
+                lastMissing = null;
             if ((page.MachinesInRun > 0 || page.Running > 0) && !stuck)
                 noAgentSince.Restart();
             else if (!cancelSent)
@@ -136,7 +138,7 @@ public static class FleetRun
                 {
                     cancelSent = true;
                     var why = inRun.Count == 0 ? $"no agent joined within {wait.TotalSeconds:0} s"
-                        : lastMissing is { Length: > 0 } ? $"no machine in the run has {string.Join(", ", lastMissing)}"
+                        : lastMissing is { Length: > 0 } ? $"no machine in the run can take the queued shards (missing: {string.Join(", ", lastMissing)})"
                         : $"no agent left in the run for {wait.TotalSeconds:0} s";
                     log($"flock: {why}; giving up");
                     try { await grain.Cancel(why); } catch { /* reported below */ }

@@ -627,17 +627,17 @@ public sealed class RemoteEnvHostTests : IDisposable
         fi
         # dotnet <dll>: an AppHost. Creates a "persistent container" (see the fake docker) with itself as creator,
         # like DCP in the AppHost's session; becomes ready after a moment; stops on SIGTERM.
-        trap 'kill "$child" "$dcp" 2>/dev/null; exit 0' TERM
+        trap 'kill "$child" "$dcp" $(cat "$(dirname "$0")/dcp-child.$$" 2>/dev/null) 2>/dev/null; exit 0' TERM
         dir="$(dirname "$0")"; state="$dir/docker-state"; mkdir -p "$state"
         creator=$$
         if [ -e "$dir/detached-dcp" ]; then
           # Aspire 13: DCP's API server in a session of its own, `--monitor <AppHost pid>` on its command line; its child
           # creates the containers.
           setsid bash -c 'sleep 300 & echo $! > "$1"; wait' dcp "$dir/dcp-child.$$" --monitor $$ & dcp=$!
-          for _ in $(seq 1 50); do [ -s "$dir/dcp-child.$$" ] && break; sleep 0.05; done
+          for _ in $(seq 1 200); do [ -s "$dir/dcp-child.$$" ] && break; sleep 0.05; done
           creator="$(cat "$dir/dcp-child.$$")"
         fi
-        printf 'pg-%s\n%s\nvol-%s \n' $$ "$creator" $$ > "$state/cid$$"
+        printf 'pg-%s\n%s\nvol-%s \n%s\n' $$ "$creator" $$ "$(date -Iseconds)" > "$state/cid$$"
         sleep 0.3
         printf '{"ready":true,"variables":{"DASHBOARD":"%s","ConnectionStrings__db":"Host=localhost;Password=p'"'"'q"}}' "$ASPNETCORE_URLS" > "$FLOCK_ENV_FILE.tmp"
         mv "$FLOCK_ENV_FILE.tmp" "$FLOCK_ENV_FILE"
@@ -657,6 +657,7 @@ public sealed class RemoteEnvHostTests : IDisposable
             case "$f" in
               *Mounts*) sed -n 3p "$state/$id" ;;
               *creatorProcessId*) sed -n 2p "$state/$id" ;;
+              *Created*) sed -n 4p "$state/$id" ;;
               *) echo "/$(sed -n 1p "$state/$id")" ;;
             esac ;;
           rm) id="${*: -1}"; rm "$state/$id" || exit 1 ;;
@@ -770,6 +771,18 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
         var apphost = Pid("key1");
         Assert.Equal([$"key1 cid{apphost}"], RecordedContainers());
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_container_older_than_its_creators_process_is_a_reused_pid_and_not_recorded()
+    {
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        var apphost = Pid("key1");
+        // A container created long ago whose creator label happens to name this AppHost's pid now.
+        File.WriteAllLines(Path.Combine(DockerState, "cidold"), ["old", apphost.ToString(), "", "2000-01-01T00:00:00+00:00"]);
+        await new RemoteEnvHost(_remote, "R", "run1", "AppHost/Fake.AppHost.csproj", () => "R/wt-0").RecordContainersAsync("key1", Ct);
+        Assert.DoesNotContain(RecordedContainers(), l => l.EndsWith("cidold", StringComparison.Ordinal));
+        Assert.Contains($"key1 cid{apphost}", RecordedContainers());
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

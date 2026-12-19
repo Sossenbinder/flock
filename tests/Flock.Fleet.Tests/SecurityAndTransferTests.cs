@@ -110,18 +110,34 @@ public sealed class ToolCheckTests : IDisposable
         Assert.True(tools.Has("~/.cache/ms-playwright/chromium-1248"));
         Assert.False(tools.Has("~/.cache/ms-playwright/firefox-*"));
         Assert.True(tools.Known["ffmpeg"]);
+        Assert.True(tools.Has("~"));
+        Assert.True(tools.Has("~/.cache/ms-playwright/chromium-124?"));
+    }
+
+    [Fact]
+    public void The_agent_unit_quotes_and_escapes_every_value()
+    {
+        var unit = FleetCommand.AgentUnit("/home/a b/fleet 100%.json", ["/opt/my dotnet/dotnet", "/x/$y/Flock.dll"], "/opt/my dotnet", "/usr/bin:/p$q");
+        Assert.Contains("""ExecStart="/opt/my dotnet/dotnet" "/x/$$y/Flock.dll" "agent" """.TrimEnd(), unit);
+        Assert.Contains("""Environment="FLOCK_FLEET_FILE=/home/a b/fleet 100%%.json" """.TrimEnd(), unit);
+        Assert.Contains("""Environment="DOTNET_ROOT=/opt/my dotnet" """.TrimEnd(), unit);
+        Assert.Contains("""Environment="PATH=/usr/bin:/p$q" """.TrimEnd(), unit);
+        Assert.Contains("KillMode=process", unit);
+        Assert.Equal("\"a\\\"b\\\\c\"", FleetCommand.Quote("a\"b\\c", exec: false));
     }
 }
 
 public sealed class DeferralTests
 {
     [Theory]
-    [InlineData(4, 0.0, 0, 2, 4.0)]   // idle
-    [InlineData(4, 0.5, 1, 2, 2.0)]   // its own shard uses its share: a full share is left
-    [InlineData(4, 1.0, 0, 2, 0.0)]   // something else eats every CPU
-    [InlineData(4, 0.6, 0, 1, 1.6)]   // the shard that just finished still shows in the last sample
-    public void Cpu_left_for_a_shard_counts_own_slots_at_their_share(double cpus, double load, int busy, int slots, double expected) =>
-        Assert.Equal(expected, AgentWorker.CpuLeftForAShard(cpus, load, busy, slots), 3);
+    [InlineData(4, 0.0, 0, 0, 2, 4.0)]   // idle
+    [InlineData(4, 0.5, 1, 0, 2, 2.0)]   // its own shard uses its share: a full share is left
+    [InlineData(4, 1.0, 0, 0, 2, 0.0)]   // something else eats every CPU
+    [InlineData(4, 1.0, 1, 0, 2, 0.0)]   // one own shard, the rest someone else's
+    [InlineData(4, 1.0, 0, 1, 1, 4.0)]   // a single slot whose shard just ended: its CPU lingers, the slot is free
+    [InlineData(4, 0.75, 1, 1, 2, 2.0)]  // one running, one just ended: a share is left
+    public void Cpu_left_for_a_shard_counts_own_and_just_ended_shards(double cpus, double load, int busy, int ended, int slots, double expected) =>
+        Assert.Equal(expected, AgentWorker.CpuLeftForAShard(cpus, load, busy, ended, slots), 3);
 }
 
 public sealed class ResourceMonitorTests : IDisposable

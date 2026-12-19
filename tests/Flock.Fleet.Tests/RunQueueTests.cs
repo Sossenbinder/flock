@@ -322,6 +322,31 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void Missing_tools_split_across_machines_are_all_reported()
+    {
+        var q = NewQueue(shards: [new Shard("both", "T.csproj", null, 1, ["a", "b"]), new Shard("plain", "T.csproj", null, 1)]);
+        Assert.True(q.Join("m1", "s1", 1, "0.1.0", FleetProtocol.Version, ["a"]).Accepted);
+        Assert.True(q.Join("m2", "s2", 1, "0.1.0", FleetProtocol.Version, ["b"]).Accepted);
+        q.Prepared("m1", "s1");
+        q.Prepared("m2", "s2");
+        Take(q, "m1", "s1");
+        var page = q.EventsSince(0);
+        Assert.Equal(1, page.Unplaceable);
+        Assert.Equal(["a", "b"], page.MissingTools!);
+    }
+
+    [Fact]
+    public void A_machine_that_can_run_no_shard_of_the_plan_is_refused()
+    {
+        var q = NewQueue(shards: [new Shard("v1", "T.csproj", null, 1, ["ffmpeg"]), new Shard("v2", "T.csproj", null, 1, ["ffmpeg", "x"])]);
+        var r = q.Join("bare", "s1", 1, "0.1.0", FleetProtocol.Version, ["ffmpeg"]);
+        Assert.False(r.Accepted);
+        Assert.Contains("ffmpeg", r.Reason);
+        Assert.Contains(RawEvents(q), e => e.Type == EventTypes.HostSkipped && e.Host == "bare");
+        Assert.True(q.Join("partial", "s2", 1, "0.1.0", FleetProtocol.Version, ["x"]).Accepted);
+    }
+
+    [Fact]
     public void Events_page_from_a_sequence_number_and_report_done_at_the_end()
     {
         var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);

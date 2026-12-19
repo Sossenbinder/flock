@@ -30,6 +30,8 @@ public sealed class PlanParserTests
         Assert.Equal(["ffmpeg"], plan.Shards[1].Requires!);
         Assert.Null(PlanParser.Parse("""{ "repoName": "R", "shards": [ { "id": "a", "project": "A.csproj" } ] }""").Shards[0].Requires);
         Assert.Throws<PlanException>(() => PlanParser.Parse("""{ "repoName": "R", "requires": [""], "shards": [ { "id": "a", "project": "A.csproj" } ] }"""));
+        foreach (var bad in new[] { "~/.cache/ms-*/chromium", "~bob/tool", "ff*mpeg" })
+            Assert.Throws<PlanException>(() => PlanParser.Parse($$"""{ "repoName": "R", "requires": ["{{bad}}"], "shards": [ { "id": "a", "project": "A.csproj" } ] }"""));
     }
 
     [Fact]

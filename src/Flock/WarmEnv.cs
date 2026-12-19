@@ -572,7 +572,8 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
     {
         var job = $"{remote.Name}.env-build";
         var result = await remote.RunJobAsync(runId, job, workDir(),
-            ["dotnet", "build", appHost, "-c", "Release", "-o", $"{Remote.FlockHomeToken}/{repo}/env/{envKey}/bin"], files: null, ct);
+            ["dotnet", "build", appHost, "-c", "Release", "-o", $"{Remote.FlockHomeToken}/{repo}/env/{envKey}/bin",
+                .. RemoteHostExecutor.BuildProperties], files: null, ct);
         if (result.HostLost)
             throw new EnvStartException("lost the connection while building the AppHost");
         if (result.ExitCode != 0)
@@ -687,11 +688,23 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
               done
               return 1
             }
+            __started() { # pid -> its start time, seconds since the epoch
+              local f t
+              f="$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null)" || return 1
+              t="$(echo "$f" | cut -d' ' -f20)"
+              case "$t" in ''|*[!0-9]*) return 1 ;; esac
+              echo $(( $(awk '/^btime/ { print $2 }' /proc/stat) + t / $(getconf CLK_TCK) ))
+            }
             REC="$BASE/containers"
             touch "$REC"
             for id in $(docker ps -aq --no-trunc --filter label=com.microsoft.developer.usvc-dev.persistent=true); do
               cpid="$(docker inspect -f '{{index .Config.Labels "com.microsoft.developer.usvc-dev.creatorProcessId"}}' "$id" 2>/dev/null)"
               case "$cpid" in ''|*[!0-9]*) continue ;; esac
+              # A creator that started after the container was made is a reused pid, not its creator.
+              # (Locale-free: the start from /proc, not ps's localised lstart.)
+              created="$(LC_ALL=C date -d "$(docker inspect -f '{{.Created}}' "$id" 2>/dev/null)" +%s 2>/dev/null)"
+              started="$(__started "$cpid")"
+              [ -n "$created" ] && [ -n "$started" ] && [ "$started" -gt "$((created + 2))" ] && continue
               __served_by "$cpid" || continue
               awk -v id="$id" '$NF == id { found = 1 } END { exit !found }' "$REC" || echo "$KEY $id" >> "$REC"
             done

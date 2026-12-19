@@ -7,8 +7,7 @@ namespace Flock.Fleet;
 /// <summary>One reading of a machine's resources.</summary>
 /// <param name="Cpus">CPUs this machine (or container) may use: the cgroup CPU quota, else the CPU count.</param>
 /// <param name="CpuLoad">Share of <paramref name="Cpus"/> in use, 0..1, smoothed over a few samples.</param>
-/// <param name="RawCpuLoad">The same over the last interval only, unsmoothed (for decisions that must not lag).</param>
-public sealed record ResourceSample(double Cpus, double CpuLoad, long MemoryTotalMb, long MemoryAvailableMb, string Source, double RawCpuLoad = 0);
+public sealed record ResourceSample(double Cpus, double CpuLoad, long MemoryTotalMb, long MemoryAvailableMb, string Source);
 
 /// <summary>
 /// Samples CPU and memory of the whole machine, or of the whole container when the agent runs in one: every process
@@ -24,7 +23,6 @@ public sealed class ResourceMonitor
     private double _lastWallUsec;
     private (long Busy, long Total) _lastProc = (-1, -1);
     private double _smoothed = -1;
-    private double _raw;
     private readonly object _gate = new();
 
     private readonly Func<double> _wallMicroseconds;
@@ -76,14 +74,10 @@ public sealed class ResourceMonitor
             {
                 var (cpus, raw) = _useCgroup ? CgroupCpu() : ProcCpu();
                 if (raw >= 0)
-                {
                     _smoothed = _smoothed < 0 ? raw : 0.5 * _smoothed + 0.5 * raw;
-                    _raw = raw;
-                }
                 var (total, available) = _useCgroup ? CgroupMemory() : ProcMemory();
                 Latest = new ResourceSample(Math.Round(cpus, 2), Math.Round(Math.Clamp(_smoothed < 0 ? 0 : _smoothed, 0, 1), 3),
-                    total / (1024 * 1024), available / (1024 * 1024), _useCgroup ? "cgroup" : "proc",
-                    Math.Round(Math.Clamp(_raw, 0, 1), 3));
+                    total / (1024 * 1024), available / (1024 * 1024), _useCgroup ? "cgroup" : "proc");
             }
             catch (Exception ex) when (ex is IOException or FormatException or UnauthorizedAccessException)
             {

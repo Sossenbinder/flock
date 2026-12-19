@@ -139,6 +139,9 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         }
         if (state.Pending.Count == 0)
             return new JoinResult(false, "no shard left to run");
+        // A machine that lacks a tool every shard of the plan needs would only fetch, build and wait.
+        if (missing is { Length: > 0 } && state.Shards.All(s => s.Requires is { Length: > 0 } r && r.Any(missing.Contains)))
+            return Refuse(machine, $"lacks {string.Join(", ", missing)}, which every shard requires");
 
         state.Machines[machine] = new RunMachine
         {
@@ -369,8 +372,9 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var inRun = state.Machines.Values.Where(m => MachineStates.InRun(m.State)).ToList();
         // Only with machines in the run: with none, every shard is "unplaceable" and every tool "missing everywhere".
         var unplaceable = inRun.Count == 0 ? [] : state.Pending.Where(w => !inRun.Any(m => m.CanRun(w.Shard))).ToList();
-        var missing = unplaceable.SelectMany(w => w.Shard.Requires ?? []).Where(t => inRun.All(m => m.Missing.Contains(t)))
-            .Distinct(StringComparer.Ordinal).ToArray();
+        // Per unplaceable shard, the tools that kept each machine from it (they may differ between machines).
+        var missing = unplaceable.SelectMany(w => inRun.SelectMany(m => (w.Shard.Requires ?? []).Where(m.Missing.Contains)))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         return new EventPage(page, Done && visible == state.Events.Count && start + page.Length >= visible,
             state.Pending.Count, state.Leases.Count, MachinesInRun, unplaceable.Count, missing.Length == 0 ? null : missing);
     }

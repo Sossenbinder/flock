@@ -523,13 +523,18 @@ public sealed class AgentWorker(
     /// (share = CPUs ÷ slots) and another online machine in the same run has clearly more free CPU: that machine
     /// takes the shard when its slot frees up. What is left counts this machine's own running shards at their share,
     /// so only CPU used by something else (another workload, a stuck process) makes it step aside. The load is smoothed
-    /// (one dip in a busy machine's reading must not look like free capacity), so an attempt that ended in the last
-    /// few seconds still counts as running: its CPU lingers in the average.
+    /// (one dip in a busy machine's reading must not look like free capacity), so the CPU of an attempt that ended in
+    /// the last few seconds still lingers in it: that much is not counted as someone else's.
     /// <see cref="SlotLoopAsync"/> caps the deferral, so a busy machine still helps on long runs; a machine alone in a
     /// run never defers.
     /// </summary>
-    public static double CpuLeftForAShard(double cpus, double rawLoad, int busySlots, int slots) =>
-        cpus - Math.Max(rawLoad * cpus, busySlots * (cpus / slots));
+    public static double CpuLeftForAShard(double cpus, double load, int busySlots, int recentlyEnded, int slots)
+    {
+        var share = cpus / slots;
+        // Running shards hold their share. Load above what running and just-ended shards explain is someone else's.
+        var external = Math.Max(0, load * cpus - (busySlots + recentlyEnded) * share);
+        return cpus - busySlots * share - external;
+    }
 
     private async Task<string?> DeferReasonAsync(string runId, DateTimeOffset runStarted, CancellationToken ct)
     {
@@ -537,7 +542,7 @@ public sealed class AgentWorker(
         if (me.MemoryAvailableMb > 0 && me.MemoryAvailableMb < options.MinFreeMemoryMb)
             return $"low memory: {me.MemoryAvailableMb} MB free";
         var share = me.Cpus / options.Slots;
-        var free = CpuLeftForAShard(me.Cpus, me.CpuLoad, Volatile.Read(ref _busy) + RecentlyEnded(), options.Slots);
+        var free = CpuLeftForAShard(me.Cpus, me.CpuLoad, Volatile.Read(ref _busy), RecentlyEnded(), options.Slots);
         if (free >= share / 2)
             return null;
         if (DateTimeOffset.UtcNow - _fleetViewAt > TimeSpan.FromSeconds(2))
@@ -550,7 +555,7 @@ public sealed class AgentWorker(
             catch (Exception ex) when (ex is not OperationCanceledException) { /* keep deciding on the last view */ }
         }
         var better = _fleetView
-            .Where(v => v.Online && v.Status.Name != Name && v.Status.Runs.Contains(runId))
+            .Where(v => v.Online && v.Status.Name != Name && v.Status.Runs.Contains(runId) && v.Status.BusySlots < v.Status.Slots)
             .Select(v => (v.Status.Name, Free: v.Status.Cpus * (1 - v.Status.CpuLoad)))
             .Where(v => v.Free >= free + 0.5)
             .OrderByDescending(v => v.Free)

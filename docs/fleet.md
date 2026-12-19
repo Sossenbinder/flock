@@ -397,6 +397,26 @@ So nothing was recorded, and `--purge` removed nothing, in SSH mode too. flock n
 parents, looking for the AppHost's session or `--monitor <AppHost pid>`. A test fakes the detached DCP; the rule
 was checked against live containers of three agents and the owner's untouched `flock-next-*` containers.
 
+## Review of round 2 (Fable, on `fad536f..` the round-2 head)
+
+A Fable review read the round-2 diff: deferral, required tools and protocol 2, install-agent, incremental builds and
+detached-DCP tracking. Every finding was taken; each fix has a test.
+
+| Finding | Fix |
+| --- | --- |
+| The deferral reserved a full share for an attempt that just ended, so a single-slot agent deferred after every shard (the opposite of what the docs claimed), and the "better" machine might have no free slot | `CpuLeftForAShard` subtracts only load beyond what running and just-ended shards explain; a better machine must have a free slot |
+| Missing tools split across machines (one lacks `a`, the other `b`) gave no reason; a stale reason survived a recovery | The page reports, per unplaceable shard, every tool that kept a machine from it; the client clears the reason when work moves again |
+| A machine lacking a tool every shard needs still joined, fetched, built and waited | `Join` refuses it with `hostSkipped` naming the tool |
+| Unit file values unquoted: spaces, `%` and `$` broke `ExecStart` and `Environment` | Every value quoted; `%` doubled; `$` doubled in `ExecStart` (where systemd substitutes); `add-machine` fills real paths and refuses ones systemd would read differently |
+| `install-agent --start` left a running unit on the old file; reload result ignored; no `systemctl` threw | enable, then restart; reload checked; missing systemd reported |
+| Tool matching: globs in a non-final segment never matched, `?` was literal, bare `~` was missing, stale results reported forever | The plan rejects globs outside the last segment and `~user/`; `?` is a glob; `~` is the home directory; tool results older than the cache period are dropped |
+| `RawCpuLoad` computed but unused | Removed |
+| With systemd's default `KillMode=control-group`, stopping or restarting the agent killed its warm AppHosts | `KillMode=process`: the agent kills its own jobs; AppHosts outlive it. Accepted cost: if the agent crashes, a running `dotnet test` keeps running until it ends; the run has already requeued it |
+| The unit set no `PATH`, so a dotnet in `~/.dotnet` or tools found in the installing shell were missing under the user manager | The unit carries the install-time `PATH` (and `add-machine` puts the dotnet directory first) |
+| The AppHost build lacked the incremental-build properties | Added. Accepted cost: the two properties are global, so they override a test or AppHost project that sets them itself; tests have no use for the commit hash |
+| The DCP ancestor walk widened pid-reuse false positives | A creator whose process started after the container was created is skipped. Found while testing: `ps -o lstart` is localised (German on these machines) and `date` could not parse it, so the start comes from `/proc` |
+| The fake detached DCP waited only 2.5 s and left a `sleep` behind | 10 s, and the fake kills it on exit |
+
 ## Security
 
 What protects what, and what does not.

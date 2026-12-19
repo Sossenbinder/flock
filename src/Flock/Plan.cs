@@ -131,7 +131,14 @@ public static partial class PlanParser
         {
             if (string.IsNullOrWhiteSpace(v) || v.Contains('\n') || v.Contains('\0'))
                 throw new PlanException($"{what} entries must be non-empty command names or paths");
-            yield return v.Trim();
+            var t = v.Trim();
+            if (t.StartsWith('~') && t != "~" && !t.StartsWith("~/", StringComparison.Ordinal))
+                throw new PlanException($"{what}: '{t}': only ~/ (this user's home) is supported");
+            if (Fleet.ToolCheck.IsPath(t) && t.TrimEnd('/').Split('/').SkipLast(1).Any(seg => seg.IndexOfAny(Fleet.ToolCheck.GlobChars) >= 0))
+                throw new PlanException($"{what}: '{t}': * and ? may only appear in the last path segment");
+            if (!Fleet.ToolCheck.IsPath(t) && t.IndexOfAny(Fleet.ToolCheck.GlobChars) >= 0)
+                throw new PlanException($"{what}: '{t}': a command name cannot contain * or ?");
+            yield return t;
         }
     }
 

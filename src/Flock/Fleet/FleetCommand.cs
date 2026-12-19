@@ -87,42 +87,64 @@ public static class FleetCommand
     }
 
     /// <summary>
-    /// The systemd user unit that runs <c>flock agent</c> on this machine: no root, restarted when it exits. With
-    /// <paramref name="flockCommand"/> null, the running flock (the .NET tool, or <c>dotnet Flock.dll</c>) is used.
+    /// The systemd user unit that runs <c>flock agent</c> on this machine: no root, restarted when it exits.
+    /// <paramref name="command"/> is the flock command line (default: the running flock, as the .NET tool or as
+    /// <c>dotnet Flock.dll</c>). Every value is quoted and escaped, so paths with spaces, <c>%</c> or <c>$</c> survive.
     /// </summary>
-    public static string AgentUnit(string fleetFile, string? flockCommand = null, string? dotnetRoot = null)
+    /// <param name="path">PATH for the agent (default: the current one): the user manager's own PATH usually lacks
+    /// <c>~/.dotnet</c> and other per-user tool directories.</param>
+    public static string AgentUnit(string fleetFile, IReadOnlyList<string>? command = null, string? dotnetRoot = null, string? path = null)
     {
-        flockCommand ??= CurrentFlockCommand();
+        command ??= CurrentFlockCommand();
         var root = dotnetRoot ?? Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        path ??= Environment.GetEnvironmentVariable("PATH");
+        var env = new List<string> { Env("FLOCK_FLEET_FILE", fleetFile), Env("DOTNET_CLI_TELEMETRY_OPTOUT", "1") };
+        if (!string.IsNullOrEmpty(root))
+            env.Add(Env("DOTNET_ROOT", root));
+        if (!string.IsNullOrEmpty(path))
+            env.Add(Env("PATH", path));
         return $"""
-            # flock fleet agent (docs/fleet.md). Installed by: flock fleet install-agent
+            # flock fleet agent (docs/fleet.md). Installed by flock fleet install-agent or add-machine.
             [Unit]
             Description=flock fleet agent
             After=network-online.target
 
             [Service]
-            ExecStart={flockCommand} agent
-            Environment=FLOCK_FLEET_FILE={fleetFile}
-            {(string.IsNullOrEmpty(root) ? "" : $"Environment=DOTNET_ROOT={root}\n")}Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+            ExecStart={string.Join(' ', command.Append("agent").Select(v => Quote(v, exec: true)))}
+            {string.Join("\n", env)}
             # The agent restarts its own silo after being declared dead; this restarts the process if it exits.
             Restart=always
             RestartSec=5
-            # Ctrl-C semantics: the agent hands its running attempts back, then stops.
+            # SIGTERM: the agent hands its running attempts back and kills their jobs itself, then stops. Only the agent
+            # is signalled (KillMode=process): warm AppHosts it started must outlive it, that is the point of them.
             KillSignal=SIGTERM
+            KillMode=process
             TimeoutStopSec=90
 
             [Install]
             WantedBy=default.target
 
             """;
+
+        static string Env(string name, string value) => "Environment=" + Quote($"{name}={value}", exec: false);
     }
 
-    private static string CurrentFlockCommand()
+    /// <summary>
+    /// A systemd unit value: double-quoted, <c>\</c> and <c>"</c> escaped, <c>%</c> (specifiers) doubled, and in
+    /// <c>ExecStart=</c>, where systemd substitutes variables, <c>$</c> doubled too.
+    /// </summary>
+    public static string Quote(string value, bool exec)
+    {
+        var v = value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("%", "%%");
+        return "\"" + (exec ? v.Replace("$", "$$") : v) + "\"";
+    }
+
+    private static IReadOnlyList<string> CurrentFlockCommand()
     {
         var process = Environment.ProcessPath ?? "flock";
         var entry = System.Reflection.Assembly.GetEntryAssembly()?.Location;
         // `dotnet Flock.dll ...`: the process is dotnet itself.
-        return Path.GetFileNameWithoutExtension(process) == "dotnet" && !string.IsNullOrEmpty(entry) ? $"{process} {entry}" : process;
+        return Path.GetFileNameWithoutExtension(process) == "dotnet" && !string.IsNullOrEmpty(entry) ? [process, entry] : [process];
     }
 
     public static async Task<int> InstallAgentAsync(string? fleetFile, bool start, bool print, TextWriter stdout, TextWriter log, CancellationToken ct)
@@ -149,19 +171,37 @@ public static class FleetCommand
         var path = Path.Combine(dir, "flock-agent.service");
         await File.WriteAllTextAsync(path, unit, ct);
         stdout.WriteLine($"wrote {path}");
-        var reload = await Systemctl(["--user", "daemon-reload"], ct);
-        if (start)
+        try
         {
-            var enable = await Systemctl(["--user", "enable", "--now", "flock-agent.service"], ct);
-            stdout.WriteLine(enable.ExitCode == 0 ? "flock-agent.service enabled and started (logs: journalctl --user -u flock-agent -f)" : $"systemctl failed: {enable.StandardError.Trim()}");
-            if (enable.ExitCode != 0)
+            var reload = await Systemctl(["--user", "daemon-reload"], ct);
+            if (reload.ExitCode != 0)
+            {
+                log.WriteLine($"flock: systemctl --user daemon-reload failed: {reload.StandardError.Trim()} (is there a systemd user manager?)");
                 return ExitCodes.Failed;
+            }
+            if (start)
+            {
+                // restart, not just enable --now: a unit that is already running must pick up the new file and build.
+                var enable = await Systemctl(["--user", "enable", "flock-agent.service"], ct);
+                var restart = enable.ExitCode == 0 ? await Systemctl(["--user", "restart", "flock-agent.service"], ct) : enable;
+                if (restart.ExitCode != 0)
+                {
+                    log.WriteLine($"flock: systemctl failed: {restart.StandardError.Trim()}");
+                    return ExitCodes.Failed;
+                }
+                stdout.WriteLine("flock-agent.service enabled and (re)started (logs: journalctl --user -u flock-agent -f)");
+            }
+            else
+            {
+                stdout.WriteLine("start it with: systemctl --user enable flock-agent && systemctl --user restart flock-agent");
+            }
         }
-        else
+        catch (System.ComponentModel.Win32Exception)
         {
-            stdout.WriteLine(reload.ExitCode == 0 ? "start it with: systemctl --user enable --now flock-agent" : $"systemctl --user daemon-reload failed: {reload.StandardError.Trim()}");
+            log.WriteLine("flock: systemctl not found; this machine has no systemd. Run `flock agent` from your init system instead.");
+            return ExitCodes.Failed;
         }
-        stdout.WriteLine("to keep it running while you are logged out: loginctl enable-linger $USER (once)");
+        stdout.WriteLine("to keep it running while you are logged out: sudo loginctl enable-linger $USER (once)");
         return ExitCodes.Passed;
     }
 
