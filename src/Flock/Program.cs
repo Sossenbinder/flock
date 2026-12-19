@@ -57,7 +57,8 @@ var portOption = new Option<int>("--port") { Description = "Port to listen on", 
 var lanOption = new Option<bool>("--lan") { Description = "Listen on all interfaces (0.0.0.0) instead of 127.0.0.1" };
 var ui = new Command("ui", "Serve the live run view of flock test runs") { portOption, lanOption };
 ui.SetAction((parse, ct) =>
-    UiCommand.RunAsync(new UiOptions(parse.GetValue(portOption), parse.GetValue(lanOption)), Console.Out, Console.Error, ct));
+    UiCommand.RunAsync(new UiOptions(parse.GetValue(portOption), parse.GetValue(lanOption))
+        { Fleet = new OrleansFleetSource(parse.GetValue(fleetFileOption)) }, Console.Out, Console.Error, ct));
 
 List<string>? HostNames(string? value) =>
     value?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
@@ -145,18 +146,20 @@ var addSiloPortOption = new Option<int?>("--silo-port") { Description = "Default
 var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = "Default: what its fleet.json says, else 30000" };
 var addTransientOption = new Option<bool?>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators (--transient false to undo; default: what its fleet.json says)" };
 var addRedisOption = new Option<string?>("--redis") { Description = "The store as that machine reaches it (default: this machine's fleet.json)" };
+var addPlanOption = new Option<string?>("--plan") { Description = "Also install the .NET SDK and runtimes this plan's repository needs (as flock hosts setup --plan does)" };
 var addJoinWaitOption = new Option<int>("--join-wait") { Description = "Seconds to wait for it to join", DefaultValueFactory = _ => 90 };
 var fleetAddMachine = new Command("add-machine",
     "From the machine holding the fleet CA: make a machine reachable over SSH a fleet agent, without root (certificate, " +
     "fleet.json, flock, .NET SDK, systemd user unit), print what needs root, and check it joined. Safe to run again.")
 {
     addNameArg, addSshOption, addSanOption, addAdvertiseOption, addSlotsOption, addSiloPortOption, addGatewayPortOption,
-    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption,
+    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption, addPlanOption,
 };
 fleetAddMachine.SetAction((parse, ct) => Flock.Fleet.AddMachine.RunAsync(new Flock.Fleet.AddMachineOptions(
     parse.GetValue(addNameArg)!, parse.GetValue(addSshOption)!, parse.GetValue(addSanOption) ?? [], parse.GetValue(addAdvertiseOption),
     parse.GetValue(addSlotsOption), parse.GetValue(addSiloPortOption), parse.GetValue(addGatewayPortOption), parse.GetValue(addTransientOption),
-    parse.GetValue(addRedisOption), parse.GetValue(caDirOption), parse.GetValue(fleetFileOption), parse.GetValue(addJoinWaitOption)),
+    parse.GetValue(addRedisOption), parse.GetValue(caDirOption), parse.GetValue(fleetFileOption), parse.GetValue(addJoinWaitOption),
+    parse.GetValue(addPlanOption)),
     Console.Out, Console.Error, ct));
 var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
 {

@@ -29,7 +29,8 @@ public sealed record AddMachineOptions(
     string? Redis = null,
     string? CaDir = null,
     string? FleetFile = null,
-    int JoinWaitSeconds = 90);
+    int JoinWaitSeconds = 90,
+    string? PlanPath = null);
 
 /// <summary>What the target machine said about itself before any change.</summary>
 /// <param name="NodeKey">Its node.key is there (not empty).</param>
@@ -91,6 +92,23 @@ public static class AddMachine
             log.WriteLine($"flock: '{o.Name}' may only contain letters, digits, '.', '_' and '-'");
             return ExitCodes.Usage;
         }
+        // --plan: the SDK and runtimes a repository's tests need (global.json, test projects), as flock hosts setup
+        // installs them for SSH hosts; read here, before anything on the machine changes.
+        SetupRequirements? planReq = null;
+        if (o.PlanPath is not null)
+        {
+            try
+            {
+                var plan = PlanParser.Load(o.PlanPath);
+                var repoRoot = await Git.TopLevelAsync(Path.GetDirectoryName(Path.GetFullPath(o.PlanPath))!, ct);
+                planReq = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
+            }
+            catch (Exception ex) when (ex is PlanException or GitException)
+            {
+                log.WriteLine($"flock: --plan {o.PlanPath}: {ex.Message}");
+                return ExitCodes.Usage;
+            }
+        }
         FleetConfig local;
         try
         {
@@ -104,7 +122,7 @@ public static class AddMachine
         var caDir = o.CaDir ?? FleetCommand.DefaultCaDir;
         if (!File.Exists(Path.Combine(caDir, FleetCerts.CaKey)))
         {
-            log.WriteLine($"flock: no fleet CA in {caDir}; run add-machine on the machine that holds it (--ca-dir)");
+            log.WriteLine($"flock: no fleet CA in {caDir}; run add-machine on the machine that holds it, or point --dir at it");
             return ExitCodes.Usage;
         }
         // Everything this machine needs for the last step is checked before the first change there.
@@ -192,10 +210,21 @@ public static class AddMachine
         var req = new SetupRequirements(null, SetupRequirements.DefaultRollForward, 10, [10], ["flock agent (net10.0)"]);
         var setup = await HostSetup.SetUpAsync(remote, req, ct);
         foreach (var d in setup.Done)
-            Step($"dotnet: {d}");
-        foreach (var n in setup.Notes)
-            Step($"dotnet: {n}");
+            Step($"setup: {d}");
+        foreach (var n in FleetSetupNotes(setup.Notes))
+            Step($"setup: {n}");
         rootSteps.AddRange(setup.RootCommands);
+        if (planReq is not null && setup.Result is "ready" or "needs root")
+        {
+            Step($"setup for {Path.GetFileName(o.PlanPath)}: needs {planReq.DescribeSdk()}" +
+                 (planReq.RuntimeMajors.Count > 0 ? $"; runtimes {string.Join(", ", planReq.RuntimeMajors.Select(m => $"{m}.0"))}" : ""));
+            setup = await HostSetup.SetUpAsync(remote, planReq, ct);
+            foreach (var d in setup.Done.Where(d => d.StartsWith("installed", StringComparison.Ordinal) || d.StartsWith("dotnet ok", StringComparison.Ordinal)))
+                Step($"setup for the plan: {d}");
+            foreach (var n in FleetSetupNotes(setup.Notes))
+                Step($"setup for the plan: {n}");
+            rootSteps.AddRange(setup.RootCommands.Where(c => !rootSteps.Contains(c)));
+        }
         // "needs root" (docker missing, say) is a printed step, not a reason to stop; a failed .NET setup is.
         if (setup.Result is not ("ready" or "needs root"))
             return Fail(log, $"setting up .NET failed ({setup.Result}); see above", rootSteps, stdout, o.Name);
@@ -270,6 +299,13 @@ public static class AddMachine
         && double.TryParse(line[8..], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var secs)
             ? DateTimeOffset.FromUnixTimeMilliseconds((long)(secs * 1000))
             : null;
+
+    /// <summary>
+    /// Host setup's notes for a fleet machine: its advice to point hosts.json at the installed dotnet is SSH mode's;
+    /// add-machine writes that dotnet into the machine's fleet.json itself.
+    /// </summary>
+    public static IEnumerable<string> FleetSetupNotes(IEnumerable<string> notes) =>
+        notes.Where(n => !n.Contains("hosts.json", StringComparison.Ordinal));
 
     private static int Fail(TextWriter log, string message, List<RootStep>? root = null, TextWriter? stdout = null, string? name = null)
     {

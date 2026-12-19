@@ -10,6 +10,8 @@ const state = {
   runs: { active: [], recent: [] },
   selected: null,      // run id
   follow: true,        // on "/": jump to the newest active run
+  view: "run",         // "run" or "fleet" (/fleet)
+  fleet: null,         // the last /api/fleet answer
   model: null,
   source: null,
   renderQueued: false,
@@ -208,7 +210,7 @@ async function loadRuns() {
   } catch {
     return;
   }
-  if (state.follow) {
+  if (state.follow && state.view !== "fleet") {
     const want = state.runs.active[0]?.runId ?? (state.selected ? null : state.runs.recent[0]?.runId);
     if (want && want !== state.selected) select(want, { push: false, keepFollow: true });
   }
@@ -247,6 +249,14 @@ function withLiveCounts(r) {
 
 function select(id, { push = true, keepFollow = false } = {}) {
   if (!keepFollow) state.follow = false;
+  if (state.view === "fleet") {
+    state.view = "run";
+    if (id === state.selected && state.model) {
+      if (push) history.pushState({ id }, "", `/runs/${encodeURIComponent(id)}`);
+      render();
+      return;
+    }
+  }
   if (push) history.pushState({ id }, "", `/runs/${encodeURIComponent(id)}`);
   if (document.body.classList.contains("show-runs")) showRuns(false);
   if (id === state.selected && state.model) return;
@@ -283,6 +293,8 @@ function scheduleRender() {
 // ------------------------------------------------------------------ run view
 
 function render() {
+  $("fleet-link").setAttribute("aria-current", String(state.view === "fleet"));
+  if (state.view === "fleet") return renderFleet();
   const m = state.model;
   const root = $("run");
   if (!m) {
@@ -561,6 +573,13 @@ function closeDrawer() {
 // ------------------------------------------------------------------ wiring
 
 document.addEventListener("click", (ev) => {
+  const fleetLink = ev.target.closest("[data-fleet]");
+  if (fleetLink && !ev.ctrlKey && !ev.metaKey) {
+    ev.preventDefault();
+    history.pushState({ fleet: true }, "", "/fleet");
+    if (document.body.classList.contains("show-runs")) showRuns(false);
+    return showFleet();
+  }
   const runBtn = ev.target.closest("[data-run]");
   if (runBtn) return select(runBtn.dataset.run);
   const shardBtn = ev.target.closest("[data-shard]");
@@ -580,6 +599,7 @@ narrow.addEventListener("change", render);
 window.addEventListener("popstate", () => routeFromUrl());
 
 function routeFromUrl() {
+  if (location.pathname === "/fleet") return showFleet();
   const match = location.pathname.match(/^\/runs\/([^/]+)$/);
   if (match) {
     state.follow = false;
@@ -589,8 +609,79 @@ function routeFromUrl() {
   }
 }
 
+// ------------------------------------------------------------------ fleet view (/fleet)
+
+function showFleet() {
+  closeDrawer();
+  state.view = "fleet";
+  state.follow = false;
+  render();
+  loadFleet();
+}
+
+async function loadFleet() {
+  if (state.view !== "fleet") return;
+  try {
+    const r = await fetch("/api/fleet");
+    if (r.ok) state.fleet = await r.json();
+  } catch {
+    state.fleet = { problem: "flock ui is not answering" , machines: [], runs: [] };
+  }
+  if (state.view === "fleet") renderFleet();
+}
+
+function renderFleet() {
+  const f = state.fleet;
+  $("topbar-title").textContent = "Fleet";
+  document.title = "Fleet · flock";
+  const root = $("run");
+  if (!f) {
+    root.innerHTML = `<div class="placeholder">Reading the fleet…</div>`;
+    return;
+  }
+  const now = Date.now();
+  const pct = (x) => `${Math.round(100 * (x ?? 0))} %`;
+  const gb = (mb) => `${(mb / 1024).toFixed(1)} GB`;
+  const runName = (id) => {
+    const r = f.runs.find((x) => x.runId === id);
+    return r ? `${r.repoName} ${id.slice(-6)}` : id;
+  };
+  const machine = ({ machine: m, shards, coordinates }) => {
+    const used = m.memoryTotalMb ? 1 - m.memoryAvailableMb / m.memoryTotalMb : 0;
+    const tools = [...m.tools.map((t) => esc(t)), ...m.missingTools.map((t) => `<span class="missing" title="missing">!${esc(t)}</span>`)];
+    const running = shards.map((s) =>
+      `<span class="chip" title="${esc(s.runId)}">${esc(s.shard)}${s.attempt > 1 ? ` · attempt ${s.attempt}` : ""} · ${esc(fmtDur((now - Date.parse(s.since)) / 1000))}</span>`);
+    const coord = coordinates.map((id) => `<span class="chip coord" title="${esc(id)}">coordinator · ${esc(runName(id))}</span>`);
+    return `<tr data-machine="${esc(m.name)}">
+      <td><span class="dot ${m.state === "online" ? "passed" : m.state === "stale" ? "running" : "failed"}"></span> <b>${esc(m.name)}</b></td>
+      <td>${esc(m.state)}${m.transient ? ` <span class="faint" title="comes and goes: run coordinators go elsewhere">transient</span>` : ""}</td>
+      <td class="num">${m.busySlots}/${m.slots}</td>
+      <td class="num">${m.cpus} at ${pct(m.cpuLoad)}<div class="meter"><i style="width:${pct(m.cpuLoad).replace(" ", "")}"></i></div></td>
+      <td class="num">${gb(m.memoryAvailableMb)} free of ${gb(m.memoryTotalMb)}<div class="meter"><i style="width:${Math.round(100 * used)}%"></i></div></td>
+      <td>${esc(m.dotnet ?? "-")}${m.docker ? "" : ` <span class="missing">no docker</span>`}</td>
+      <td class="mono faint nowrap">${esc(m.version)}</td>
+      <td>${tools.join(" ") || (m.environments.length ? "" : `<span class="faint">-</span>`)}${m.environments.length ? `<div class="faint">${m.environments.map(esc).join("<br>")}</div>` : ""}</td>
+      <td>${[...coord, ...running].join(" ") || (m.busySlots ? `<span class="faint">${plural(m.busySlots, "shard")} of another machine's run</span>` : `<span class="faint">idle</span>`)}</td>
+    </tr>`;
+  };
+  const run = (r) => `<li><button class="link" data-run="${esc(r.runId)}" ${r.local ? "" : "disabled title=\"started on another machine\""}>${esc(r.repoName)} <span class="mono faint">${esc(r.runId)}</span></button>
+    since ${esc(new Date(r.startedAt).toLocaleTimeString())}${r.coordinator ? ` · coordinator on <b>${esc(r.coordinator)}</b>` : ""}</li>`;
+  root.innerHTML = `
+    <header class="run-head">
+      <div class="run-title"><h1>Fleet</h1>${f.cluster ? `<span class="mono muted">${esc(f.cluster)} via ${esc(f.store)}</span>` : ""}</div>
+      <div class="muted">${f.machines.length ? `${f.machines.filter((x) => x.machine.state === "online").length} of ${plural(f.machines.length, "machine")} online` : ""}</div>
+    </header>
+    ${f.problem ? `<div class="placeholder fleet-problem">${esc(f.problem)}</div>` : ""}
+    ${f.machines.length ? `<div class="fleet-scroll"><table class="fleet-table">
+      <thead><tr><th>Machine</th><th>State</th><th>Slots</th><th>CPUs</th><th>Memory</th><th>.NET</th><th>Version</th><th>Tools · environments</th><th>Now</th></tr></thead>
+      <tbody>${f.machines.map(machine).join("")}</tbody></table></div>` : ""}
+    <h2 class="section-title">Runs in the fleet</h2>
+    ${f.runs.length ? `<ul class="fleet-runs">${f.runs.map(run).join("")}</ul>` : `<div class="empty">No run in progress</div>`}`;
+}
+
 routeFromUrl();
 render();
 loadRuns();
+setInterval(loadFleet, 3000);
 setInterval(loadRuns, 3000);
 setInterval(() => { if (state.model && runState(state.model) === "running") scheduleRender(); }, 1000);

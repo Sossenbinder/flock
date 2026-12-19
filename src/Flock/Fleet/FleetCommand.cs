@@ -79,8 +79,9 @@ public static class FleetCommand
         foreach (var m in machines)
         {
             var s = m.Status;
-            var age = DateTimeOffset.UtcNow - s.At;
-            var state = !m.Online ? "offline" : age > TimeSpan.FromSeconds(15) ? "stale" : s.Transient ? "online*" : "online";
+            var state = StateOf(m, DateTimeOffset.UtcNow);
+            if (state == "online" && s.Transient)
+                state = "online*";
             var envs = s.Environments.Length == 0 ? "-" : string.Join(" ", s.Environments.Select(e => $"{e.Repo}/{e.EnvKey}:{(e.Ready ? "warm" : e.Alive ? "starting" : "down")}"));
             stdout.WriteLine($"{s.Name,-12} {state,-8} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version,-8} {envs}");
             if (s.Tools is { Length: > 0 } || s.MissingTools is { Length: > 0 })
@@ -99,6 +100,10 @@ public static class FleetCommand
             stdout.WriteLine($"run {r.RunId} ({r.RepoName}) since {r.StartedAt.ToLocalTime():HH:mm:ss}");
         return ExitCodes.Passed;
     }
+
+    /// <summary>offline (its silo left), stale (no status for 15 s) or online.</summary>
+    public static string StateOf(MachineView m, DateTimeOffset now) =>
+        !m.Online ? "offline" : now - m.Status.At > TimeSpan.FromSeconds(15) ? "stale" : "online";
 
     private static void PrintOtherProtocols(TextWriter stdout, IReadOnlyList<MemberInfo> members, Func<MemberInfo, bool> live, bool all)
     {
@@ -247,7 +252,7 @@ public static class FleetCommand
         CliWrap.Buffered.BufferedCommandExtensions.ExecuteBufferedAsync(
             CliWrap.Cli.Wrap("systemctl").WithArguments(args).WithValidation(CliWrap.CommandResultValidation.None), ct);
 
-    private sealed class Client(IHost host, FleetConfig config) : IAsyncDisposable
+    internal sealed class Client(IHost host, FleetConfig config) : IAsyncDisposable
     {
         public IGrainFactory Grains => host.Services.GetRequiredService<IClusterClient>();
         public FleetConfig Config => config;
@@ -259,7 +264,7 @@ public static class FleetCommand
         }
     }
 
-    private static async Task<Client?> ClientAsync(string? fleetFile, TextWriter log, CancellationToken ct)
+    internal static async Task<Client?> ClientAsync(string? fleetFile, TextWriter log, CancellationToken ct)
     {
         FleetConfig cfg;
         FleetTls tls;

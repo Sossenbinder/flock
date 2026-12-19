@@ -458,7 +458,9 @@ public static partial class HostSetup
           (cd "$HOME" && "$d" --list-sdks 2>/dev/null) | awk -v t="$1" '{ print t ".sdk=" $1 }'
           (cd "$HOME" && "$d" --list-runtimes 2>/dev/null) | awk -v t="$1" '{ print t ".runtime=" $1 " " $2 }'
           if ! v="$(cd "$HOME" && DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 timeout 60 "$d" msbuild -version -nologo 2>&1)"; then
-            echo "$1.broken=$(printf '%s\n' "$v" | grep -v '^$' | tail -n 1)"
+            # A missing ICU kills dotnet with a stack trace, and timeout adds "dumped core" after it: name the cause.
+            b="$(printf '%s\n' "$v" | grep -m 1 'ICU')" || b="$(printf '%s\n' "$v" | grep -v '^$' | tail -n 1)"
+            echo "$1.broken=$b"
           fi
         }
         cur="${FLOCK_DOTNET:-dotnet}"

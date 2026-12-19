@@ -181,4 +181,74 @@ public sealed class UiServerTests : IAsyncLifetime
 
         public void Dispose() => _reader.Dispose();
     }
+
+    private sealed class FakeFleet(FleetSnapshot snapshot) : IFleetSource
+    {
+        public Task<FleetSnapshot> ReadAsync(CancellationToken ct) => Task.FromResult(snapshot);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private static FleetMachineRow Machine(string name, int busy, bool transient = false) =>
+        new(name, "online", transient, 2, busy, 24, 0.25, 32768, 16384, true, "11.0.101", "0.1.0", ["ffmpeg"], ["chromium"], ["NEXT/abc: warm"], [], DateTimeOffset.UtcNow);
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Fleet_endpoint_shows_machines_with_the_shards_running_on_them_and_the_coordinator()
+    {
+        _log.Append(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = "server", Reason = "started" });
+        _log.Append(new RunEvent { Type = EventTypes.ShardStarted, Host = "desktop", Shard = "s1", Attempt = 1, Slot = 1 });
+        _log.Append(new RunEvent { Type = EventTypes.ShardStarted, Host = "desktop", Shard = "s2", Attempt = 1, Slot = 2 });
+        _log.Append(new RunEvent { Type = EventTypes.ShardFinished, Host = "desktop", Shard = "s2", Attempt = 1, Outcome = "passed" });
+        var snapshot = new FleetSnapshot("home-p3", "10.0.0.5:6390", null, [Machine("desktop", 1, transient: true), Machine("server", 0)],
+            [new FleetRunRow(RunId, "NEXT", DateTimeOffset.UtcNow), new FleetRunRow("20261208-220000-bbbbbb", "Other", DateTimeOffset.UtcNow)]);
+        await using var app = UiServer.Build(new UiOptions(Port: 0, StateDir: _state.Path) { Fleet = new FakeFleet(snapshot) });
+        await app.StartAsync(Ct);
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{UiServer.BoundPort(app)}") };
+
+        using var doc = JsonDocument.Parse(await http.GetStringAsync("/api/fleet", Ct));
+        var root = doc.RootElement;
+        Assert.Equal("home-p3", root.GetProperty("cluster").GetString());
+        var machines = root.GetProperty("machines");
+        Assert.Equal(2, machines.GetArrayLength());
+        var desktop = machines[0];
+        Assert.Equal("desktop", desktop.GetProperty("machine").GetProperty("name").GetString());
+        Assert.True(desktop.GetProperty("machine").GetProperty("transient").GetBoolean());
+        Assert.Equal(["s1"], desktop.GetProperty("shards").EnumerateArray().Select(s => s.GetProperty("shard").GetString()));
+        Assert.Equal(0, desktop.GetProperty("coordinates").GetArrayLength());
+        var server = machines[1];
+        Assert.Equal(0, server.GetProperty("shards").GetArrayLength());
+        Assert.Equal([RunId], server.GetProperty("coordinates").EnumerateArray().Select(c => c.GetString()));
+        var runs = root.GetProperty("runs");
+        Assert.True(runs[0].GetProperty("local").GetBoolean());
+        Assert.Equal("server", runs[0].GetProperty("coordinator").GetString());
+        Assert.False(runs[1].GetProperty("local").GetBoolean());
+
+        // The page itself is served at /fleet.
+        Assert.Contains("app.js", await http.GetStringAsync("/fleet", Ct));
+        await app.StopAsync(CancellationToken.None);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Fleet_endpoint_says_why_there_is_no_fleet()
+    {
+        using var doc = JsonDocument.Parse(await _http.GetStringAsync("/api/fleet", Ct));
+        Assert.Equal("no fleet configured for this view", doc.RootElement.GetProperty("problem").GetString());
+        Assert.Equal(0, doc.RootElement.GetProperty("machines").GetArrayLength());
+    }
+
+    [Fact]
+    public void Running_shards_leave_with_their_machine_and_the_last_coordinator_counts()
+    {
+        var (running, coordinator) = FleetRunActivity.Read("r",
+        [
+            new RunEvent { Type = EventTypes.CoordinatorActivated, Host = "a" },
+            new RunEvent { Type = EventTypes.ShardStarted, Host = "b", Shard = "x", Attempt = 1 },
+            new RunEvent { Type = EventTypes.ShardStarted, Host = "c", Shard = "y", Attempt = 1 },
+            new RunEvent { Type = EventTypes.HostDropped, Host = "b" },
+            new RunEvent { Type = EventTypes.ShardStarted, Host = "c", Shard = "x", Attempt = 2 },
+            new RunEvent { Type = EventTypes.CoordinatorActivated, Host = "c" },
+        ]);
+        Assert.Equal(["y", "x"], running.Select(r => r.Shard));
+        Assert.All(running, r => Assert.Equal("c", r.Machine));
+        Assert.Equal("c", coordinator);
+    }
 }

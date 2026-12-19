@@ -19,6 +19,9 @@ public sealed record UiOptions(int Port = UiCommand.DefaultPort, bool Lan = fals
 {
     /// <summary>How often the SSE stream looks for new lines in events.jsonl.</summary>
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>The fleet view's machines (flock ui: this machine's fleet.json; default: none).</summary>
+    public IFleetSource? Fleet { get; init; }
 }
 
 /// <summary>
@@ -61,6 +64,8 @@ public static class UiCommand
         }
         await app.StopAsync(CancellationToken.None);
         await app.DisposeAsync();
+        if (o.Fleet is not null)
+            await o.Fleet.DisposeAsync();
         return ExitCodes.Passed;
     }
 }
@@ -96,6 +101,10 @@ public static class UiServer
         if (!o.Lan)
             app.Use(RejectForeignHosts);
 
+        var fleet = o.Fleet ?? new NoFleetSource();
+        app.MapGet("/api/fleet", async (CancellationToken ct) =>
+            HttpResults.Json(await FleetAsync(store, fleet, ct), EventJson.Options));
+
         app.MapGet("/api/runs", () =>
         {
             var (active, recent) = store.List();
@@ -121,9 +130,50 @@ public static class UiServer
 
         app.MapGet("/", () => Asset("index.html"));
         app.MapGet("/runs/{id}", (string id) => Asset("index.html"));
+        app.MapGet("/fleet", () => Asset("index.html"));
         app.MapGet("/assets/{name}", (string name) => Asset(name));
 
         return app;
+    }
+
+    /// <summary>
+    /// The fleet view: machines and runs as the fleet reports them, plus, from this machine's own active runs'
+    /// events, which shard runs where right now and which machine holds each run's coordinator.
+    /// </summary>
+    private static async Task<object> FleetAsync(RunStore store, IFleetSource fleet, CancellationToken ct)
+    {
+        var snapshot = await fleet.ReadAsync(ct);
+        var running = new List<RunningShard>();
+        var coordinators = new Dictionary<string, string>(StringComparer.Ordinal);
+        var active = store.List().Active;
+        foreach (var run in active)
+        {
+            var (shards, coordinator) = FleetRunActivity.Read(run.RunId, EventFileReader.ReadAll(store.EventsPath(run.RunId)));
+            running.AddRange(shards);
+            if (coordinator is not null)
+                coordinators[run.RunId] = coordinator;
+        }
+        var localRuns = active.Select(r => r.RunId).ToHashSet(StringComparer.Ordinal);
+        return new
+        {
+            snapshot.Cluster,
+            snapshot.Store,
+            snapshot.Problem,
+            Machines = snapshot.Machines.Select(m => new
+            {
+                Machine = m,
+                Shards = running.Where(r => r.Machine == m.Name).ToList(),
+                Coordinates = coordinators.Where(c => c.Value == m.Name).Select(c => c.Key).ToList(),
+            }),
+            Runs = snapshot.Runs.Select(r => new
+            {
+                r.RunId,
+                r.RepoName,
+                r.StartedAt,
+                Local = localRuns.Contains(r.RunId),
+                Coordinator = coordinators.GetValueOrDefault(r.RunId),
+            }),
+        };
     }
 
     public static int BoundPort(WebApplication app)

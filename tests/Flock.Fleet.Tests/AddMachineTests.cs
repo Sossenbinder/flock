@@ -140,4 +140,23 @@ public sealed class AddMachineTests : IDisposable
         Assert.False(AddMachine.Joined(V(started.AddSeconds(4)), "laptop", started));
         Assert.True(AddMachine.Joined(V(started.AddSeconds(-1)), "desktop", null));
     }
+
+    [Fact]
+    public void Host_setup_advice_about_hosts_json_is_not_shown_for_a_fleet_machine() =>
+        Assert.Equal(["dotnet: x is still missing"], AddMachine.FleetSetupNotes(
+        [
+            "flock uses no dotnet (none on PATH) on this host; set \"dotnet\": \"~/.dotnet/dotnet\" for desktop in hosts.json",
+            "dotnet: x is still missing",
+        ]));
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_plan_that_cannot_be_read_stops_add_machine_before_anything_else()
+    {
+        var log = new StringWriter();
+        var rc = await AddMachine.RunAsync(new AddMachineOptions("desktop", "nobody@unreachable.invalid", [],
+            FleetFile: _dir.Combine("no-fleet.json"), PlanPath: _dir.Combine("missing-plan.json")), new StringWriter(), log, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ExitCodes.Usage, rc);
+        Assert.Contains("--plan", log.ToString());
+    }
 }

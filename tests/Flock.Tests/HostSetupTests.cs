@@ -230,4 +230,34 @@ public sealed class HostSetupLocalTests : IDisposable
         Assert.Equal("failed", report.Result);
         Assert.Contains(report.Notes, n => n.Contains("install failed: SDK 99.0.100: dotnet-install: Could not find"));
     }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_dotnet_that_dies_without_ICU_is_reported_with_the_package_to_install()
+    {
+        // A bare Ubuntu: the SDK lists itself (the native host needs no ICU), but anything managed dies, and timeout
+        // reports only "dumped core" as the last line.
+        var installDir = Directory.CreateDirectory(_dir.Combine("home", ".dotnet")).FullName;
+        File.WriteAllText(Path.Combine(installDir, "dotnet"), """
+            #!/bin/bash
+            case "$1" in
+              --list-sdks) echo "10.0.105 [sdk]" ;;
+              --list-runtimes) echo "Microsoft.NETCore.App 10.0.5 [shared]"; echo "Microsoft.AspNetCore.App 10.0.5 [shared]" ;;
+              *) echo "Process terminated."
+                 echo "Couldn't find a valid ICU package installed on the system. Please install libicu (or icu-libs) using your package manager and try again."
+                 echo "   at System.Environment.FailFast(System.String)"
+                 echo "timeout: the monitored command dumped core" >&2
+                 exit 134 ;;
+            esac
+            """);
+        File.SetUnixFileMode(Path.Combine(installDir, "dotnet"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var remote = new Remote(new HostConfig("local", null, 1, _dir.Combine("none", "dotnet")), _dir.Combine("flock-home"));
+        var script = _dir.Combine("dotnet-install.sh");
+        File.WriteAllText(script, "#!/bin/bash\nexit 0\n");
+
+        var report = await HostSetup.SetUpAsync(remote, new SetupRequirements("10.0.100", "latestFeature", null, [], []), Ct, script, installDir);
+
+        Assert.Equal("failed", report.Result);
+        Assert.Contains(report.Notes, n => n.Contains("does not run: Couldn't find a valid ICU package"));
+        Assert.Contains(report.RootCommands, c => c.Reason == ".NET needs ICU");
+    }
 }
