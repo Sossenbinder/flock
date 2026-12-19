@@ -65,8 +65,8 @@ public sealed record MachineSettings(string Advertise, string Redis, int Slots, 
             o.Advertise ?? o.Sans.FirstOrDefault(s => System.Net.IPAddress.TryParse(s, out _)) ?? Text("advertise") ?? AddMachine.SshHost(o.Ssh),
             o.Redis ?? Text("redis") ?? local.Redis,
             o.Slots ?? Int("slots") ?? 1,
-            o.SiloPort ?? Int("siloPort") ?? 11111,
-            o.GatewayPort ?? Int("gatewayPort") ?? 30000,
+            o.SiloPort ?? Int("siloPort") ?? FleetConfig.DefaultSiloPort,
+            o.GatewayPort ?? Int("gatewayPort") ?? FleetConfig.DefaultGatewayPort,
             o.Transient ?? Bool("transient") ?? false);
     }
 }

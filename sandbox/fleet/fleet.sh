@@ -141,10 +141,11 @@ echo "sshd on :2222"
 exec /usr/sbin/sshd -D -e -p 2222
 SH
 
-  # The client's repositories: the SSH sandbox's sample (6 shards) and samples/aspire-env (warm environment).
-  for r in sample aspire-env; do
+  # The client's repositories: the SSH sandbox's sample (6 shards), samples/aspire-env (warm environment) and
+  # samples/aspire-testing (Aspire.Hosting.Testing: each test class starts its own resources).
+  for r in sample aspire-env aspire-testing; do
     local src dst="$state/client/work/$r"
-    [ "$r" = sample ] && src="$repo/sandbox/sample" || src="$repo/samples/aspire-env"
+    [ "$r" = sample ] && src="$repo/sandbox/sample" || src="$repo/samples/$r"
     mkdir -p "$dst"
     rsync -a --delete --exclude bin/ --exclude obj/ --exclude .git/ --exclude .flock/ --exclude run.sh "$src/" "$dst/"
     if [ ! -d "$dst/.git" ]; then

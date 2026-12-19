@@ -89,8 +89,8 @@ var hostsCommand = new Command("hosts", "Manage the configured hosts") { hostsSe
 var agentNameOption = new Option<string?>("--name") { Description = "Machine name (default: fleet.json name, else the certificate's name)" };
 var agentSlotsOption = new Option<int?>("--slots") { Description = "Shards this machine runs at once (default: fleet.json slots)" };
 var agentAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach this one at" };
-var agentSiloPortOption = new Option<int?>("--silo-port") { Description = "Orleans silo port (default 11111)" };
-var agentGatewayPortOption = new Option<int?>("--gateway-port") { Description = "Orleans gateway port (default 30000)" };
+var agentSiloPortOption = new Option<int?>("--silo-port") { Description = $"Orleans silo port (default {Flock.Fleet.FleetConfig.DefaultSiloPort})" };
+var agentGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Orleans gateway port (default {Flock.Fleet.FleetConfig.DefaultGatewayPort})" };
 var agent = new Command("agent", "Run this machine's fleet agent: an Orleans silo that pulls shards (docs/fleet.md)")
 {
     agentNameOption, agentSlotsOption, agentAdvertiseOption, agentSiloPortOption, agentGatewayPortOption,
@@ -142,8 +142,8 @@ var addSshOption = new Option<string>("--ssh") { Description = "user@host or ssh
 var addSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP for its certificate (repeatable)", AllowMultipleArgumentsPerToken = true };
 var addAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach it at (default: first --san IP, else the SSH host)" };
 var addSlotsOption = new Option<int?>("--slots") { Description = "Shards it runs at once (default: what its fleet.json says, else 1)" };
-var addSiloPortOption = new Option<int?>("--silo-port") { Description = "Default: what its fleet.json says, else 11111" };
-var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = "Default: what its fleet.json says, else 30000" };
+var addSiloPortOption = new Option<int?>("--silo-port") { Description = $"Default: what its fleet.json says, else {Flock.Fleet.FleetConfig.DefaultSiloPort}" };
+var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Default: what its fleet.json says, else {Flock.Fleet.FleetConfig.DefaultGatewayPort}" };
 var addTransientOption = new Option<bool?>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators (--transient false to undo; default: what its fleet.json says)" };
 var addRedisOption = new Option<string?>("--redis") { Description = "The store as that machine reaches it (default: this machine's fleet.json)" };
 var addPlanOption = new Option<string?>("--plan") { Description = "Also install the .NET SDK and runtimes this plan's repository needs (as flock hosts setup --plan does)" };

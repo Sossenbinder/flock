@@ -111,7 +111,8 @@ public sealed class AddMachineTests : IDisposable
     public void Without_anything_given_or_recorded_the_defaults_and_the_ssh_host_apply()
     {
         var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
-        Assert.Equal(new MachineSettings("desktop.lan", "192.168.178.91:6390", 1, 11111, 30000, false),
+        // Not 11111/30000: Orleans' UseLocalhostClustering() binds those, and NEXT's tests do.
+        Assert.Equal(new MachineSettings("desktop.lan", "192.168.178.91:6390", 1, 11311, 30311, false),
             MachineSettings.Resolve(new AddMachineOptions("desktop", "ssh://s@desktop.lan:2222", []), local, null));
         Assert.Equal("10.0.0.7", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", ["desktop.lan", "10.0.0.7"]), local, null).Advertise);
     }

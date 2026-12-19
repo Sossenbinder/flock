@@ -401,6 +401,74 @@ scenario_bootstrap() {
   docker rm -f flock-fleet-ssh-target flock-redis >/dev/null 2>&1 || true
 }
 
+scenario_bare() {
+  begin bare
+  # The owner's steps (docs/fleet.md, "What's left") from nothing: two bare Ubuntu machines (sshd, git, curl and the
+  # Docker CLI; no .NET, no ICU) as "server" (Redis and an agent) and "desktop" (transient agent), and a fresh "laptop"
+  # HOME in the client container with flock installed as a .NET tool. Ports differ from the defaults only because every
+  # sandbox machine shares the host's network.
+  ensure client
+  local repo r="$state/bare" lap="$state/client/bare-laptop"
+  repo="$(cd "$here/../.." && pwd)"
+  docker build -q -t flock-bare-node "$here/bare" >/dev/null
+  docker rm -f flock-fleet-bare-server flock-fleet-bare-desktop flock-redis >/dev/null 2>&1 || true
+  docker run --rm -v "$state:/s" alpine rm -rf /s/bare /s/client/bare-laptop >/dev/null 2>&1 || true
+  mkdir -p "$r/server-home" "$r/desktop-home" "$r/keys" "$lap"
+  cp "$state/client/home/.ssh/id_ed25519.pub" "$r/keys/"
+  cat > "$r/start.sh" <<'SH'
+ssh-keygen -A >/dev/null
+H="$(readlink -f "$TARGET_HOME")"
+mkdir -p "$H" && chown dev:dev "$H" && usermod -d "$H" dev
+install -d -m 700 -o dev -g dev "$H/.ssh"
+install -m 600 -o dev -g dev /keys/id_ed25519.pub "$H/.ssh/authorized_keys"
+if [ -S /var/run/docker.sock ]; then
+  gid="$(stat -c %g /var/run/docker.sock)"; g="$(getent group "$gid" | cut -d: -f1)"
+  [ -n "$g" ] || { groupadd -g "$gid" dockerhost && g=dockerhost; }
+  usermod -aG "$g" dev
+fi
+exec /usr/sbin/sshd -D -e -p "$SSHD_PORT"
+SH
+  local m n p
+  for m in server:2223 desktop:2224; do
+    n="${m%%:*}"; p="${m##*:}"
+    docker run -d --name "flock-fleet-bare-$n" --label flock.fleet=sandbox --network host --init -v "$r/keys:/keys:ro" -v "$r:/r:ro" \
+      -v "$state/shared:/shared" -v /var/run/docker.sock:/var/run/docker.sock -v "$r/$n-home:$r/$n-home" \
+      -e "TARGET_HOME=$r/$n-home" -e "SSHD_PORT=$p" --entrypoint bash flock-bare-node /r/start.sh >/dev/null
+  done
+  sleep 2
+  docker exec flock-fleet-client bash -c 'for p in 2223 2224; do ssh-keyscan -p $p 127.0.0.1 2>/dev/null; done >> "$HOME/.ssh/known_hosts"'
+  local lapx=(docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" flock-fleet-client env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME)
+  local t0 v="0.1.0-dev.$(date +%Y%m%d%H%M%S)"
+  say "1. install flock as a .NET tool, ~/.dotnet/tools first on PATH"
+  dotnet pack "$repo/src/Flock" -c Release -p:Version="$v" -o "$state/client/nupkg" -v quiet -nologo >/dev/null
+  "${lapx[@]}" dotnet tool update --global --add-source "$state/client/nupkg" --version "$v" --allow-downgrade Flock.Cli 2>&1 | tail -n 1 | tee -a "$log"
+  t0=$SECONDS; say "2. flock fleet init"
+  "${lapx[@]}" flock fleet init --advertise 127.0.0.1 --store-ssh ssh://dev@127.0.0.1:2223 --store-port 6392 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  t0=$SECONDS; say "3. add-machine desktop (no ICU yet: must name the package and fail)"
+  "${lapx[@]}" flock fleet add-machine desktop --ssh ssh://dev@127.0.0.1:2224 --slots 2 --transient --san 127.0.0.1 \
+    --silo-port 11152 --gateway-port 30052 --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s; the printed root step, run as root on both machines"
+  for n in server desktop; do docker exec "flock-fleet-bare-$n" bash -c 'apt-get update -qq && apt-get install -y -qq libicu-dev >/dev/null 2>&1'; done
+  for m in desktop:2224:11152:30052:--transient server:2223:11151:30051:; do
+    IFS=: read -r n p silo gw extra <<< "$m"
+    t0=$SECONDS; say "add-machine $n"
+    "${lapx[@]}" flock fleet add-machine "$n" --ssh "ssh://dev@127.0.0.1:$p" --slots 2 $extra --san 127.0.0.1 \
+      --silo-port "$silo" --gateway-port "$gw" --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
+    say "took $((SECONDS - t0)) s"
+  done
+  "${lapx[@]}" flock fleet status 2>&1 | tee -a "$log" || true
+  local w
+  for w in sample aspire-env aspire-testing; do
+    [ -d "$state/client/work/$w/.git" ] || continue
+    rm -f "$state/shared/planted-failure"
+    t0=$SECONDS; say "a run: $w"
+    docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/$w" flock-fleet-client \
+      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test --plan plan.json --fleet 2>&1 | grep -E "joins|git fetch|environment|PASSED|FAILED" | tee -a "$log" || true
+    say "took $((SECONDS - t0)) s"
+  done
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -424,7 +492,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

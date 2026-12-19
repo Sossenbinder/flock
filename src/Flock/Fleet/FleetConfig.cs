@@ -30,14 +30,21 @@ public sealed record FleetConfig(
     string Advertise,
     string? Name = null,
     int Slots = 1,
-    int SiloPort = 11111,
-    int GatewayPort = 30000,
+    int SiloPort = FleetConfig.DefaultSiloPort,
+    int GatewayPort = FleetConfig.DefaultGatewayPort,
     int ClientPort = 7480,
     string? Dotnet = null,
     string? FlockHome = null,
     double ProbeTimeoutSeconds = 3,
     bool Transient = false)
 {
+    /// <summary>
+    /// Not Orleans' own defaults (11111, 30000): those are what <c>UseLocalhostClustering()</c> binds, so a repository
+    /// whose tests start an Orleans silo that way (NEXT's Cloud.Tests) would fail on every machine running an agent.
+    /// </summary>
+    public const int DefaultSiloPort = 11311;
+    public const int DefaultGatewayPort = 30311;
+
     public static string DefaultPath =>
         Environment.GetEnvironmentVariable("FLOCK_FLEET_FILE") is { Length: > 0 } p
             ? p

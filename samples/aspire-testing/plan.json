@@ -1,0 +1,26 @@
+{
+  "repoName": "FlockAspireTesting",
+  "requires": [
+    "docker"
+  ],
+  "shards": [
+    {
+      "id": "Sample.Tests-orders",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.OrdersTests",
+      "estimatedSeconds": 20
+    },
+    {
+      "id": "Sample.Tests-customers",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.CustomersTests",
+      "estimatedSeconds": 20
+    },
+    {
+      "id": "Sample.Tests-invoices",
+      "project": "Sample.Tests/Sample.Tests.csproj",
+      "filter": "FullyQualifiedName~Sample.Tests.InvoicesTests",
+      "estimatedSeconds": 20
+    }
+  ]
+}

@@ -9,8 +9,8 @@
   "advertise": "192.168.178.71",
   "name": "desktop",
   "slots": 2,
-  "siloPort": 11111,
-  "gatewayPort": 30000,
+  "siloPort": 11311,
+  "gatewayPort": 30311,
   "clientPort": 7480,
   "dotnet": "~/.dotnet/dotnet"
 }

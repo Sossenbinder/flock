@@ -42,7 +42,9 @@ cache holds the old package under the same version), so every build gets its own
   installs .NET without root and prints the rest as commands.
   This tool's `flock` command shares its name with util-linux `flock`; the host scripts always call the system one
   (`command -p flock`), so installing the tool on a host is safe. In your own shell, whichever comes first on `PATH`
-  wins: `~/.dotnet/tools` is usually first.
+  wins, and `dotnet tool install --global` appends `~/.dotnet/tools` to the end, so `flock` is util-linux's until you
+  put it first (`flock fleet init` then fails with "flock: failed to execute init"). Check with `command -v flock`;
+  fish: `fish_add_path -m ~/.dotnet/tools`; bash/zsh: `export PATH="$HOME/.dotnet/tools:$PATH"` in your rc file.
 
 `--hosts-file <path>` uses another config.
 
