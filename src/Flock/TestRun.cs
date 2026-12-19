@@ -95,6 +95,18 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         return true;
     }
 
+    /// <summary>
+    /// Keeps the snapshot's commit out of the build. Since .NET 8 the SDK stamps the git commit into every assembly
+    /// (<c>InformationalVersion</c> "1.0.0+&lt;sha&gt;") and its SourceLink data. Every flock run snapshots a new commit,
+    /// even when nothing changed, so every project of the graph recompiled on every run: NEXT's Cloud.Tests took 61 s
+    /// after checking out an identical tree, 2 s with these properties (docs/fleet.md).
+    /// </summary>
+    public static readonly IReadOnlyList<string> BuildProperties =
+    [
+        "-p:IncludeSourceRevisionInInformationalVersion=false",
+        "-p:EnableSourceControlManagerQueries=false",
+    ];
+
     private Task<IReadOnlyDictionary<string, string>?> PrepareEnvironmentAsync(CancellationToken ct)
     {
         if (run.Plan.Environment is not { } spec)
@@ -121,7 +133,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             try
             {
                 build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", WorkDir,
-                    ["dotnet", "build", projects[i], "-c", "Release"], files: null, ct);
+                    ["dotnet", "build", projects[i], "-c", "Release", .. BuildProperties], files: null, ct);
             }
             catch (Exception ex)
             {
