@@ -320,6 +320,10 @@ timed NEXT plan with `requires` on the Cloud.Tests shards (`ffmpeg`, `~/.cache/m
 | mixed 2 (warm) | 460 s | 43 | 5,862 passed, 0 failed. Every machine reused its environment (fetch 104.7 KiB each). Cloud.Tests built in 4 to 9 s on every machine. Cloud.Tests shards ran on the laptop and agent-1; agent-3 ran the two Profiles shards. 88 % slot utilisation; hand-over gaps 49.5 s in total, from the deferral flaw described under decision 10 |
 | mixed 3 (warm, final deferral rule) | 273 s | 13 | 5,862 passed, 0 failed. Hand-over gaps 18.7 s in total (mean 2.7 s, from 6.2 s); 90 % slot utilisation; agent-3 ran the small shards and one Profiles shard, never a Cloud.Tests shard |
 
+After the trial the unit was disabled and removed, and the trial's environments, containers and flock homes deleted;
+the owner's own `~/.flock/NEXT` environment was never touched (the trial used the repo name `NEXTtrial` and suffixed
+container names).
+
 On one shared laptop the mixed fleet adds slots, not CPUs, so it shows placement and requirements at work, not a
 speed-up. The agents also compare different things here: the native agent reports the whole host's free CPU, the
 containers their own cgroup's. On separate machines both mean the same thing.
