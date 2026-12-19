@@ -13,10 +13,13 @@ brings back one result table, the TRX files and per-class timings for the next p
 Needs the .NET 10 SDK (or runtime plus ASP.NET Core runtime 10 for the installed tool).
 
 ```sh
-dotnet pack src/Flock -c Release
-dotnet tool install --global --add-source artifacts/nupkg Flock.Cli   # command: flock
-dotnet tool update --global --add-source artifacts/nupkg Flock.Cli    # after pulling changes
+V=0.1.0-dev.$(date +%Y%m%d%H%M%S)   # a new version per build: the same version again would keep the old build
+dotnet pack src/Flock -c Release -p:Version=$V
+dotnet tool update --global --add-source artifacts/nupkg --version $V --allow-downgrade Flock.Cli   # installs or updates; command: flock
 ```
+
+`dotnet tool update` without a new version reports "already installed" and keeps the build it has (and NuGet's
+cache holds the old package under the same version), so every build gets its own.
 
 ## Hosts
 

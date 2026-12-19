@@ -8,7 +8,12 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 3 (latest):
+Round 4 (latest, 25 minutes): the owner's install step was rehearsed literally and fixed (`dotnet tool update` kept the
+old build because the version never changes; each build now gets its own version), and step 5 no longer points at a
+NEXT plan as if it ran anywhere. Not done, left for the next round: a from-nothing rehearsal on SDK-less machines, the
+fleet view in `flock ui`, an Aspire.Hosting.Testing sample sharded on the fleet, and a final review.
+
+Round 3:
 - A fleet takes two commands from the laptop:
   - `flock fleet init --advertise <laptop ip> --store-ssh <user@server>`: the CA, the laptop's certificate and
     `fleet.json`, and Redis on the always-on server.
@@ -708,8 +713,9 @@ What protects what, and what does not.
 The exact steps, all from the laptop (it keeps the CA and runs `flock test`). `<server>` is the always-on machine that
 gets Redis; it can be one of the agents too.
 
-1. Install this branch's flock on the laptop:
-   `dotnet pack src/Flock -c Release && dotnet tool update --global --add-source artifacts/nupkg Flock.Cli`.
+1. Install this branch's flock on the laptop, with a version of its own (the same version again is "already
+   installed" and keeps the old build):
+   `V=0.1.0-dev.$(date +%Y%m%d%H%M%S); dotnet pack src/Flock -c Release -p:Version=$V && dotnet tool update --global --add-source artifacts/nupkg --version $V --allow-downgrade Flock.Cli`.
    SSH keys to the desktop and the server must work without prompts, as for SSH mode. The laptop's round-2 agent
    speaks fleet protocol 2: stop it (`systemctl --user stop flock-agent`) or, to keep one there, run
    `flock fleet install-agent --start` again after step 2.
@@ -725,8 +731,9 @@ gets Redis; it can be one of the agents too.
    - open 11111/30000 on each agent, 6390 on the server, and 7480 on the laptop (firewalld or ufw, whichever is
      active);
    - docker group membership where Docker is not usable yet.
-5. `flock fleet status` lists every machine online; then
-   `flock test --plan samples/plan.json --fleet`, and a NEXT plan compared with SSH mode on the same commit.
+5. `flock fleet status` lists every machine online; then, in the repository a plan is for,
+   `flock test --plan <plan> --fleet`. `samples/plan.json` is a NEXT plan: run it from a NEXT checkout, and compare
+   with SSH mode on the same commit.
    - For NEXT, every agent needs the .NET 11 SDK (`add-machine` installs the one flock needs; NEXT's comes with
      `flock hosts setup --plan <plan>`), ffmpeg, Playwright's Chromium, and 8 to 12 GB for a Cloud.Tests shard.
      Declare those tools in the plan (`requires`) so machines without them are skipped.
@@ -734,11 +741,26 @@ gets Redis; it can be one of the agents too.
 6. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
    it never holds the run's coordinator.
 
+Rehearsal (round 4, 21:20): step 1 followed literally into a scratch tool path. Two stumbles, both fixed above: the
+old update command left the previous build in place ("Tool 'flock.cli' is already installed", same version 0.1.0),
+and step 5 pointed at `samples/plan.json`, a NEXT plan, as if it ran from flock's repository. Steps 2 and 3 are what
+`scenarios.sh bootstrap` runs (init 4 s, add-machine 6 s, a run 39 s: under a minute from nothing to green, on SSH
+machines that already had a .NET SDK). Not rehearsed for lack of time: machines without an SDK (add-machine installs
+one into `~/.dotnet`), two machines at once, and `samples/aspire-env`.
+
 Open points, none blocking:
 - Updating flock on every machine is running `add-machine` again (it copies the new build and restarts the agent);
   there is no rolling update command.
 - Machines without systemd run the agent detached; it does not survive a reboot there.
 - The client's inbound port (see above).
+
+Not built yet (round 4 ran out of time):
+- A from-nothing rehearsal on machines with only SSH and Docker (no SDK), two machines, one `--transient`, through
+  `samples/aspire-env`, timed.
+- A Fleet view in `flock ui` (machines, protocol, slots, CPU, memory, tools, environments, current shard; drain and
+  undrain), from what `flock fleet status` reads.
+- A sample of Aspire integration tests (Aspire.Hosting.Testing) sharded with `--fleet`, with guidance on per-shard
+  versus warm resources and Docker contention between shards on one machine.
 
 ## Kubernetes later
 
