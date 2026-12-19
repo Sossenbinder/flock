@@ -502,18 +502,24 @@ public sealed class AgentWorker(
 
     /// <summary>
     /// Why this machine should leave the next shard to another one, or null. Memory below the floor always defers.
-    /// Otherwise a machine defers when its free CPU (quota × idle share) is below half of one slot's share
-    /// (CPUs ÷ slots) and another online machine in the same run has clearly more free CPU: that machine takes the
-    /// shard when its slot frees up. <see cref="SlotLoopAsync"/> caps the deferral, so a busy machine still helps on
-    /// long runs, and a machine alone in a run never defers.
+    /// Otherwise a machine defers when the CPU left for one more shard is below half of one slot's share
+    /// (share = CPUs ÷ slots) and another online machine in the same run has clearly more free CPU: that machine
+    /// takes the shard when its slot frees up. What is left counts this machine's own running shards at their share,
+    /// so only CPU used by something else (another workload, a stuck process) makes it step aside, and it uses the
+    /// latest raw reading, so the shard that just finished on this slot does not linger in a smoothed average.
+    /// <see cref="SlotLoopAsync"/> caps the deferral, so a busy machine still helps on long runs; a machine alone in a
+    /// run never defers.
     /// </summary>
+    public static double CpuLeftForAShard(double cpus, double rawLoad, int busySlots, int slots) =>
+        cpus - Math.Max(rawLoad * cpus, busySlots * (cpus / slots));
+
     private async Task<string?> DeferReasonAsync(string runId, DateTimeOffset runStarted, CancellationToken ct)
     {
         var me = monitor.Latest;
         if (me.MemoryAvailableMb > 0 && me.MemoryAvailableMb < options.MinFreeMemoryMb)
             return $"low memory: {me.MemoryAvailableMb} MB free";
-        var free = me.Cpus * (1 - me.CpuLoad);
         var share = me.Cpus / options.Slots;
+        var free = CpuLeftForAShard(me.Cpus, me.RawCpuLoad, Volatile.Read(ref _busy), options.Slots);
         if (free >= share / 2)
             return null;
         if (DateTimeOffset.UtcNow - _fleetViewAt > TimeSpan.FromSeconds(2))
@@ -532,11 +538,11 @@ public sealed class AgentWorker(
             .OrderByDescending(v => v.Free)
             .FirstOrDefault();
         if (better.Name is not null)
-            return $"CPU {me.CpuLoad:P0} busy, {free:0.0} of {me.Cpus:0.#} CPUs free; {better.Name} has {better.Free:0.0} free";
+            return $"CPU {me.RawCpuLoad:P0} busy, {free:0.0} of {me.Cpus:0.#} CPUs left for a shard; {better.Name} has {better.Free:0.0} free";
         // At the start of a run the other machines may not have said yet that they joined it: a busy machine waits a
         // few seconds to see them before it takes anything.
         return DateTimeOffset.UtcNow - runStarted < TimeSpan.FromSeconds(10)
-            ? $"CPU {me.CpuLoad:P0} busy; waiting to see which machines join the run"
+            ? $"CPU {me.RawCpuLoad:P0} busy; waiting to see which machines join the run"
             : null;
     }
 

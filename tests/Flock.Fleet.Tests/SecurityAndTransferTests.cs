@@ -113,6 +113,17 @@ public sealed class ToolCheckTests : IDisposable
     }
 }
 
+public sealed class DeferralTests
+{
+    [Theory]
+    [InlineData(4, 0.0, 0, 2, 4.0)]   // idle
+    [InlineData(4, 0.5, 1, 2, 2.0)]   // its own shard uses its share: a full share is left
+    [InlineData(4, 1.0, 0, 2, 0.0)]   // something else eats every CPU
+    [InlineData(4, 0.6, 0, 1, 1.6)]   // the shard that just finished still shows in the last sample
+    public void Cpu_left_for_a_shard_counts_own_slots_at_their_share(double cpus, double load, int busy, int slots, double expected) =>
+        Assert.Equal(expected, AgentWorker.CpuLeftForAShard(cpus, load, busy, slots), 3);
+}
+
 public sealed class ResourceMonitorTests : IDisposable
 {
     private readonly TempDir _dir = new();
