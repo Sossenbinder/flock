@@ -285,7 +285,14 @@ measured on an idle laptop: the shards alone took 656 slot-seconds then and 1,22
 | SSH 6 | 614 s | 141 | 0 s | 46 s (36 s) | 567 s (1,585, 93 %) | 0.09 s mean | 5,860 passed, 2 failed |
 | fleet 6 | 456 s | 88 | 3.1 s | 41 s (38 s; fetch 107 KB in 0.1 s) | 414 s (1,220, 98 %) | 0.07 s mean | 5,860 passed, 2 failed |
 
+| SSH 7 | 323 s | 33 | 0.1 s | 38 s (20 s; environment restarted, 30 s) | 284 s (834, 98 %) | 0.03 s mean | 5,860 passed, 2 failed |
+| fleet 7 | 301 s | 32 | 2.4 s | 16 s (13 s; fetch 107 KB) | 285 s (851, 100 %) | 0.06 s mean | 5,860 passed, 2 failed |
+
 (The 2 failures are the same `ContentExportAppendRenderingTests` cases in every run, as in the owner's baseline.)
+
+Pair 7 ran when the laptop had quietened down (load 32): **shard execution was the same in both modes, 284 s against
+285 s**. Fleet mode's wall time was 22 s lower only because SSH mode had to restart its environment (I had torn it
+down earlier). Both are close to the owner's 262–266 s on an idle laptop.
 
 - **What fleet mode costs.** About 2 to 5 s until the agent joins (it looks for new runs every 2 s), and 0.1 s to
   fetch the delta. Hand-overs between shards are as fast as SSH mode's (0.07 vs 0.09 s), and slots stay 97 to 98 %
