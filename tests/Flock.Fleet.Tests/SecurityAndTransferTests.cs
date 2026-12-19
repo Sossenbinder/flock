@@ -341,4 +341,22 @@ public sealed class CodeTransferTests : IAsyncLifetime
         Assert.Equal(now.AddSeconds(10), AgentWorker.SkipAfterRun(orphaned: true, now));
         Assert.Null(AgentWorker.SkipAfterRun(orphaned: false, now));
     }
+
+    [Fact]
+    public void The_orphan_timeout_counts_from_the_start_of_the_first_failed_call()
+    {
+        var called = DateTimeOffset.UtcNow;
+        // A dead coordinator silo: the call fails after Orleans' 10 s response timeout.
+        Assert.True(AgentWorker.OrphanedSince(called, called.AddSeconds(10), TimeSpan.FromSeconds(4)));
+        Assert.False(AgentWorker.OrphanedSince(called, called.AddSeconds(10), TimeSpan.FromMinutes(3)));
+    }
+
+    [Theory]
+    [InlineData(null, 180)]
+    [InlineData("", 180)]
+    [InlineData("x", 180)]
+    [InlineData("0", 180)]
+    [InlineData("4", 4)]
+    public void The_orphan_timeout_can_be_lowered_for_tests_only_by_a_positive_number(string? env, int seconds) =>
+        Assert.Equal(TimeSpan.FromSeconds(seconds), AgentOptions.OrphanTimeoutFrom(env));
 }

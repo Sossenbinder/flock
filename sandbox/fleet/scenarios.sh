@@ -431,7 +431,9 @@ SH
   local m n p
   for m in server:2223 desktop:2224; do
     n="${m%%:*}"; p="${m##*:}"
-    docker run -d --name "flock-fleet-bare-$n" --label flock.fleet=sandbox --network host --init -v "$r/keys:/keys:ro" -v "$r:/r:ro" \
+    # Host PID namespace, as for the agents: Aspire's DCP deletes session networks whose creator PID it cannot see,
+    # so two machines with their own PID namespaces on one Docker daemon delete each other's networks.
+    docker run -d --name "flock-fleet-bare-$n" --label flock.fleet=sandbox --network host --pid host --init -v "$r/keys:/keys:ro" -v "$r:/r:ro" \
       -v "$state/shared:/shared" -v /var/run/docker.sock:/var/run/docker.sock -v "$r/$n-home:$r/$n-home" \
       -e "TARGET_HOME=$r/$n-home" -e "SSHD_PORT=$p" --entrypoint bash flock-bare-node /r/start.sh >/dev/null
   done

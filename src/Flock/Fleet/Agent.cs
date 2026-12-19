@@ -25,7 +25,16 @@ public sealed record AgentCliOptions(
 public sealed record AgentOptions(string Name, int Slots, string FlockHome, string? Dotnet, string ResultsDir, bool Transient = false)
 {
     /// <summary>When the coordinator cannot be reached for this long, the agent gives up an attempt or a run.</summary>
-    public TimeSpan OrphanTimeout { get; init; } = TimeSpan.FromMinutes(3);
+    public TimeSpan OrphanTimeout { get; init; } = DefaultOrphanTimeout;
+
+    public static readonly TimeSpan DefaultOrphanTimeout = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// <c>FLOCK_AGENT_ORPHAN_SECONDS</c>: how long the coordinator may stay unreachable before the agent leaves the run.
+    /// Only for testing the leave-and-rejoin path (the sandbox sets it low); anything not a positive number is the default.
+    /// </summary>
+    public static TimeSpan OrphanTimeoutFrom(string? seconds) =>
+        int.TryParse(seconds, out var s) && s > 0 ? TimeSpan.FromSeconds(s) : DefaultOrphanTimeout;
 
     /// <summary>Below this much free memory the agent does not take shards.</summary>
     public long MinFreeMemoryMb { get; init; } = 768;
@@ -68,7 +77,10 @@ public static class AgentCommand
             return ExitCodes.Usage;
         }
         var flockHome = cfg.FlockHome ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".flock");
-        var options = new AgentOptions(name, cfg.Slots, flockHome, cfg.Dotnet, Path.Combine(flockHome, "fleet-results"), cfg.Transient);
+        var options = new AgentOptions(name, cfg.Slots, flockHome, cfg.Dotnet, Path.Combine(flockHome, "fleet-results"), cfg.Transient)
+        {
+            OrphanTimeout = AgentOptions.OrphanTimeoutFrom(Environment.GetEnvironmentVariable("FLOCK_AGENT_ORPHAN_SECONDS")),
+        };
         var advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
         var monitor = new ResourceMonitor();
         monitor.Sample();
@@ -327,6 +339,10 @@ public sealed class AgentWorker(
     /// for good). Left because the coordinator was unreachable: soon, so that a run which outlived the outage gets
     /// its machines back instead of waiting on agents that had given it up.
     /// </summary>
+    /// <summary>The coordinator has been unreachable for longer than the orphan timeout: leave the run.</summary>
+    public static bool OrphanedSince(DateTimeOffset firstFailedCallAt, DateTimeOffset now, TimeSpan orphanTimeout) =>
+        now - firstFailedCallAt > orphanTimeout;
+
     public static DateTimeOffset? SkipAfterRun(bool orphaned, DateTimeOffset now) => orphaned ? now + TimeSpan.FromSeconds(10) : null;
 
     private void Skip(string runId, TimeSpan? @for) =>
@@ -480,6 +496,7 @@ public sealed class AgentWorker(
                 }
 
                 TakeResult take;
+                var calledAt = DateTimeOffset.UtcNow;
                 try
                 {
                     take = await run.Take(Name, SiloId, slot);
@@ -487,8 +504,10 @@ public sealed class AgentWorker(
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    unreachableSince ??= DateTimeOffset.UtcNow;
-                    if (DateTimeOffset.UtcNow - unreachableSince > options.OrphanTimeout)
+                    // The outage began when the first failing call was made: a dead silo makes a call fail only after
+                    // Orleans' response timeout (10 s), which would otherwise go uncounted.
+                    unreachableSince ??= calledAt;
+                    if (OrphanedSince(unreachableSince.Value, DateTimeOffset.UtcNow, options.OrphanTimeout))
                     {
                         logger.LogWarning("run {RunId}: coordinator unreachable for {Seconds:0} s; leaving the run: {Error}",
                             spec.RunId, options.OrphanTimeout.TotalSeconds, AgentCommand.FirstLine(ex));

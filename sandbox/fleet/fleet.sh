@@ -191,7 +191,7 @@ docker_args() { # node -> docker run arguments (without the command)
         -v "$bin:/opt/flock:ro" ${FLEET_DOTNET:+-v "$FLEET_DOTNET:$FLEET_DOTNET:ro"} \
         ${FLEET_PLAYWRIGHT:+-v "$FLEET_PLAYWRIGHT:$dir/home/.cache/ms-playwright:ro"} \
         -e "HOME=$dir/home" -e "NUGET_PACKAGES=$dir/nuget" -e "FLOCK_FLEET_FILE=$dir/fleet.json" \
-        -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" \
+        -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" ${FLOCK_AGENT_ORPHAN_SECONDS:+-e "FLOCK_AGENT_ORPHAN_SECONDS=$FLOCK_AGENT_ORPHAN_SECONDS"} \
         "$image" dotnet /opt/flock/Flock.dll agent
       ;;
     client)
