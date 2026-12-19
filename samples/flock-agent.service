@@ -1,0 +1,21 @@
+# flock fleet agent as a systemd user unit (docs/fleet.md). `flock fleet install-agent --start` writes this file to
+# ~/.config/systemd/user/flock-agent.service with this machine's paths and starts it; no root needed.
+# `loginctl enable-linger $USER` (once) keeps it running while nobody is logged in.
+[Unit]
+Description=flock fleet agent
+After=network-online.target
+
+[Service]
+ExecStart=%h/.dotnet/tools/flock agent
+Environment=FLOCK_FLEET_FILE=%h/.config/flock/fleet.json
+Environment=DOTNET_ROOT=%h/.dotnet
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+# The agent restarts its own silo after being declared dead; this restarts the process if it exits.
+Restart=always
+RestartSec=5
+# SIGTERM: the agent hands its running attempts back, then stops.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

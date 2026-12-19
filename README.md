@@ -123,6 +123,7 @@ connection is mutual TLS with a CA that `flock fleet init` creates. Design, deci
 flock fleet init                                  # the fleet's CA, in ~/.config/flock/fleet-ca (once)
 flock fleet cert desktop --san 192.168.178.71     # a machine's certificate; copy the directory to it
 flock agent                                       # on each machine (~/.config/flock/fleet.json, samples/fleet.json)
+flock fleet install-agent --start                 # or: run it as a systemd user unit (no root; samples/flock-agent.service)
 flock fleet status                                # machines, resources, warm environments, active runs
 flock fleet drain desktop [--off]                 # finish current shards, take no new ones
 flock test --plan plan.json --fleet [--host a,b] [--agent-wait 120]

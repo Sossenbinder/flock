@@ -261,6 +261,50 @@ Neo4j Enterprise per machine, 5,862 tests, retries of partial failures), and the
 repeated runs cheap. Getting faster than one machine takes more slots than this laptop can give (memory), shards
 sized from real timings, and machines that already have ffmpeg, Chromium and enough memory.
 
+## Builds on later runs
+
+Every run used to rebuild NEXT's test projects from scratch: Cloud.Tests took 80 to 135 s on every run in the sandbox,
+even when nothing had changed. The cause is flock's, in both modes:
+
+- Every run snapshots a new commit: same tree, new timestamp.
+- Since .NET 8 the SDK stamps the commit into every assembly (`InformationalVersion` `1.0.0+<sha>`) and into
+  SourceLink data. A new commit therefore changes the generated AssemblyInfo of every project, and the whole graph
+  recompiles.
+- Verified in the agent:
+  - a checkout of an identical tree at a new commit made the next build take 61 s instead of 11;
+  - with `-p:IncludeSourceRevisionInInformationalVersion=false -p:EnableSourceControlManagerQueries=false` it takes
+    2 s;
+  - one changed line in Cloud.Tests takes 25 s (only that project recompiles).
+
+flock now passes both properties to every test build (`RemoteHostExecutor.BuildProperties`), and a test builds a
+project at two commits of the same tree and checks the assembly is not rewritten. The test projects' assemblies no
+longer carry the commit hash, which tests have no use for. Worktrees and `obj/` directories were not lost: they
+persist in the agent's flock home, including across container restarts in the sandbox.
+
+## Required tools
+
+A plan can declare the tools its shards need (`requires`, at the top level or per shard; [plan-schema.md](plan-schema.md)):
+
+- a command on `PATH` (`"ffmpeg"`);
+- or a path, optionally ending in a glob (`"~/.cache/ms-playwright/chromium-*"`).
+
+When it joins a run, an agent checks the plan's requirements and tells the run grain which ones it lacks. The run grain
+never hands such a machine a shard that needs one, and a retry no longer waits for a machine that could not run it
+anyway. `machineStatus` events and `flock fleet status` list each machine's checked tools (`!ffmpeg` when missing).
+When the machines in a run cannot take any of the queued shards, the client warns, naming the tool, and gives up after
+`--agent-wait`, unless a machine that has it joins. This changed the grain interface, so the fleet protocol is now 2.
+
+## Running an agent as a service
+
+`flock fleet install-agent [--start]` writes `~/.config/systemd/user/flock-agent.service` for the running flock and
+this machine's `fleet.json`, runs `systemctl --user daemon-reload`, and with `--start` enables and starts it.
+`--print` only prints the unit; `samples/flock-agent.service` is the template. No root is needed. Logs go to
+`journalctl --user -u flock-agent`, and `loginctl enable-linger $USER` keeps the agent running without a login.
+
+Keep an agent's flock home outside any other repository. `dotnet test` looks for `global.json` in parent
+directories, and a native agent whose flock home sat inside the Flock checkout picked up Flock's own `global.json`,
+which selects Microsoft.Testing.Platform; it then refused NEXT's VSTest projects in under a second.
+
 ## Security
 
 What protects what, and what does not.
