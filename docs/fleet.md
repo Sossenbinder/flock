@@ -22,6 +22,13 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 - The scenarios turned up five real bugs, all fixed: a split brain after a paused silo woke up, events shown before
   they were persisted, Orleans 10 suppressing death votes for 36 s, a 30 s call timeout hiding failover, and NuGet
   breaking on a cache shared between containers.
+- A Fable code review then found six more on paths the scenarios had not hit, all fixed with tests:
+  - a renewal failing as an attempt ended could drop its result and kill the slot;
+  - a draining machine kept counting as in the run;
+  - a failed (non-conflict) Redis write left memory ahead of storage;
+  - a stale activation could refuse a lease it had not seen;
+  - lost-attempt requeues had no limit;
+  - `Start` and `Collect` were not retried.
 
 ## Architecture
 
@@ -76,8 +83,11 @@ it is a lease in the run's state rather than a grain activation that placement c
 | An agent restarts quickly (before Orleans noticed) | `Join` from the same machine with a new silo address | The old silo's attempts are lost at once |
 | An agent stops gracefully (Ctrl-C, `docker stop`) | It reports its attempts as ended without a verdict | Requeued at once, like lost ones |
 | An agent is wedged but alive | Its lease is not renewed for 60 s | Requeued |
+| A machine is drained (`flock fleet drain`) or is done with a run | The agent calls `Leave` | It no longer counts as in the run (retries stop waiting for it); anything it still held is requeued |
+| A shard keeps taking its machine down | Its third lost attempt | Final (`hostLost`), not requeued forever |
 | The silo hosting the run grain dies | The next call from an agent or the client activates the grain elsewhere, from Redis | Nothing is lost: state is written before every reply that changed it. A `coordinatorActivated` event says where it went |
-| The dead silo comes back with a stale activation | Its writes, or the new activation's, fail on the storage ETag | The loser reloads the stored state and re-applies its operation, so it lands exactly once. Clients only ever see persisted events |
+| The dead silo comes back with a stale activation | Its writes, or the new activation's, fail on the storage ETag | The loser reloads the stored state and re-applies its operation, so it lands exactly once. Before answering "unknown lease" an activation re-reads storage. Clients only ever see persisted events |
+| A write to Redis fails for another reason | The write throws | The grain reloads the stored state, so memory never runs ahead of storage, and the caller retries |
 | The client dies | No `GetEvents` for 120 s | The run is cancelled; agents kill their attempts at the next renewal |
 | The coordinator is unreachable from an agent | Calls fail; a failed renewal is not a "no" | After 3 min the agent kills the attempt and leaves the run |
 | No agent is left in the run | The client sees no machine in it | Gives up after `--agent-wait` (120 s), or after 15 s when every online agent has already been in the run and left |
@@ -95,7 +105,7 @@ Each decision with its reason. "Verified" means checked in this session against 
 3. **No shard grain; leases in a persisted run grain.** The work has to run where the worktree and build are;
    placement cannot choose that. The run grain writes its state to Redis before every reply that changed it, so
    failover is "activate somewhere else and read".
-4. **ETag conflicts: reload and re-apply.** A paused silo can process the calls queued for it after it wakes up and
+4. **ETag conflicts and failed writes: reload, then re-apply or let the caller retry.** A paused silo can process the calls queued for it after it wakes up and
    before it learns that it is dead, so for a moment two activations exist. Storage ETags serialise them: whichever
    write loses reloads and re-applies its operation. Found by the pause scenario; covered by a test that writes
    behind the grain's back.
@@ -191,7 +201,25 @@ slots, 2/4/1, 1/3/1). Plans: the SSH sandbox's sample (6 shards whose tests wait
 passes on retry) and `plan-12.json` (every shard twice). Reproduce with `sandbox/fleet/scenarios.sh <name>`; logs
 with times and the per-run analysis are in `sandbox/fleet/.state/results/<name>.log`.
 
-SCENARIO_TABLE
+Final run of the whole suite, on the final build (`sandbox/fleet/scenarios.sh all`, 2026-12-19 14:25 to 14:40).
+Times are seconds from the run's start. Every run passed.
+
+| Scenario | What happened | Numbers |
+| --- | --- | --- |
+| Normal run | The 6-shard sample on three agents | 24.7 s, 16 tests passed (1 flaky: the planted failure, retried on another agent with only the failed test); shards per agent 3 / 2 / 1 |
+| Result matches SSH mode | The same plan in SSH mode (the client as its only host) and in fleet mode, both `--json` | Per shard passed/failed/skipped/flaky/outcome identical for all 6 shards; both exit 0 |
+| Join mid-run | 12 shards started with agent-1 and agent-2; agent-3 started 5.8 s in | agent-3 joined at 6.9 s, fetched 383 B, built, ran its first shard at 13.2 s, and ran 2 shards; 45.5 s, 32 tests passed |
+| Agent killed mid-shard | `docker kill agent-2` at 6.3 s while it ran `delivery-1` | Declared dead and requeued at 12.4 s (6.1 s), rerun on another agent; 63.3 s, 32 passed |
+| Agent hosting the coordinator killed | `docker kill agent-1` (run grain and two shards on it) at 6.2 s | Run grain back on agent-2 at 12.3 s from its Redis state; both shards requeued; 89.6 s (only 2 slots left), 32 passed |
+| Resource-aware placement | agent-1 (4 CPUs, 2 slots) loaded with 4 busy loops, 99 % CPU | Unloaded: agent-1 ran 5 of 12 shards. Loaded: 2 of 12, the first at 33.3 s after deferring 30 s (agent-2 4, agent-3 6); 42.9 s vs 73.1 s, because these sample tests only sleep (see risks) |
+| Warm Aspire environment | `samples/aspire-env` twice on three agents, each with its own `flock-sample-postgres-<agent>` | Cold start earlier in the day: AppHost build + start 32.6 s on agent-1. In this suite, run 1 restarted the AppHosts (they had died with restarted agent containers; Postgres containers had stayed up): ready in 5.7 s and 6.8 s. Run 2: `envReused` on all three, whole run 5.7 s |
+| Incremental transfer | Sample repo plus ~4 MB of generated sources (3.4 MB `.git`); agents' mirrors deleted first | Run 1: 1,238,231 to 1,238,291 B per agent (0.2 s). Run 2, one line changed in one file: 570 B per agent. Run 3, nothing changed: 570 B |
+| Redis restart | `docker restart redis` 6.8 s into a 12-shard run | AOF reloaded in 0.09 s; no agent dropped; 44.6 s (normal), 32 passed |
+| Agent paused | `docker pause agent-2` (the coordinator's machine) for 40 s | Coordinator back on agent-1 at 14.1 s, agent-2's shard requeued at 16.1 s (11 s after the pause); on unpause agent-2 learned it was dead and rejoined as a new silo 5.8 s later; 56.9 s, 32 passed |
+| Joining and leaving repeatedly | agent-3 started, stopped (graceful), started, killed, started, all in one run | Graceful stop: its attempt handed back 0.2 s later. Kill + restart: the new silo's `Join` requeued the old attempt at once (36.0 s), before Orleans noticed. 52.1 s, 32 passed |
+| Drain | `flock fleet drain agent-1` at 6.7 s | agent-1 finished its 2 running shards and left at 22.9 s; 72.9 s, 32 passed |
+| Version and certificate mismatch | A `rogue` agent with a certificate from another CA, and `agent-p2` (fleet protocol 2) | rogue: `AuthenticationFailure` at Redis, never in the membership; keeps retrying with backoff. agent-p2 formed `sandbox-p2` in the same Redis; `fleet status` (protocol 1) shows 3 of 3 machines; the run used only protocol-1 agents |
+| TLS on every port | `openssl s_client` with no certificate, a foreign one, and a fleet one against Redis, a silo, a gateway and the client's git/results port | Only the fleet certificate accepted, on all four ports |
 
 ## Security
 

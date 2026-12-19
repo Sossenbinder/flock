@@ -100,3 +100,22 @@ Where I disagreed:
 - **Events stay in the persisted run state** rather than an in-memory ring with epochs. A run has a few hundred events of a few hundred bytes each; keeping them persisted means a coordinator that moves to another silo resumes the client's stream exactly where it stopped, with no snapshot/epoch protocol. Cost: every state write carries the event list (tens to a few hundred KB per write for large plans). Revisit if plans grow to thousands of shards.
 - **Per-lease `Renew` instead of one machine heartbeat.** Lease ids are unique per grant and a `Take` whose reply is lost leaves a lease nobody renews, which expires after the lease timeout (60 s). Simpler, and the window is bounded.
 - **The avoid-the-failed-machine rule stays as in SSH mode** (wait for another machine while one is in the run) so both modes behave the same; it is already listed under known limits.
+
+## Second review (Fable, on the built code)
+
+After the scenarios passed, a second Fable review read the code for failure paths the scenarios had not hit. All
+findings were adopted except one; each fix has a test in `tests/Flock.Fleet.Tests`:
+
+| Finding | Fix |
+| --- | --- |
+| A renewal that failed just as an attempt ended faulted the renew task; the slot loop died and the result was never reported | Renewals run until `Complete` returns and never throw; slot loops log and continue on unexpected errors; failed run tasks are logged |
+| A drained machine (or one whose slots all stopped) still counted as in the run, so retries waited for it and the client never gave up | Draining agents join nothing and leave their runs; every agent calls `Leave` when done with a run |
+| A failed non-conflict write left memory ahead of storage; the client could spin on an empty page forever | Any failed write reloads the state before rethrowing; `GetEvents` waits on the persisted watermark |
+| A stale activation could refuse a lease another activation granted | `Renew` and `Complete` re-read storage before saying no; reloads keep known renewal times |
+| Lost-attempt requeues were unbounded | Three lost attempts make the last one final |
+| `Start`, `Collect` and the registry update were not retried | Client retries both; the run grain retries unregistering from its timer |
+| The client cut the agent wait to 15 s even when machines were only lost (and rejoining) | The shortcut applies only when no machine was lost |
+| Agent-supplied TRX names used as paths unchecked on the client | Checked against the safe-name pattern |
+
+Not changed: a slot is held while its `Take` call is in flight (15 s at worst during a failover). It only matters with
+several concurrent runs on one machine.
