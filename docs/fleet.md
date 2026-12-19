@@ -15,7 +15,8 @@ Round 6 (latest, 1 hour):
 - The coordinator's silo was killed mid-run five times; every run finished (32 or 7 tests, 29 to 124 s). Agents never
   had to leave and rejoin, because the run grain came back within about 10 s; the leave-and-rejoin path stays
   unit-tested. The agent's outage clock now counts from the first failed call, not its 10 s timeout.
-- Not done: a NEXT run with the laptop as a native agent.
+- NEXT on a fleet with the laptop as a native agent (plus sandbox agent-1): **5,862 passed, 0 failed in 350 s**.
+- A busy client port (7480) now gives a one-line error naming `--client-port` instead of a stack trace.
 
 Round 5 (2 hours):
 - The owner's steps, followed literally from bare Ubuntu machines (no .NET, no ICU) in the sandbox: init 4 s,
@@ -767,7 +768,9 @@ not flock's or the fleet's:
   the other's networks but not its processes. The flock agents (`agent-1` to `agent-3`) already run with
   `--pid host` for the same kind of PID check by flock (see "Warm environment"); the bare machines did not.
 - **Fixed in the sandbox.** The bare machines now run with `--pid host`. The same two-container test with
-  `--pid host`: both passed, twice in a row, with no network removed.
+  `--pid host`: both passed, twice in a row, with no network removed. `scenarios.sh bare` afterwards (2 min 14 s from deleting
+  the machines to the last result), both machines at once: aspire-testing 6 passed in **18 s with no retry** (202 to 231 s with retries before), aspire-env 4 passed in
+  20 s with no retry, the sample 16 passed in 29 s.
 
 Real machines each have their own Docker daemon, so this cannot happen between them. It can happen anywhere several
 PID namespaces share one Docker daemon: agents in containers that mount the host's Docker socket (the Kubernetes
@@ -825,6 +828,27 @@ Fixed on the way (tests: `The_orphan_timeout_counts_from_the_start_of_the_first_
 - The outage clock started when the first failed call *returned*. A call to a dead silo fails only after Orleans'
   10 s response timeout, so 10 s of every outage went uncounted. It now starts when that call was made.
 - `FLOCK_AGENT_ORPHAN_SECONDS` lowers the orphan timeout (3 min) for tests; `fleet.sh` passes it to the agents.
+
+Also fixed: a second `flock test --fleet` on a machine whose client port (7480) was taken crashed with a stack trace
+("Failed to bind to address https://[::]:7480: address already in use"). It now says the port is in use and names
+`--client-port` (test: `A_client_port_already_taken_is_recognized_for_a_plain_message`).
+
+**NEXT with the laptop as a native agent.** `flock agent` ran natively on this laptop: 2 slots, all 24 CPUs, .NET
+11.0.101, ffmpeg and Playwright's Chromium, its flock home in `~/.cache/flock-laptop-agent` (outside every
+repository), and a certificate from the sandbox CA. It ran next to sandbox agent-1 (4 CPUs, 11 GB, 2 slots), with
+the plan `flock-plan-mixed.json` (11 shards, Cloud.Tests in 6). Load average was 13.7 at the start (Nexty's test hunts).
+
+| | |
+| --- | --- |
+| Result | **5,862 passed, 0 failed, 12 skipped, 350 s**; 3 flaky |
+| Transfer | laptop 241.7 MiB in 3.1 s (first time), agent-1 106.7 KiB |
+| Environments | Postgres and Neo4j per machine, cold: laptop 26 s, agent-1 29 s |
+| Coordinator | agent-1 |
+| Shards | laptop: the small projects, both Profiles shards (24 and 26 s) and Cloud.Tests shards 3 and 4 (build 54 s, attempts 153 s and 125 s). agent-1: Cloud.Tests 1, 2, 5 and 6 (136 to 164 s) and both retries |
+| Flaky | Shards 3 and 4 failed 3 tests on the laptop (`BidiLinkSynchronizationApiTests.InitiateUpload_WithLinks_ShouldCreateBidirectionalLinks` and both cases of `ContentExportAppendRenderingTests.Appending_custom_footage_preserves_every_previously_rendered_frame`); the retries on agent-1 passed. I did not find out why they failed on the laptop; the machine was loaded at the time |
+
+The result table names only the last attempt's machine, so the laptop's two Cloud.Tests attempts appear under
+agent-1; `events.jsonl` and `flock ui` show both.
 
 Also seen, not changed: with a 4 s orphan timeout, an attempt that passed during the Redis outage could not report
 its result, and the coordinator requeued it 60 s after Redis was back (the renewal timeout). With the default
@@ -948,8 +972,8 @@ Open points, none blocking:
 - The client's inbound port (see above).
 - Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
   (round 6: the sandbox cannot partition one machine from another).
-- No NEXT run yet on a fleet with the laptop as a native agent next to other machines (round 2 ran one with the
-  laptop agent and sandbox containers; rounds 5 and 6 did not get to it).
+- On the laptop, three of NEXT's video and media tests failed once and passed on retry on another machine (round 6);
+  not investigated.
 - The Fleet page is read-only: no drain buttons, and it shows shards only for this machine's own runs.
 - An existing fleet.json without `siloPort`/`gatewayPort` (written by hand, or by `fleet init` before round 5) moves to
   11311/30311 when its agent is updated; open those ports, or write the old ones into the file.
