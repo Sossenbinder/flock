@@ -12,6 +12,10 @@
 #   fleet.sh logs <node>            docker logs -f
 #   fleet.sh down                   remove every sandbox container (state in .state/ stays; `rm -rf` it to reset)
 #
+# FLEET_DOTNET=<dir> (at setup and start): agents build and test with the dotnet in that host directory, mounted
+# read-only at the same path (e.g. ~/.dotnet with a newer SDK than the image's).
+# FLEET_PLAYWRIGHT=<dir> (at start): a host Playwright browser cache (~/.cache/ms-playwright) for the agents, read-only.
+#
 # Nodes: redis, agent-1 (4 CPUs, 6 GB, 2 slots), agent-2 (2 CPUs, 4 GB, 1 slot), agent-3 (1 CPU, 3 GB, 1 slot), client.
 set -euo pipefail
 
@@ -45,6 +49,9 @@ die() { echo "fleet.sh: $*" >&2; exit 2; }
 flock_local() { dotnet "$out/Flock.dll" "$@"; }
 
 write_config() { # name dir slots silo gateway
+  local dotnet_line=""
+  [ -n "${FLEET_DOTNET:-}" ] && dotnet_line="
+  \"dotnet\": \"$FLEET_DOTNET/dotnet\","
   cat > "$2/fleet.json" <<EOF
 {
   "clusterId": "sandbox",
@@ -55,7 +62,7 @@ write_config() { # name dir slots silo gateway
   "slots": $3,
   "siloPort": $4,
   "gatewayPort": $5,
-  "clientPort": $client_port,
+  "clientPort": $client_port,$dotnet_line
   "flockHome": "$2/flock-home"
 }
 EOF
@@ -146,7 +153,8 @@ docker_args() { # node -> docker run arguments (without the command)
         --user "$uid:$gid" --group-add "$sock_gid" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "$dir:$dir" -v "$state/shared:/shared" -v "$dir/name:/etc/flock-sandbox-name:ro" \
-        -v "$bin:/opt/flock:ro" \
+        -v "$bin:/opt/flock:ro" ${FLEET_DOTNET:+-v "$FLEET_DOTNET:$FLEET_DOTNET:ro"} \
+        ${FLEET_PLAYWRIGHT:+-v "$FLEET_PLAYWRIGHT:$dir/home/.cache/ms-playwright:ro"} \
         -e "HOME=$dir/home" -e "NUGET_PACKAGES=$dir/nuget" -e "FLOCK_FLEET_FILE=$dir/fleet.json" \
         -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" \
         "$image" dotnet /opt/flock/Flock.dll agent
