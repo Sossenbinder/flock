@@ -111,7 +111,32 @@ var fleetInstallAgent = new Command("install-agent",
     "Install flock agent as a systemd user unit (~/.config/systemd/user/flock-agent.service); no root needed") { installStartOption, installPrintOption };
 fleetInstallAgent.SetAction((parse, ct) => Flock.Fleet.FleetCommand.InstallAgentAsync(parse.GetValue(fleetFileOption),
     parse.GetValue(installStartOption), parse.GetValue(installPrintOption), Console.Out, Console.Error, ct));
-var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)") { fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent };
+var addNameArg = new Argument<string>("name") { Description = "The machine's name in the fleet" };
+var addSshOption = new Option<string>("--ssh") { Description = "user@host or ssh://user@host:port (keys must work without prompts)", Required = true };
+var addSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP for its certificate (repeatable)", AllowMultipleArgumentsPerToken = true };
+var addAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach it at (default: first --san IP, else the SSH host)" };
+var addSlotsOption = new Option<int>("--slots") { Description = "Shards it runs at once", DefaultValueFactory = _ => 1 };
+var addSiloPortOption = new Option<int>("--silo-port") { DefaultValueFactory = _ => 11111 };
+var addGatewayPortOption = new Option<int>("--gateway-port") { DefaultValueFactory = _ => 30000 };
+var addTransientOption = new Option<bool>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators" };
+var addRedisOption = new Option<string?>("--redis") { Description = "The store as that machine reaches it (default: this machine's fleet.json)" };
+var addJoinWaitOption = new Option<int>("--join-wait") { Description = "Seconds to wait for it to join", DefaultValueFactory = _ => 90 };
+var fleetAddMachine = new Command("add-machine",
+    "From the machine holding the fleet CA: make a machine reachable over SSH a fleet agent, without root (certificate, " +
+    "fleet.json, flock, .NET SDK, systemd user unit), print what needs root, and check it joined. Safe to run again.")
+{
+    addNameArg, addSshOption, addSanOption, addAdvertiseOption, addSlotsOption, addSiloPortOption, addGatewayPortOption,
+    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption,
+};
+fleetAddMachine.SetAction((parse, ct) => Flock.Fleet.AddMachine.RunAsync(new Flock.Fleet.AddMachineOptions(
+    parse.GetValue(addNameArg)!, parse.GetValue(addSshOption)!, parse.GetValue(addSanOption) ?? [], parse.GetValue(addAdvertiseOption),
+    parse.GetValue(addSlotsOption), parse.GetValue(addSiloPortOption), parse.GetValue(addGatewayPortOption), parse.GetValue(addTransientOption),
+    parse.GetValue(addRedisOption), parse.GetValue(caDirOption), parse.GetValue(fleetFileOption), parse.GetValue(addJoinWaitOption)),
+    Console.Out, Console.Error, ct));
+var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
+{
+    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine,
+};
 
 var root = new RootCommand("flock: run a test shard plan across your own machines over SSH or an Orleans fleet")
 {

@@ -17,7 +17,8 @@
 # FLEET_AGENT_MEMORY=<size> (at start): one memory limit for every agent (NEXT's Cloud.Tests needs more than 6g).
 # FLEET_PLAYWRIGHT=<dir> (at start): a host Playwright browser cache (~/.cache/ms-playwright) for the agents, read-only.
 #
-# Nodes: redis, agent-1 (4 CPUs, 6 GB, 2 slots), agent-2 (2 CPUs, 4 GB, 1 slot), agent-3 (1 CPU, 3 GB, 1 slot), client.
+# Nodes: redis, agent-1 (4 CPUs, 6 GB, 2 slots), agent-2 (2 CPUs, 4 GB, 1 slot), agent-3 (1 CPU, 3 GB, 1 slot), client,
+# and ssh-target: a plain SSH machine (the SSH sandbox's image, sshd on port 2222) for `flock fleet add-machine`.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -103,11 +104,25 @@ setup() {
   read -r _ _ slots silo gw < <(agent_spec rogue)
   write_config rogue "$state/rogue" "$slots" "$silo" "$gw"
   if [ ! -f "$out-p2/Flock.dll" ] || [ "$out/Flock.dll" -nt "$out-p2/Flock.dll" ]; then
-    echo "publishing a protocol-2 flock to $out-p2 (version-skew scenario)"
+    echo "publishing a next-protocol flock to $out-p2 (version-skew scenario)"
     dotnet publish "$repo/src/Flock" -c Release -o "$out-p2" -p:FleetProtocolNext=true -p:IntermediateOutputPath="$repo/src/Flock/obj/p2/" -v quiet -nologo >/dev/null
   fi
   write_config client "$state/client" 1 0 0
   mkdir -p "$state/redis/data"
+
+  # add-machine: an SSH key for the client, the target trusts it, and a copy of the CA on the client (sandbox only).
+  docker build -q -t flock-ssh-node "$repo/sandbox/node" >/dev/null
+  mkdir -p "$state/client/home/.ssh" "$state/ssh-target/keys"
+  [ -f "$state/client/home/.ssh/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C flock-fleet-sandbox -f "$state/client/home/.ssh/id_ed25519"
+  cp "$state/client/home/.ssh/id_ed25519.pub" "$state/ssh-target/keys/id_ed25519.pub"
+  rm -rf "$state/client/fleet-ca" && cp -r "$state/ca" "$state/client/fleet-ca"
+  cat > "$state/ssh-target/start.sh" <<'SH'
+ssh-keygen -A >/dev/null
+install -d -m 700 -o dev -g dev /home/dev/.ssh
+install -m 600 -o dev -g dev /keys/id_ed25519.pub /home/dev/.ssh/authorized_keys
+echo "sshd on :2222"
+exec /usr/sbin/sshd -D -e -p 2222
+SH
 
   # The client's repositories: the SSH sandbox's sample (6 shards) and samples/aspire-env (warm environment).
   for r in sample aspire-env; do
@@ -168,7 +183,10 @@ docker_args() { # node -> docker run arguments (without the command)
         -e "HOME=$dir/home" -e "FLOCK_FLEET_FILE=$dir/fleet.json" -e "XDG_STATE_HOME=$dir/state" \
         -w "$dir/work/sample" "$image" dotnet /opt/flock/Flock.dll ui --port "$ui_port" --lan
       ;;
-    *) die "unknown node $n (redis, agent-1, agent-2, agent-3, client, rogue, agent-p2)" ;;
+    ssh-target)
+      echo "${common[@]}" -v "$state/ssh-target/keys:/keys:ro" -v "$state/ssh-target:/target:ro" -v "$state/shared:/shared" --entrypoint bash flock-ssh-node /target/start.sh
+      ;;
+    *) die "unknown node $n (redis, agent-1, agent-2, agent-3, client, rogue, agent-p2, ssh-target)" ;;
   esac
 }
 

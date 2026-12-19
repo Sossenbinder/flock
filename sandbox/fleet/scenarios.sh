@@ -281,6 +281,34 @@ scenario_drain() {
   docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet drain agent-1 --off 2>&1 | tee -a "$log"
 }
 
+scenario_add_machine() {
+  begin add-machine
+  ensure redis client agent-1
+  docker rm -f flock-fleet-ssh-target >/dev/null 2>&1 || true
+  "$F" start ssh-target | tee -a "$log"
+  sleep 3
+  docker exec flock-fleet-client bash -c 'ssh-keyscan -p 2222 127.0.0.1 > "$HOME/.ssh/known_hosts" 2>/dev/null'
+  local add=(docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet add-machine target --ssh ssh://dev@127.0.0.1:2222
+    --advertise 127.0.0.1 --silo-port 11131 --gateway-port 30031 --dir "$state/client/fleet-ca" --join-wait 60)
+  local t0=$SECONDS
+  say "add-machine, first time"
+  "${add[@]}" 2>&1 | tee -a "$log"
+  say "exit ${PIPESTATUS[0]} after $((SECONDS - t0)) s"
+  t0=$SECONDS
+  say "add-machine again (must change nothing that is right)"
+  "${add[@]}" 2>&1 | tee -a "$log"
+  say "exit ${PIPESTATUS[0]} after $((SECONDS - t0)) s"
+  docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet status 2>&1 | tee -a "$log"
+  say "the sample plan on the new machine alone"
+  marks=()
+  : > "$log.client"
+  docker exec flock-fleet-client pkill -f "Flock.dll test" >/dev/null 2>&1 || true
+  rm -f "$state/shared/planted-failure"
+  docker exec -w "$state/client/work/sample" flock-fleet-client dotnet /opt/flock/Flock.dll test --plan plan.json --fleet --host target >> "$log.client" 2>&1 &
+  run_pid=$!
+  finish_run
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -304,7 +332,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

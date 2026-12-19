@@ -361,6 +361,47 @@ anyway. `machineStatus` events and `flock fleet status` list each machine's chec
 When the machines in a run cannot take any of the queued shards, the client warns, naming the tool, and gives up after
 `--agent-wait`, unless a machine that has it joins. This changed the grain interface, so the fleet protocol is now 2.
 
+## One command per machine: `flock fleet add-machine`
+
+Run on the machine that holds the fleet CA (and its own `fleet.json`):
+
+```sh
+flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient
+```
+
+Over SSH, without sudo, it:
+1. looks at the machine (user, systemd user manager, linger, firewall, installed flock, existing certificate);
+2. issues its certificate (keeps a valid one from this CA with every requested name) into `~/.config/flock/fleet/`
+   (0700, key 0600);
+3. copies the running flock to `~/.local/share/flock/app` (skipped when the same build is there; unpacked beside the
+   old copy and swapped, so a running agent is not disturbed);
+4. checks .NET as `flock hosts setup` does and installs an SDK into `~/.dotnet` when none fits;
+5. writes `~/.config/flock/fleet.json` from this machine's (cluster id, store, client port), with the dotnet it found;
+6. installs and (re)starts the agent as a systemd user unit; where there is no systemd user manager (containers), it
+   starts the agent detached and says it will not survive a reboot;
+7. prints, without running them, the commands that need root: `loginctl enable-linger`, the firewall ports (firewalld
+   or ufw, whichever is active), docker;
+8. waits until the machine is online in the fleet and prints it.
+
+Running it again changes nothing that is already right and restarts the agent. Options: `--san` (more names or
+addresses for its certificate), `--advertise` (default: the first `--san` IP, else the SSH host), `--slots`,
+`--silo-port`, `--gateway-port`, `--transient`, `--redis` (the store as that machine reaches it), `--dir` (the CA),
+`--join-wait`.
+
+Tested in the sandbox against an SSH machine (the SSH sandbox's image, sshd on port 2222, no systemd, no docker),
+driven from the client container (`scenarios.sh add-machine`):
+
+| Step | Result |
+| --- | --- |
+| First run | certificate issued, flock copied, .NET found (SDK 10.0.405), fleet.json written, agent started detached; root steps printed (docker, no systemd); joined; exit 0 after 6 s |
+| Second run | "certificate: present and valid, kept", "flock: same build already installed", agent restarted, joined; exit 0 after 8 s |
+| `fleet status` | `target` online next to agent-1 |
+| Sample plan, `--host target` | ran all 6 shards there (fetch 1.2 MB, build 5.9 s); 15 passed, 1 failed: the planted failure, whose marker lives in a volume this machine did not have yet (now mounted) |
+
+Two sandbox details this needed: the node image now carries `openssh-client`, and its entrypoint gives the container's
+uid a passwd entry whose home is `$HOME` (OpenSSH reads `~/.ssh` from the passwd entry, and Ubuntu's own uid-1000 user
+pointed elsewhere).
+
 ## Running an agent as a service
 
 `flock fleet install-agent [--start]` writes `~/.config/systemd/user/flock-agent.service` for the running flock and
