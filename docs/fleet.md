@@ -22,6 +22,9 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 - The scenarios turned up five real bugs, all fixed: a split brain after a paused silo woke up, events shown before
   they were persisted, Orleans 10 suppressing death votes for 36 s, a 30 s call timeout hiding failover, and NuGet
   breaking on a cache shared between containers.
+- The real NEXT tests ran on the simulated cluster: 5,862 passed, 0 failed, with warm Postgres and Neo4j Enterprise
+  per agent. NEXT's 240 MiB history went to each agent once; later runs fetched 2.1 KiB. It needed .NET 11, ffmpeg
+  and Chromium on the agents, and more than 6 GB of memory for Cloud.Tests (see below).
 - A Fable code review then found six more on paths the scenarios had not hit, all fixed with tests:
   - a renewal failing as an attempt ended could drop its result and kill the slot;
   - a draining machine kept counting as in the run;
@@ -330,7 +333,11 @@ What protects what, and what does not.
    `samples/fleet.json`, a systemd user unit for `flock agent` (`Restart=always`, `loginctl enable-linger` so it
    runs without a login), and open 11111/30000 in the firewall (root, once).
 4. On the laptop: open 7480 inbound while running the client, or run the client from the always-on machine.
-5. Run the sample plan, then a NEXT plan; compare with SSH mode on the same commit.
+5. Run the sample plan, then a NEXT plan, and compare with SSH mode on the same commit.
+   - For NEXT, every agent needs the .NET 11 SDK, ffmpeg, Playwright's Chromium and at least 8 to 12 GB for a
+     Cloud.Tests shard.
+   - Generate the plan with class timings and `--shard-project Cloud.Tests=N`.
+   - No AppHost change is needed on separate machines; `FLOCK_AGENT` only matters when agents share a Docker daemon.
 6. Watch a desktop evening cycle: it joins mid-run when it boots and drops when it shuts down (graceful `systemctl
    stop` hands back its attempts at once).
 
