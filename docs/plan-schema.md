@@ -27,15 +27,17 @@ Example: [`samples/plan.json`](../samples/plan.json).
 | `runsettings` | string or null | no | Repo-relative path of a `.runsettings` file. Used as the base for each shard's generated runsettings (see below). Read from the snapshot commit, so uncommitted edits count. |
 | `shards` | array | yes | At least one shard. |
 | `environment` | object or null | no | A test AppHost each host keeps warm across runs: `{ "appHost": "<repo-relative .csproj>", "readyTimeoutSeconds": 180 }` (timeout optional, default 180). See [warm-env.md](warm-env.md). |
+| `requires` | array of strings | no | Tools every shard needs on the machine that runs it. A command name is looked up on `PATH` (`"ffmpeg"`); a path (`~/` is the home directory) may end in a `*` glob (`"~/.cache/ms-playwright/chromium-*"`). Fleet mode ([fleet.md](fleet.md)) never hands a shard to a machine that lacks one; SSH mode ignores it. |
 
 ## Shard
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `id` | string | yes | Unique within the plan. Used in file names (`<id>.trx`), so letters, digits, `.`, `_`, `-` only. |
-| `project` | string | yes | Repo-relative path of the test `.csproj`, forward slashes, no `..`. Each distinct project is built once per host (`dotnet build -c Release`). Its file name without extension keys `class-timings.json`. |
+| `project` | string | yes | Repo-relative path of the test `.csproj`, forward slashes, no `..`. Each distinct project is built once per host (`dotnet build -c Release`, with the snapshot commit kept out of the build so later runs build incrementally; see fleet.md). Its file name without extension keys `class-timings.json`. |
 | `filter` | string or null | no | VSTest filter expression. Opaque to flock: never parsed or rewritten. Null or missing runs the whole project. |
 | `estimatedSeconds` | number or null | no | Expected duration, `>= 0`. Shards run longest first; null sorts after every known estimate, keeping plan order among themselves. |
+| `requires` | array of strings | no | Tools this shard needs, in addition to the plan's `requires` (same syntax). |
 
 Unknown fields are ignored, so the planner can add fields without breaking older flock versions.
 

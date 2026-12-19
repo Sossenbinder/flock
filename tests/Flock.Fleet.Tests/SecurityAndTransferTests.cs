@@ -86,6 +86,33 @@ public sealed class CertificateTests : IDisposable
     }
 }
 
+public sealed class ToolCheckTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    [Fact]
+    public void Commands_are_found_on_PATH_and_paths_may_end_in_a_glob()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var bin = _dir.Combine("bin");
+        Directory.CreateDirectory(bin);
+        File.WriteAllText(Path.Combine(bin, "ffmpeg"), "#!/bin/sh\n");
+        File.SetUnixFileMode(Path.Combine(bin, "ffmpeg"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        File.WriteAllText(Path.Combine(bin, "notexec"), "");
+        Directory.CreateDirectory(_dir.Combine("home", ".cache", "ms-playwright", "chromium-1248"));
+
+        var tools = new ToolCheck(() => bin, _dir.Combine("home"));
+        Assert.Equal(["chrome", "notexec"],
+            tools.Missing(["ffmpeg", "notexec", "chrome", "~/.cache/ms-playwright/chromium-*"]));
+        Assert.True(tools.Has("~/.cache/ms-playwright/chromium-1248"));
+        Assert.False(tools.Has("~/.cache/ms-playwright/firefox-*"));
+        Assert.True(tools.Known["ffmpeg"]);
+    }
+}
+
 public sealed class ResourceMonitorTests : IDisposable
 {
     private readonly TempDir _dir = new();

@@ -37,6 +37,11 @@ public sealed class RunMachine
     [Id(3)] public string? Error { get; set; }
     [Id(4)] public int Slots { get; set; }
     [Id(5)] public bool WasPrepared { get; set; }
+
+    /// <summary>Required tools of this run's plan that the machine lacks; it never gets a shard that needs one.</summary>
+    [Id(6)] public List<string> Missing { get; set; } = [];
+
+    public bool CanRun(FleetShard shard) => shard.Requires is not { Length: > 0 } r || !r.Any(Missing.Contains);
 }
 
 /// <summary>The persistent state of a run (grain storage). All changes go through <see cref="RunQueue"/>.</summary>
@@ -114,7 +119,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
     /// A machine asks to take part. A new silo for a machine already in the run means its agent restarted: the old
     /// silo's attempts are lost and go back to the queue.
     /// </summary>
-    public JoinResult Join(string machine, string silo, int slots, string version, int protocol)
+    public JoinResult Join(string machine, string silo, int slots, string version, int protocol, string[]? missing = null)
     {
         if (protocol != Spec.Protocol)
             return Refuse(machine, $"agent speaks fleet protocol {protocol}, the client {Spec.Protocol} (agent {version}, client {Spec.ClientVersion})");
@@ -135,8 +140,15 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         if (state.Pending.Count == 0)
             return new JoinResult(false, "no shard left to run");
 
-        state.Machines[machine] = new RunMachine { Name = machine, Silo = silo, Slots = slots, State = MachineStates.Preparing };
-        Raw(new RunEvent { Type = EventTypes.HostJoined, Host = machine, Slots = slots, Reason = $"agent {version}, silo {silo}" });
+        state.Machines[machine] = new RunMachine
+        {
+            Name = machine, Silo = silo, Slots = slots, State = MachineStates.Preparing, Missing = [.. missing ?? []],
+        };
+        Raw(new RunEvent
+        {
+            Type = EventTypes.HostJoined, Host = machine, Slots = slots,
+            Reason = $"agent {version}, silo {silo}" + (missing is { Length: > 0 } ? $"; lacks {string.Join(", ", missing)}" : ""),
+        });
         return new JoinResult(true, null);
     }
 
@@ -198,11 +210,14 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         if (m.State != MachineStates.Ready)
             return new TakeResult(null, m.State != MachineStates.Preparing);
 
-        var othersInRun = state.Machines.Values.Any(x => x.Name != machine && MachineStates.InRun(x.State));
         for (var i = 0; i < state.Pending.Count; i++)
         {
             var w = state.Pending[i];
-            if (w.AvoidMachine == machine && othersInRun)
+            if (!m.CanRun(w.Shard))
+                continue;
+            // Retry elsewhere, but only wait for machines that can run this shard at all.
+            if (w.AvoidMachine == machine
+                && state.Machines.Values.Any(x => x.Name != machine && MachineStates.InRun(x.State) && x.CanRun(w.Shard)))
                 continue;
             state.Pending.RemoveAt(i);
             var now = _now();
@@ -351,7 +366,11 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var visible = (int)Math.Min(state.Events.Count, upTo ?? long.MaxValue);
         var start = (int)Math.Clamp(seq, 0, visible);
         var page = state.Events.Skip(start).Take(Math.Min(max, visible - start)).ToArray();
+        var inRun = state.Machines.Values.Where(m => MachineStates.InRun(m.State)).ToList();
+        var unplaceable = state.Pending.Where(w => !inRun.Any(m => m.CanRun(w.Shard))).ToList();
+        var missing = unplaceable.SelectMany(w => w.Shard.Requires ?? []).Where(t => inRun.All(m => m.Missing.Contains(t)))
+            .Distinct(StringComparer.Ordinal).ToArray();
         return new EventPage(page, Done && visible == state.Events.Count && start + page.Length >= visible,
-            state.Pending.Count, state.Leases.Count, MachinesInRun);
+            state.Pending.Count, state.Leases.Count, MachinesInRun, unplaceable.Count, missing.Length == 0 ? null : missing);
     }
 }

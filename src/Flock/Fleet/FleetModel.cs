@@ -10,9 +10,10 @@ public static class FleetProtocol
     /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
 #if FLEET_PROTOCOL_NEXT
     // Only for the sandbox's version-skew scenario: dotnet publish -p:FleetProtocolNext=true.
-    public const int Version = 2;
+    public const int Version = 3;
 #else
-    public const int Version = 1;
+    // 2: shards carry required tools; Join reports what a machine lacks.
+    public const int Version = 2;
 #endif
 
     /// <summary>The flock build, as reported by agents and clients.</summary>
@@ -44,7 +45,9 @@ public sealed record MachineStatus(
     string? Dotnet,
     WarmEnvInfo[] Environments,
     string[] Runs,
-    DateTimeOffset At);
+    DateTimeOffset At,
+    string[]? Tools = null,
+    string[]? MissingTools = null);
 
 /// <summary>A machine as the fleet sees it: its last status and whether its silo is still a cluster member.</summary>
 [GenerateSerializer, Immutable]
@@ -52,11 +55,11 @@ public sealed record MachineView(MachineStatus Status, bool Online);
 
 /// <summary>One shard of the plan, as the run grain keeps it.</summary>
 [GenerateSerializer, Immutable]
-public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds)
+public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds, string[]? Requires = null)
 {
-    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds);
+    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds, Requires);
 
-    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds);
+    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires?.ToArray());
 }
 
 /// <summary>Everything an agent needs to take part in a run. Sent once by the client to <see cref="IRunGrain.Start"/>.</summary>
@@ -154,7 +157,9 @@ public sealed record FleetEvent(
 
 /// <summary>A page of a run's events plus where the run stands.</summary>
 [GenerateSerializer, Immutable]
-public sealed record EventPage(FleetEvent[] Events, bool Done, int Pending, int Running, int MachinesInRun);
+/// <param name="Unplaceable">Queued shards that no machine now in the run can take (it lacks a required tool).</param>
+public sealed record EventPage(FleetEvent[] Events, bool Done, int Pending, int Running, int MachinesInRun, int Unplaceable = 0,
+    string[]? MissingTools = null);
 
 [GenerateSerializer, Immutable]
 public sealed record JoinResult(bool Accepted, string? Reason);

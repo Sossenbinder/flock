@@ -16,7 +16,12 @@ public sealed record EnvironmentSpec(string AppHost, int ReadyTimeoutSeconds = E
 }
 
 /// <summary>One shard. <see cref="Filter"/> is opaque and passed to <c>dotnet test --filter</c> unchanged.</summary>
-public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds)
+/// <param name="Requires">
+/// Tools a machine needs to run this shard (the plan's <c>requires</c> plus the shard's own): a command name looked
+/// up on <c>PATH</c> (<c>ffmpeg</c>), or a path or glob (<c>~/.cache/ms-playwright/chromium-*</c>). Fleet mode never hands
+/// the shard to a machine that lacks one; SSH mode ignores it.
+/// </param>
+public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds, IReadOnlyList<string>? Requires = null)
 {
     /// <summary>The csproj file name without extension; keys class-timings.json.</summary>
     public string ProjectStem => Path.GetFileNameWithoutExtension(Project.Split('/')[^1]);
@@ -45,6 +50,7 @@ public static partial class PlanParser
         public string? Runsettings { get; set; }
         public List<RawShard?>? Shards { get; set; }
         public RawEnvironment? Environment { get; set; }
+        public List<string?>? Requires { get; set; }
     }
 
     private sealed class RawEnvironment
@@ -59,6 +65,7 @@ public static partial class PlanParser
         public string? Project { get; set; }
         public string? Filter { get; set; }
         public double? EstimatedSeconds { get; set; }
+        public List<string?>? Requires { get; set; }
     }
 
     public static TestPlan Load(string path)
@@ -109,10 +116,23 @@ public static partial class PlanParser
             var estimate = s.EstimatedSeconds;
             if (estimate is { } e && (double.IsNaN(e) || double.IsInfinity(e) || e < 0))
                 throw new PlanException($"{where}.estimatedSeconds must be a non-negative number or null");
-            shards.Add(new Shard(s.Id, s.Project, string.IsNullOrEmpty(s.Filter) ? null : s.Filter, estimate));
+            var requires = ParseRequires(raw.Requires, "plan.requires").Concat(ParseRequires(s.Requires, $"{where}.requires"))
+                .Distinct(StringComparer.Ordinal).ToList();
+            shards.Add(new Shard(s.Id, s.Project, string.IsNullOrEmpty(s.Filter) ? null : s.Filter, estimate,
+                requires.Count == 0 ? null : requires));
         }
 
         return new TestPlan(raw.RepoName, raw.Runsettings, shards, ParseEnvironment(raw.Environment));
+    }
+
+    private static IEnumerable<string> ParseRequires(List<string?>? values, string what)
+    {
+        foreach (var v in values ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(v) || v.Contains('\n') || v.Contains('\0'))
+                throw new PlanException($"{what} entries must be non-empty command names or paths");
+            yield return v.Trim();
+        }
     }
 
     private static EnvironmentSpec? ParseEnvironment(RawEnvironment? env)

@@ -294,6 +294,32 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void A_machine_without_a_required_tool_never_gets_the_shard_and_retries_do_not_wait_for_it()
+    {
+        var q = NewQueue(shards:
+        [
+            new Shard("video", "T.csproj", null, 10, ["ffmpeg"]),
+            new Shard("plain", "T.csproj", null, 1),
+        ]);
+        Assert.True(q.Join("bare", "s1", 1, "0.1.0", FleetProtocol.Version, ["ffmpeg"]).Accepted);
+        q.Prepared("bare", "s1");
+        Assert.Equal("plain", Take(q, "bare", "s1").Shard.Id);
+        Assert.Null(q.Take("bare", "s1", 1).Lease);
+        var stuck = q.EventsSince(0);
+        Assert.Equal(1, stuck.Unplaceable);
+        Assert.Equal(["ffmpeg"], stuck.MissingTools!);
+
+        Ready(q, "full", "s2");
+        Assert.Equal(0, q.EventsSince(0).Unplaceable);
+        var video = Take(q, "full", "s2");
+        Assert.Equal("video", video.Shard.Id);
+        // Its retry may go back to "full": the only other machine cannot run it.
+        q.Complete(video.LeaseId, Failed("T.Video"));
+        Assert.Equal(2, Take(q, "full", "s2").Attempt);
+        Assert.Contains(RawEvents(q), e => e.Type == EventTypes.HostJoined && e.Host == "bare" && e.Reason!.Contains("lacks ffmpeg"));
+    }
+
+    [Fact]
     public void Events_page_from_a_sequence_number_and_report_done_at_the_end()
     {
         var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);

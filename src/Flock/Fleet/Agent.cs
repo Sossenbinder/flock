@@ -195,6 +195,7 @@ public sealed class AgentWorker(
     private readonly ConcurrentDictionary<string, DateTimeOffset> _skipUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _joined = new(StringComparer.Ordinal);
     private readonly HttpClient _http = CreateHttpClient(tls);
+    private readonly ToolCheck _tools = new();
     private int _busy;
     private volatile bool _drain;
     private bool _docker;
@@ -277,7 +278,9 @@ public sealed class AgentWorker(
 
     private MachineStatus Status(ResourceSample s) => new(
         Name, SiloId, FleetProtocol.FlockVersion, FleetProtocol.Version, s.Cpus, s.CpuLoad, s.MemoryTotalMb, s.MemoryAvailableMb,
-        options.Slots, Volatile.Read(ref _busy), _docker, _dotnet, _envs, _joined.Keys.ToArray(), DateTimeOffset.UtcNow);
+        options.Slots, Volatile.Read(ref _busy), _docker, _dotnet, _envs, _joined.Keys.ToArray(), DateTimeOffset.UtcNow,
+        _tools.Known.Where(t => t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
+        _tools.Known.Where(t => !t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray());
 
     private async Task ProbeToolsAsync(CancellationToken ct)
     {
@@ -316,7 +319,11 @@ public sealed class AgentWorker(
                 Skip(active.RunId, TimeSpan.FromSeconds(5));
                 return;
             }
-            join = await run.Join(Name, SiloId, options.Slots, FleetProtocol.FlockVersion, FleetProtocol.Version);
+            // Which of the plan's required tools this machine lacks: the run never gives it a shard that needs one.
+            string[] missing = [];
+            try { missing = _tools.Missing(PlanParser.Parse(spec.PlanJson).Shards.SelectMany(s => s.Requires ?? [])); }
+            catch (PlanException) { /* the grain parsed it; a plan it accepted parses here too */ }
+            join = await run.Join(Name, SiloId, options.Slots, FleetProtocol.FlockVersion, FleetProtocol.Version, missing);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {

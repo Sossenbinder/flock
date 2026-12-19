@@ -159,7 +159,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         await run.Start(Spec(runId, PlanJson(("a", 10), ("b", 20))));
         Assert.Contains(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetActiveRuns(), r => r.RunId == runId);
 
-        Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version)).Accepted);
+        Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null)).Accepted);
         await run.Prepared("m1", "s1");
         var first = (await run.Take("m1", "s1", 0)).Lease!;
         Assert.Equal("b", first.Shard.Id);
@@ -189,7 +189,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         await Task.Delay(200, TestContext.Current.CancellationToken);
         Assert.False(poll.IsCompleted);
         // While the poll waits, other calls still get through (it interleaves).
-        Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version)).Accepted);
+        Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null)).Accepted);
         var page = await poll.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.Contains(page.Events, e => e.Kind == FleetEventKind.Raw && e.Json!.Contains("hostJoined"));
     }
@@ -205,9 +205,9 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         var runId = NewRunId();
         var run = Grains.GetGrain<IRunGrain>(runId);
         await run.Start(Spec(runId, PlanJson(("a", 10))));
-        await run.Join("m1", deadSilo, 1, "test", FleetProtocol.Version);
+        await run.Join("m1", deadSilo, 1, "test", FleetProtocol.Version, null);
         await run.Prepared("m1", deadSilo);
-        await run.Join("m2", aliveSilo, 1, "test", FleetProtocol.Version);
+        await run.Join("m2", aliveSilo, 1, "test", FleetProtocol.Version, null);
         await run.Prepared("m2", aliveSilo);
         var lease = (await run.Take("m1", deadSilo, 0)).Lease!;
         Assert.Null((await run.Take("m2", aliveSilo, 0)).Lease);
@@ -241,7 +241,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         var runId = NewRunId();
         var run = Grains.GetGrain<IRunGrain>(runId);
         await run.Start(Spec(runId, PlanJson(("a", 1), ("b", 2))));
-        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null);
         await run.Prepared("m1", "s1");
         var lease = (await run.Take("m1", "s1", 0)).Lease!;
         var before = await DrainEvents(run);
@@ -262,7 +262,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         var runId = NewRunId();
         var run = Grains.GetGrain<IRunGrain>(runId);
         await run.Start(Spec(runId, PlanJson(("a", 1), ("b", 2))));
-        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null);
         await run.Prepared("m1", "s1");
         var lease = (await run.Take("m1", "s1", 0)).Lease!;
 
@@ -288,7 +288,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         var runId = NewRunId();
         var run = Grains.GetGrain<IRunGrain>(runId);
         await run.Start(Spec(runId, PlanJson(("a", 1))));
-        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null);
         await run.Prepared("m1", "s1");
         var lease = (await run.Take("m1", "s1", 0)).Lease!;
         var before = (await DrainEvents(run)).Count;
@@ -308,7 +308,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         var runId = NewRunId();
         var run = Grains.GetGrain<IRunGrain>(runId);
         await run.Start(Spec(runId, PlanJson(("a", 1))));
-        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null);
         await run.Prepared("m1", "s1");
 
         // The zombie hands out the lease; the live activation has not seen it.

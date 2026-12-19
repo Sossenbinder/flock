@@ -34,7 +34,7 @@ public interface IRunGrain : IGrainWithStringKey
 {
     Task Start(RunSpec spec);
     Task<RunSpec?> GetSpec();
-    Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol);
+    Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol, string[]? missing);
     Task Prepared(string machine, string silo);
     Task PrepareFailed(string machine, string silo, string error);
 
@@ -206,10 +206,10 @@ public sealed class RunGrain(
 
     public Task<RunSpec?> GetSpec() => Task.FromResult(store.State.Spec);
 
-    public Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol) =>
+    public Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol, string[]? missing) =>
         !Queue.Started
             ? Task.FromResult(new JoinResult(false, "unknown run"))
-            : MutateAsync(q => q.Join(machine, silo, slots, version, protocol));
+            : MutateAsync(q => q.Join(machine, silo, slots, version, protocol, missing));
 
     public Task Prepared(string machine, string silo) => MutateAsync(q =>
     {

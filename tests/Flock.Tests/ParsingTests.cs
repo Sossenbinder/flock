@@ -19,6 +19,20 @@ public sealed class PlanParserTests
     }
 
     [Fact]
+    public void Merges_the_plans_required_tools_into_each_shards_own()
+    {
+        var plan = PlanParser.Parse("""
+            { "repoName": "R", "requires": ["ffmpeg"],
+              "shards": [ { "id": "a", "project": "A.csproj", "requires": ["~/.cache/ms-playwright/chromium-*", "ffmpeg"] },
+                          { "id": "b", "project": "B.csproj" } ] }
+            """);
+        Assert.Equal(["ffmpeg", "~/.cache/ms-playwright/chromium-*"], plan.Shards[0].Requires!);
+        Assert.Equal(["ffmpeg"], plan.Shards[1].Requires!);
+        Assert.Null(PlanParser.Parse("""{ "repoName": "R", "shards": [ { "id": "a", "project": "A.csproj" } ] }""").Shards[0].Requires);
+        Assert.Throws<PlanException>(() => PlanParser.Parse("""{ "repoName": "R", "requires": [""], "shards": [ { "id": "a", "project": "A.csproj" } ] }"""));
+    }
+
+    [Fact]
     public void Keeps_the_filter_verbatim_and_allows_missing_optional_fields()
     {
         const string filter = "Category!=FlakyIntegrationTest&(FullyQualifiedName=Ns.A.One|FullyQualifiedName=Ns.A.Two(x: \"'$`\\\"))";

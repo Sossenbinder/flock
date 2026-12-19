@@ -65,6 +65,7 @@ public static class FleetRun
         var lastMachines = Stopwatch.StartNew();
         var cancelSent = false;
         string? lastError = null;
+        string[]? lastMissing = null;
         var errorSince = (Stopwatch?)null;
         while (true)
         {
@@ -113,7 +114,15 @@ public static class FleetRun
 
             if (page.Done)
                 break;
-            if (page.MachinesInRun > 0 || page.Running > 0)
+            // Machines are in the run but none can take what is left (a required tool is missing everywhere): that
+            // counts as no agent, so the run ends after the agent wait unless a machine that has the tool joins.
+            var stuck = page.Running == 0 && page.Pending > 0 && page.Unplaceable == page.Pending;
+            if (stuck && page.MissingTools is { Length: > 0 } tools && !(lastMissing ?? []).SequenceEqual(tools))
+            {
+                log($"warning: no machine in the run has {string.Join(", ", tools)}; {page.Pending} shard(s) wait for one");
+                lastMissing = tools;
+            }
+            if ((page.MachinesInRun > 0 || page.Running > 0) && !stuck)
                 noAgentSince.Restart();
             else if (!cancelSent)
             {
@@ -126,7 +135,9 @@ public static class FleetRun
                 if (noAgentSince.Elapsed > wait)
                 {
                     cancelSent = true;
-                    var why = inRun.Count == 0 ? $"no agent joined within {wait.TotalSeconds:0} s" : $"no agent left in the run for {wait.TotalSeconds:0} s";
+                    var why = inRun.Count == 0 ? $"no agent joined within {wait.TotalSeconds:0} s"
+                        : lastMissing is { Length: > 0 } ? $"no machine in the run has {string.Join(", ", lastMissing)}"
+                        : $"no agent left in the run for {wait.TotalSeconds:0} s";
                     log($"flock: {why}; giving up");
                     try { await grain.Cancel(why); } catch { /* reported below */ }
                 }
@@ -287,6 +298,7 @@ public static class FleetRun
                 {
                     Type = EventTypes.MachineStatus, Host = s.Name, Cpus = s.Cpus, CpuLoad = s.CpuLoad, MemoryTotalMb = s.MemoryTotalMb,
                     MemoryAvailableMb = s.MemoryAvailableMb, Slots = s.Slots, BusySlots = s.BusySlots, Version = s.Version, Online = m.Online,
+                    Tools = s.Tools is { Length: > 0 } t ? t : null, MissingTools = s.MissingTools is { Length: > 0 } mt ? mt : null,
                 });
             }
         }

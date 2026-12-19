@@ -105,7 +105,13 @@ var drainOffOption = new Option<bool>("--off") { Description = "Take shards agai
 var fleetDrain = new Command("drain", "Let a machine finish its shards and take no new ones") { drainMachineArg, drainOffOption };
 fleetDrain.SetAction((parse, ct) => Flock.Fleet.FleetCommand.DrainAsync(parse.GetValue(fleetFileOption), parse.GetValue(drainMachineArg)!,
     parse.GetValue(drainOffOption), Console.Out, Console.Error, ct));
-var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)") { fleetInit, fleetCert, fleetStatus, fleetDrain };
+var installStartOption = new Option<bool>("--start") { Description = "Also enable and start it (systemctl --user enable --now)" };
+var installPrintOption = new Option<bool>("--print") { Description = "Only print the unit" };
+var fleetInstallAgent = new Command("install-agent",
+    "Install flock agent as a systemd user unit (~/.config/systemd/user/flock-agent.service); no root needed") { installStartOption, installPrintOption };
+fleetInstallAgent.SetAction((parse, ct) => Flock.Fleet.FleetCommand.InstallAgentAsync(parse.GetValue(fleetFileOption),
+    parse.GetValue(installStartOption), parse.GetValue(installPrintOption), Console.Out, Console.Error, ct));
+var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)") { fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent };
 
 var root = new RootCommand("flock: run a test shard plan across your own machines over SSH or an Orleans fleet")
 {

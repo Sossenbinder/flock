@@ -108,6 +108,10 @@ public sealed record RunEvent
     public string? Version { get; init; }
     public bool? Online { get; init; }
     public long? Bytes { get; init; }
+
+    // machineStatus: required tools this machine was checked for (docs/plan-schema.md, requires)
+    public IReadOnlyList<string>? Tools { get; init; }
+    public IReadOnlyList<string>? MissingTools { get; init; }
 }
 
 /// <summary>meta.json next to events.jsonl: what the run list needs without reading every event.</summary>
