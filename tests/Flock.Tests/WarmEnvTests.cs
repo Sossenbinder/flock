@@ -44,7 +44,7 @@ public sealed class EnvKeyTests
         return repo;
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Key_is_16_hex_chars_and_stable_across_snapshots_of_the_same_content()
     {
         using var repo = await NewRepoAsync();
@@ -56,7 +56,7 @@ public sealed class EnvKeyTests
         Assert.Equal(first, second);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Changes_outside_the_AppHost_and_its_build_files_keep_the_key()
     {
         using var repo = await NewRepoAsync();
@@ -88,7 +88,7 @@ public sealed class EnvKeyTests
         Assert.NotEqual(before, after);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Removing_a_build_file_changes_the_key()
     {
         using var repo = await NewRepoAsync();
@@ -100,7 +100,7 @@ public sealed class EnvKeyTests
         Assert.NotEqual(with, await repo.KeyAsync());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task AppHost_at_the_repo_root_is_keyed_on_the_whole_tree()
     {
         using var repo = await NewRepoAsync();
@@ -112,7 +112,7 @@ public sealed class EnvKeyTests
         Assert.NotEqual(before, await repo.KeyAsync("AppHost.csproj"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task AppHost_missing_from_the_snapshot_is_a_plan_error()
     {
         using var repo = await NewRepoAsync();
@@ -174,7 +174,7 @@ public sealed class EnvReadyWaitTests
 
     private static EnvProbe Alive(string? json = null, string? log = null) => new(true, 42, 1, json, log);
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Waits_until_the_file_says_ready()
     {
         var calls = 0;
@@ -186,7 +186,7 @@ public sealed class EnvReadyWaitTests
         Assert.Equal("1", env.Variables["A"]);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Times_out_with_the_end_of_the_AppHost_log()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -199,7 +199,7 @@ public sealed class EnvReadyWaitTests
         Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(5));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Fails_at_once_when_the_AppHost_exits()
     {
         var ex = await Assert.ThrowsAsync<EnvStartException>(() =>
@@ -210,7 +210,7 @@ public sealed class EnvReadyWaitTests
         Assert.Contains("port 18888 in use", ex.Message);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Ready_file_left_by_an_AppHost_that_then_exited_still_counts()
     {
         // The probe reads env.json and the pid separately; ready wins over a race with a late exit.
@@ -219,7 +219,7 @@ public sealed class EnvReadyWaitTests
         Assert.True(env.Ready);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Unparsable_env_file_fails_at_once()
     {
         var ex = await Assert.ThrowsAsync<EnvStartException>(() =>
@@ -227,7 +227,7 @@ public sealed class EnvReadyWaitTests
         Assert.Contains("must be a string", ex.Message);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancellation_stops_the_wait()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
@@ -460,7 +460,7 @@ public sealed class WarmEnvironmentTests : IDisposable
 
     private List<RunEvent> Events() => EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile)).ToList();
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Warm_AppHost_with_a_ready_file_is_reused_without_building()
     {
         var host = new FakeHost();
@@ -497,7 +497,7 @@ public sealed class WarmEnvironmentTests : IDisposable
             Events().Where(e => IsEnvEvent(e)).Select(e => e.Type));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Changed_AppHost_purges_the_old_environment_and_says_so()
     {
         var host = new FakeHost { Cleanup = new EnvCleanup(["old123"], ["flock-next-postgres", "flock-next-neo4j"], ["pgdata", "neo4jdata"]) };
@@ -517,7 +517,7 @@ public sealed class WarmEnvironmentTests : IDisposable
         Assert.Equal(["lock", "probe", "stop", "build", "start", "probe", "record", "unlock"], host.Calls);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Stale_containers_that_cannot_be_removed_fail_the_environment_instead_of_starting_next_to_them()
     {
         var host = new FakeHost { StopError = new EnvStartException("could not stop the previous AppHost and remove its containers: docker not found; cannot remove container 0f3c") };
@@ -539,7 +539,7 @@ public sealed class WarmEnvironmentTests : IDisposable
         Assert.True(EnvCleanup.Parse("").IsEmpty);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Failed_AppHost_build_falls_back_to_no_environment_with_a_warning_event()
     {
         var host = new FakeHost { BuildError = new EnvStartException("building AppHost/AppHost.csproj failed (exit 1):\nerror CS1002") };
@@ -555,7 +555,7 @@ public sealed class WarmEnvironmentTests : IDisposable
         Assert.Equal("unlock", host.Calls[^1]);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task AppHost_that_never_gets_ready_falls_back_after_the_timeout()
     {
         var host = new FakeHost();
@@ -574,7 +574,7 @@ public sealed class WarmEnvironmentTests : IDisposable
         Assert.Contains("waiting for neo4j", failed.Error);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Lock_held_too_long_by_another_run_falls_back()
     {
         var vars = await Env(new FakeHost { LockTimesOut = true }).PrepareAsync(Ct);
@@ -583,7 +583,7 @@ public sealed class WarmEnvironmentTests : IDisposable
         Assert.Contains("environment lock", Assert.Single(Events(), e => e.Type == EventTypes.EnvFailed).Error);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancellation_is_not_swallowed_by_the_fallback()
     {
         using var cts = new CancellationTokenSource();
@@ -711,7 +711,7 @@ public sealed class RemoteEnvHostTests : IDisposable
     private List<string> EnvEvents() => EventFileReader.ReadAll(Path.Combine(_state.Path, "runs", "run1", StateDir.EventsFile))
         .Where(e => IsEnvEvent(e)).Select(e => e.Type).ToList();
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Starts_reuses_replaces_reports_and_stops_the_AppHost()
     {
         // Start: built into the env dir, started detached with FLOCK_ENV_FILE and the dashboard URL.
@@ -754,7 +754,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvReused, EventTypes.EnvStarting, EventTypes.EnvPurged, EventTypes.EnvReady], EnvEvents());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Dead_AppHost_is_restarted()
     {
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
@@ -774,7 +774,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Contains($"key1 cid{first}", RecordedContainers());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Changed_envKey_stops_the_old_AppHost_and_purges_its_containers_before_starting()
     {
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
@@ -805,7 +805,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Empty(RecordedContainers());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Containers_of_an_envKey_whose_new_AppHost_failed_to_build_are_still_purged_next_time()
     {
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
@@ -822,7 +822,7 @@ public sealed class RemoteEnvHostTests : IDisposable
             EventTypes.EnvStarting, EventTypes.EnvReady], EnvEvents());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Two_repos_keep_their_environments_warm_at_once_on_their_own_ports()
     {
         var r1 = await Env("key1").PrepareAsync(Ct);
@@ -847,7 +847,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Matches($@"local\s+R2\s+key9\s+running\s+yes\s+\d+ s\s+http://[0-9.]+:{p2.Dashboard}\b", status.ToString());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Restarted_AppHost_keeps_its_ports_while_they_are_free()
     {
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
@@ -870,7 +870,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.EndsWith($":{after.Dashboard}", vars!["DASHBOARD"]);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Repo_option_limits_status_and_down_to_one_repo_and_leaves_the_others_warm()
     {
         Assert.NotNull(await Env("key1").PrepareAsync(Ct));
@@ -902,7 +902,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Equal(r2, Pid("key9", "R2"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Repo_option_rejects_names_that_are_not_repo_names()
     {
         var log = new StringWriter();
@@ -918,7 +918,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         await p.WaitForExitAsync(Ct);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task AppHost_that_does_not_build_falls_back()
     {
         var vars = await Env("key1", "AppHost/Broken.AppHost.csproj").PrepareAsync(Ct);
@@ -929,7 +929,7 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Contains("error CS1002", failed.Error);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Status_with_no_environments_says_none()
     {
         var status = new StringWriter();

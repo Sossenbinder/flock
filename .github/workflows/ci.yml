@@ -16,7 +16,9 @@ jobs:
       - name: Build
         run: dotnet build Flock.slnx -c Release
       - name: Test
-        run: dotnet test --solution Flock.slnx -c Release --no-build
+        # Hard limits: 120 s per async test (TestTimeout.cs), 5 min per test assembly, 10 min for the step.
+        timeout-minutes: 10
+        run: dotnet test --solution Flock.slnx -c Release --no-build --timeout 5m
       - name: Build sandbox AppHost
         run: dotnet build sandbox/AppHost -c Release
       - name: Build warm-environment sample

@@ -176,7 +176,7 @@ public sealed class HostSetupLocalTests : IDisposable
         chmod +x "$dir/dotnet"
         """;
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Installs_what_is_missing_into_the_install_dir_once_and_reports_docker()
     {
         var tools = Directory.CreateDirectory(_dir.Combine("tools")).FullName;
@@ -218,7 +218,7 @@ public sealed class HostSetupLocalTests : IDisposable
         Assert.Equal(3, File.ReadAllLines(_dir.Combine("home", "calls")).Length);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_failed_install_fails_the_host()
     {
         var script = _dir.Combine("broken-install.sh");

@@ -39,7 +39,7 @@ public sealed class SchedulerTests
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Runs_longest_estimate_first_with_unknown_estimates_last()
     {
         var host = new FakeHost("a");
@@ -51,7 +51,7 @@ public sealed class SchedulerTests
         Assert.True(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Faster_host_steals_more_work_and_every_shard_runs_once()
     {
         var fast = new FakeHost("fast") { Run = async (_, _, ct) => { await Task.Delay(5, ct); return Pass; } };
@@ -66,7 +66,7 @@ public sealed class SchedulerTests
         Assert.True(fast.Started.Count > slow.Started.Count, $"fast={fast.Started.Count} slow={slow.Started.Count}");
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Respects_slot_count_per_host()
     {
         var running = 0;
@@ -88,7 +88,7 @@ public sealed class SchedulerTests
         Assert.Equal(3, maxRunning);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Failed_shard_is_retried_once_on_a_different_host()
     {
         var a = new FakeHost("a") { Run = (s, _, _) => Task.FromResult(s.Id == "x" ? Fail : Pass) };
@@ -105,7 +105,7 @@ public sealed class SchedulerTests
         Assert.True(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Retry_runs_on_the_same_host_when_it_is_the_only_one()
     {
         var host = new FakeHost("a") { Run = (_, attempt, _) => Task.FromResult(attempt == 1 ? Fail : Pass) };
@@ -117,7 +117,7 @@ public sealed class SchedulerTests
         Assert.True(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Shard_that_fails_twice_is_not_retried_again()
     {
         var a = new FakeHost("a") { Run = (_, _, _) => Task.FromResult(Fail) };
@@ -132,7 +132,7 @@ public sealed class SchedulerTests
         Assert.False(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Host_whose_build_fails_is_dropped_and_others_run_everything()
     {
         var broken = new FakeHost("broken") { Prepare = _ => throw new InvalidOperationException("build failed") };
@@ -153,7 +153,7 @@ public sealed class SchedulerTests
         Assert.Contains(log, l => l.Contains("[broken] dropped: build failed"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Retry_waiting_for_another_host_is_requeued_to_the_failing_host_when_that_host_fails_to_build()
     {
         var a = new FakeHost("a") { Run = (_, attempt, _) => Task.FromResult(attempt == 1 ? Fail : Pass) };
@@ -167,7 +167,7 @@ public sealed class SchedulerTests
         Assert.True(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task When_every_host_fails_to_prepare_nothing_runs_and_the_run_fails()
     {
         var a = new FakeHost("a") { Prepare = _ => throw new InvalidOperationException("x") };
@@ -181,7 +181,7 @@ public sealed class SchedulerTests
         Assert.False(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Timed_out_shard_is_killed_and_retried()
     {
         var host = new FakeHost("a")
@@ -203,7 +203,7 @@ public sealed class SchedulerTests
         Assert.True(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancellation_stops_running_shards_starts_no_new_ones_and_does_not_retry()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -236,7 +236,7 @@ public sealed class SchedulerTests
         Assert.False(result.AllPassed(shards));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancellation_during_prepare_runs_nothing()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -264,7 +264,7 @@ public sealed class SchedulerTests
         public void HostDropped(string host, string reason) => Calls.Enqueue($"dropped {host}: {reason}");
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Observer_sees_queue_start_finish_and_retry_in_order()
     {
         var a = new FakeHost("a") { Run = (s, attempt, _) => Task.FromResult(attempt == 1 && s.Id == "flaky" ? Fail : Pass) };
@@ -282,7 +282,7 @@ public sealed class SchedulerTests
         Assert.True(calls.IndexOf("prepared a") < calls.IndexOf("started flaky#1 a/0"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Observer_gets_the_slot_each_shard_ran_in()
     {
         var host = new FakeHost("a", slots: 2) { Run = async (_, _, ct) => { await Task.Delay(40, ct); return Pass; } };
@@ -294,7 +294,7 @@ public sealed class SchedulerTests
         Assert.Equal(["0", "1"], slots);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Shard_lost_with_its_host_moves_to_another_host_without_using_up_its_retry()
     {
         var lost = new FakeHost("b") { Run = (_, _, _) => throw new HostLostException("lost the connection to b") };
@@ -316,7 +316,7 @@ public sealed class SchedulerTests
         Assert.Contains("finished x#1 HostLost retry", observer.Calls);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Lost_host_gets_no_new_work_and_reports_the_loss_once()
     {
         var lost = new FakeHost("b", slots: 2)
@@ -336,7 +336,7 @@ public sealed class SchedulerTests
         Assert.Equal("connection reset", Assert.Single(result.Hosts, h => h.Name == "b").Error);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task When_every_host_is_lost_the_shards_are_not_run_and_the_run_ends()
     {
         var only = new FakeHost("a") { Run = (_, _, _) => throw new HostLostException("gone") };
@@ -347,7 +347,7 @@ public sealed class SchedulerTests
         Assert.Equal(["x", "y"], result.NotRun.Select(s => s.Id).Order());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Executor_exception_counts_as_a_failed_attempt()
     {
         var a = new FakeHost("a") { Run = (_, attempt, _) => attempt == 1 ? throw new IOException("ssh died") : Task.FromResult(Pass) };

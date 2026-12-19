@@ -104,20 +104,23 @@ public sealed class ResourceMonitorTests : IDisposable
         File.WriteAllText(Path.Combine(cg, "memory.stat"), $"anon 1\ninactive_file {512L * 1024 * 1024}\n");
         File.WriteAllText(Path.Combine(cg, "cpu.stat"), "usage_usec 1000000\n");
 
-        var m = new ResourceMonitor(cg, _dir.Combine("self"));
+        // A fake clock: the load is exact, however busy the machine running the test is.
+        var clock = 0.0;
+        var m = new ResourceMonitor(cg, _dir.Combine("self"), () => clock);
         var first = m.Sample();
+        var cpus = Math.Min(1.5, Environment.ProcessorCount);
         Assert.Equal("cgroup", first.Source);
-        Assert.Equal(Math.Min(1.5, Environment.ProcessorCount), first.Cpus);
+        Assert.Equal(cpus, first.Cpus);
         Assert.Equal(2048, first.MemoryTotalMb);
         Assert.True(first.MemoryAvailableMb <= 1024);
 
-        // 1.5 CPUs fully busy for ~200 ms.
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        Thread.Sleep(200);
-        var usec = 1_000_000 + (long)(sw.Elapsed.TotalMilliseconds * 1000 * Math.Min(1.5, Environment.ProcessorCount));
-        File.WriteAllText(Path.Combine(cg, "cpu.stat"), $"usage_usec {usec}\n");
-        var second = m.Sample();
-        Assert.InRange(second.CpuLoad, 0.8, 1.0);
+        // Every allowed CPU busy for 200 ms, then half of them for the next 200 ms.
+        clock += 200_000;
+        File.WriteAllText(Path.Combine(cg, "cpu.stat"), $"usage_usec {1_000_000 + (long)(200_000 * cpus)}\n");
+        Assert.Equal(1.0, m.Sample().CpuLoad, 3);
+        clock += 200_000;
+        File.WriteAllText(Path.Combine(cg, "cpu.stat"), $"usage_usec {1_000_000 + (long)(300_000 * cpus)}\n");
+        Assert.Equal(0.75, m.Sample().CpuLoad, 3); // smoothed: (1.0 + 0.5) / 2
 
         Assert.Null(m.OomKills());
         File.WriteAllText(Path.Combine(cg, "memory.events"), "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\n");
@@ -191,7 +194,7 @@ public sealed class CodeTransferTests : IAsyncLifetime
         return (r.ExitCode, r.StandardError);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task An_agent_fetches_the_unreferenced_snapshot_and_the_second_run_sends_only_the_delta()
     {
         var repo = _dir.Combine("repo");
@@ -228,7 +231,7 @@ public sealed class CodeTransferTests : IAsyncLifetime
         Assert.True(_sent[1].Bytes < 5_000, $"second fetch sent {_sent[1].Bytes} bytes");
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Without_a_fleet_certificate_nothing_is_served()
     {
         var repo = _dir.Combine("repo2");
@@ -255,7 +258,7 @@ public sealed class CodeTransferTests : IAsyncLifetime
             http.GetAsync($"https://127.0.0.1:{_port}/git/run3/info/refs?service=git-upload-pack", TestContext.Current.CancellationToken));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Results_are_accepted_only_for_the_callers_own_machine_and_receive_pack_is_refused()
     {
         _server.Serve(new ServedRun("run4", _dir.Path, _dir.Combine("results4")));

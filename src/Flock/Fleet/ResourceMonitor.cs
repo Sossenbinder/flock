@@ -20,14 +20,20 @@ public sealed class ResourceMonitor
     private readonly string _cgroup;
     private readonly bool _useCgroup;
     private long _lastUsageUsec = -1;
-    private long _lastWallTicks;
+    private double _lastWallUsec;
     private (long Busy, long Total) _lastProc = (-1, -1);
     private double _smoothed = -1;
     private readonly object _gate = new();
 
-    public ResourceMonitor(string cgroupRoot = "/sys/fs/cgroup", string? procSelfCgroup = "/proc/self/cgroup")
+    private readonly Func<double> _wallMicroseconds;
+
+    /// <param name="wallMicroseconds">Monotonic clock in microseconds (tests pass their own).</param>
+    public ResourceMonitor(string cgroupRoot = "/sys/fs/cgroup", string? procSelfCgroup = "/proc/self/cgroup",
+        Func<double>? wallMicroseconds = null)
     {
         _cgroup = cgroupRoot;
+        _wallMicroseconds = wallMicroseconds
+            ?? (() => System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000.0 / System.Diagnostics.Stopwatch.Frequency);
         var self = procSelfCgroup is not null && File.Exists(procSelfCgroup) ? File.ReadAllText(procSelfCgroup).Trim() : "";
         var forced = Environment.GetEnvironmentVariable("FLOCK_AGENT_RESOURCES");
         _useCgroup = forced switch
@@ -97,16 +103,16 @@ public sealed class ResourceMonitor
         foreach (var line in File.ReadLines(Path.Combine(_cgroup, "cpu.stat")))
             if (line.StartsWith("usage_usec ", StringComparison.Ordinal))
                 usage = long.Parse(line.AsSpan(11), CultureInfo.InvariantCulture);
-        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var now = _wallMicroseconds();
         double load = -1;
         if (_lastUsageUsec >= 0 && usage >= _lastUsageUsec)
         {
-            var wallUsec = (now - _lastWallTicks) * 1_000_000.0 / System.Diagnostics.Stopwatch.Frequency;
+            var wallUsec = now - _lastWallUsec;
             if (wallUsec > 0)
                 load = (usage - _lastUsageUsec) / (wallUsec * cpus);
         }
         _lastUsageUsec = usage;
-        _lastWallTicks = now;
+        _lastWallUsec = now;
         return (cpus, load);
     }
 

@@ -151,7 +151,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         }
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_run_goes_from_start_to_collect_through_the_grains()
     {
         var runId = NewRunId();
@@ -177,7 +177,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.DoesNotContain(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetActiveRuns(), r => r.RunId == runId);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task The_long_poll_returns_as_soon_as_something_happens()
     {
         var runId = NewRunId();
@@ -194,7 +194,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.Contains(page.Events, e => e.Kind == FleetEventKind.Raw && e.Json!.Contains("hostJoined"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task The_attempts_of_a_silo_that_stops_go_to_another_machine()
     {
         // The "agent" m1 is the third silo: when it stops, Orleans marks it dead and the run grain (wherever it
@@ -235,7 +235,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         await fixture.Cluster.StartAdditionalSiloAsync();
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Run_state_survives_the_grain_being_deactivated()
     {
         var runId = NewRunId();
@@ -256,7 +256,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.True(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_write_by_another_activation_is_reloaded_and_the_operation_applied_once()
     {
         var runId = NewRunId();
@@ -282,7 +282,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.Equal("a", (await run.Take("m1", "s1", 0)).Lease!.Shard.Id);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_failed_write_leaves_nothing_half_done_and_the_retry_applies()
     {
         var runId = NewRunId();
@@ -302,7 +302,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.True((await run.GetEvents(0, TimeSpan.Zero)).Done);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_lease_granted_by_another_activation_is_renewed_not_refused()
     {
         var runId = NewRunId();
@@ -323,7 +323,7 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.True(await run.Complete(granted.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Machines_report_to_the_fleet_and_can_be_drained()
     {
         var machine = Grains.GetGrain<IMachineGrain>("m-status");

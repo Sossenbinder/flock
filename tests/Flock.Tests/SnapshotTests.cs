@@ -18,7 +18,7 @@ public sealed class SnapshotTests
         return tmp;
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Snapshot_contains_tracked_changes_and_untracked_files_but_not_ignored_ones()
     {
         using var repo = await NewRepoAsync();
@@ -48,7 +48,7 @@ public sealed class SnapshotTests
         Assert.Equal("v2 (unstaged)", await Git(repo.Path, "show", $"{snapshot.Commit}:tracked.txt"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Snapshot_does_not_touch_the_users_index_head_refs_or_stash()
     {
         using var repo = await NewRepoAsync();
@@ -83,7 +83,7 @@ public sealed class SnapshotTests
         Assert.Equal("new", await Git(repo.Path, "show", $"{snapshot.Commit}:new.txt"));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Snapshot_works_from_a_linked_worktree_and_in_a_repo_without_commits()
     {
         using var empty = await NewRepoAsync();

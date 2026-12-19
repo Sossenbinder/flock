@@ -9,7 +9,9 @@
     <IsPackable>false</IsPackable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- Orleans grain calls take no CancellationToken; the analyzer cannot tell. -->
-    <NoWarn>$(NoWarn);xUnit1051</NoWarn>
+    <!-- xUnit1069: every async test has a hard Timeout (TestTimeout.cs); xUnit fails a test at its timeout whether or
+         not it observes the token. -->
+    <NoWarn>$(NoWarn);xUnit1051;xUnit1069</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="4.0.3" />

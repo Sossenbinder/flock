@@ -47,7 +47,7 @@ public sealed class UiServerTests : IAsyncLifetime
         _state.Dispose();
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Runs_endpoint_lists_the_active_run_and_recent_ones()
     {
         using var doc = JsonDocument.Parse(await _http.GetStringAsync("/api/runs", Ct));
@@ -62,7 +62,7 @@ public sealed class UiServerTests : IAsyncLifetime
         Assert.Equal(["20261208-200000-aaaaaa"], recent.EnumerateArray().Select(r => r.GetProperty("runId").GetString()));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Run_endpoint_returns_the_events_so_far()
     {
         using var doc = JsonDocument.Parse(await _http.GetStringAsync($"/api/runs/{RunId}", Ct));
@@ -74,7 +74,7 @@ public sealed class UiServerTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await _http.GetAsync("/api/runs/..%2F..%2Fetc", Ct)).StatusCode);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Stream_replays_events_then_tails_new_lines_and_ends_with_the_run()
     {
         using var response = await _http.GetAsync($"/api/runs/{RunId}/stream", HttpCompletionOption.ResponseHeadersRead, Ct);
@@ -105,7 +105,7 @@ public sealed class UiServerTests : IAsyncLifetime
         Assert.Null(await sse.NextOrNullAsync(Ct)); // server closed the stream
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Stream_resumes_after_last_event_id()
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/runs/{RunId}/stream");
@@ -117,7 +117,7 @@ public sealed class UiServerTests : IAsyncLifetime
         Assert.Equal(("3", "shardQueued"), (first.Id, Type(first.Data)));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Failures_endpoint_returns_failed_tests_with_message_and_stack()
     {
         var trx = _state.Combine("s2.trx");
@@ -133,7 +133,7 @@ public sealed class UiServerTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await _http.GetAsync($"/api/runs/{RunId}/shards/s1/failures", Ct)).StatusCode);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Serves_the_page_for_run_urls_and_refuses_foreign_host_headers()
     {
         var page = await _http.GetAsync($"/runs/{RunId}", Ct);

@@ -180,7 +180,7 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         }
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Retry_runs_only_the_failed_tests_and_the_summary_marks_the_ones_that_passed_as_flaky()
     {
         var host = new FakeHost((_, attempt, name) => attempt == 1
@@ -218,7 +218,7 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.Equal(5 + 3 + 1, timings.Projects["Cloud"]["Ns.A"]);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Shard_passes_when_the_partial_retry_passes()
     {
         var host = new FakeHost((_, attempt, name) => attempt == 1
@@ -233,7 +233,7 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.True(summary.Success);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Partial_retry_that_exits_0_without_running_its_tests_fails()
     {
         // A filter that matches nothing makes dotnet test exit 0 with an empty TRX.
@@ -250,7 +250,7 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.Equal(["Ns.A.Flaky"], summary.FailedTests.Select(t => t.Name));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Timeout_and_crash_retry_the_whole_shard()
     {
         var crashed = new FakeHost((_, attempt, name) => attempt == 1
@@ -287,7 +287,7 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         }
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Option_off_retries_the_whole_shard()
     {
         var host = new FakeHost((_, attempt, name) =>
@@ -298,7 +298,7 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.Equal([(1, Cloud.Filter), (2, Cloud.Filter)], host.Runs);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Partial_retry_lost_with_its_host_runs_the_same_tests_elsewhere()
     {
         // "local" fails the first attempt; "b" (it joins later) takes the partial retry and loses its connection; the

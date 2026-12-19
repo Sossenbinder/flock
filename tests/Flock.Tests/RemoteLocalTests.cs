@@ -24,7 +24,7 @@ public sealed class RemoteLocalTests : IDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Job_arguments_and_files_arrive_verbatim()
     {
         string[] args = ["plain", "with space", "quote'single", "quote\"double", "$HOME `id` $(id)", "new\nline", "*", "", "-n"];
@@ -41,7 +41,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.False(File.Exists(_home.Combine("runs", "run1", "argjob.pid")));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Job_environment_arrives_verbatim_and_tokens_are_replaced()
     {
         var env = new Dictionary<string, string>
@@ -60,7 +60,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.Equal([env["ConnectionStrings__postgres"], "fabc123a1", "line1\nline2", _home.Combine("x")], received);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Failed_job_reports_exit_code_and_log_tail()
     {
         var result = await _remote.RunJobAsync("run1", "failjob", "work", ["bash", "-c", "echo building; echo 'error CS1002' >&2; exit 3"], null, Ct);
@@ -70,7 +70,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.Contains("building", await File.ReadAllTextAsync(_home.Combine("runs", "run1", "failjob.log"), Ct));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancelling_a_job_kills_its_whole_process_group()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -84,7 +84,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.False(await GroupAliveAsync(pgid));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Job_that_ignores_SIGTERM_is_killed_with_SIGKILL()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -99,7 +99,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.InRange(sw.Elapsed, TimeSpan.FromSeconds(9), TimeSpan.FromSeconds(30));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Job_is_killed_when_its_supervisor_dies_before_cancellation_is_seen()
     {
         // Ctrl-C reaches the local bash/ssh at the same moment as our token, or an SSH connection drops: the
@@ -116,7 +116,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.False(await GroupAliveAsync(pgid));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Kill_before_start_prevents_the_job_from_starting()
     {
         Assert.True(await _remote.KillJobAsync("run1", "late"));
@@ -127,7 +127,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.False(File.Exists(_home.Combine("work", "started")));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Worktree_locks_are_exclusive_and_released_on_dispose()
     {
         var first = await _remote.AcquireWorktreeAsync("Repo", 2, Ct);
@@ -154,7 +154,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.True(await CanLockAsync(_home.Combine("Repo", "wt-1.lock")));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Locks_use_util_linux_flock_even_when_another_flock_comes_first_on_PATH()
     {
         // flock installed as a .NET global tool lands in a directory that is often first on PATH. Simulate that with
@@ -178,7 +178,7 @@ public sealed class RemoteLocalTests : IDisposable
         await first.DisposeAsync();
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Lock_is_released_when_the_holder_process_dies()
     {
         var lease = await _remote.AcquireWorktreeAsync("Repo", 1, Ct);
@@ -195,7 +195,7 @@ public sealed class RemoteLocalTests : IDisposable
         await lease.DisposeAsync();
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Mirror_push_checkout_and_ref_cleanup()
     {
         using var repo = new TempDir();
@@ -229,7 +229,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.Equal("", await Git.RunAsync(mirror, ["for-each-ref", "refs/flock"], Ct));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Probe_reports_load_and_cpus()
     {
         var load = await _remote.ProbeAsync(Ct);
@@ -238,7 +238,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.Equal(Environment.ProcessorCount, load.Cpus);
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Configured_dotnet_directory_goes_first_on_PATH_with_DOTNET_ROOT()
     {
         using var fake = new TempDir();
@@ -252,7 +252,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.Equal($"fake-dotnet\n{fake.Path}", r.StdOut.Trim());
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Unreachable_ssh_host_reports_a_lost_host_not_a_failed_job()
     {
         // Port 9 (discard) on loopback is closed here: ssh fails to connect and exits 255.
@@ -266,7 +266,7 @@ public sealed class RemoteLocalTests : IDisposable
         await remote.DrainBackgroundAsync().WaitAsync(TimeSpan.FromSeconds(60), Ct); // the background kill gives up
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Local_job_exiting_255_is_an_ordinary_failure()
     {
         var result = await _remote.RunJobAsync("run1", "rc255", "work", ["bash", "-c", "exit 255"], null, Ct);
