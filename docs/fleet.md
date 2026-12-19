@@ -222,6 +222,42 @@ Times are seconds from the run's start. Every run passed.
 | Version and certificate mismatch | A `rogue` agent with a certificate from another CA, and `agent-p2` (fleet protocol 2) | rogue: `AuthenticationFailure` at Redis, never in the membership; keeps retrying with backoff. agent-p2 formed `sandbox-p2` in the same Redis; `fleet status` (protocol 1) shows 3 of 3 machines; the run used only protocol-1 agents |
 | TLS on every port | `openssl s_client` with no certificate, a foreign one, and a fleet one against Redis, a silo, a gateway and the client's git/results port | Only the fleet certificate accepted, on all four ports |
 
+## NEXT on the simulated cluster
+
+The real NEXT tests on the sandbox, to see what it takes. Nothing was committed in NEXT. The trial used a local
+clone (`sandbox/fleet/.state/client/work/next`, branch `next-plan-only` at `1e78a2921`) with one uncommitted
+change: its test AppHost (`src/tests/Leagues.Tests.AppHost`) adds `FLOCK_AGENT` to its container names and offsets
+its two fixed host ports per agent. Without that, the agents sharing this machine's Docker daemon would have adopted
+the owner's own warm `flock-next-postgres` and `flock-next-neo4j`, which were running here. The plan came from
+NEXT's own `test-projects.py --plan-only --environment …`. Agents: agent-1 (4 CPUs) and agent-2 (2 CPUs).
+
+What it took:
+
+- **.NET 11.** NEXT targets `net11.0`; the image has SDK 10. `FLEET_DOTNET=~/.dotnet` mounts the host's 11.0.101 SDK
+  into the agents and sets `dotnet` in their `fleet.json` (on real machines: `flock hosts setup` or `dotnet` in
+  `fleet.json`). Generating the plan needs a restored solution (`IsTestProject` is empty before restore) and, for
+  `--shard-project`, a Release build.
+- **Machine prerequisites.** Run 1 had 31 failures, all video tests: `ffmpeg` missing (26) and Playwright's Chromium
+  missing. The sandbox image now has ffmpeg and Chromium's libraries, and `FLEET_PLAYWRIGHT` shares the host's
+  browser cache. flock does not know about such tools; `machineStatus` could report them and plans could require
+  them (not built).
+- **Memory.** With video encoding, Cloud.Tests needs more than 6 GB. In run 2 the kernel's out-of-memory killer hit
+  processes inside both agents (4 and 6 GB limits; `VBCSCompiler` among them), and xUnit reported a
+  `TestPipelineException`. The agent now says so in the attempt's output when the OOM-kill counter of its cgroup (or
+  the machine) moved during a failed attempt. With 11 GB per agent there were no kills.
+
+| Run | Setup | Result |
+| --- | --- | --- |
+| 1 | 6 GB / 4 GB agents, no ffmpeg | First fetch 241.6 MiB per agent in about 5 s. Environments (Postgres + Neo4j Enterprise) cold in 41 s and 47 s. Cloud.Tests built in 90 s and 115 s. 5,831 passed, 31 failed (ffmpeg, Chromium), 468 s |
+| 2 | with ffmpeg, one new comment-only file | Fetch **2.1 KiB** per agent. Environments back in 9 s and 19 s (the AppHosts had died with the restarted agent containers; the persistent containers had not). Cloud.Tests aborted by OOM kills twice |
+| 3 | 11 GB agents | Fetch 2.1 KiB; environments 12 s and 19 s; **5,862 passed, 0 failed, 12 skipped, 547 s**. Cloud.Tests alone: 431 s on agent-1; agent-2 idle once it had built, because the plan had no estimates and Cloud.Tests was one shard |
+| 4 | Cloud.Tests split in 3 (`--shard-project Cloud.Tests=3`), one slot per agent | Fetch 89.1 KiB (the new plan file). 5,862 passed, 0 failed, **565 s**. Shards 250 s and 209 s on agent-1, 291 s on agent-2: not faster than run 3, because each shard pays Cloud.Tests' heavy start-up again, only two slots ran them, and building takes about 105 s of every run. The planner had no class timings ("0 historical class timings") |
+
+What this says about NEXT on a fleet: the mechanics work end to end (a 240 MiB repository, .NET 11, warm Postgres and
+Neo4j Enterprise per machine, 5,862 tests, retries of partial failures), and the incremental transfer is what makes
+repeated runs cheap. Getting faster than one machine takes more slots than this laptop can give (memory), shards
+sized from real timings, and machines that already have ffmpeg, Chromium and enough memory.
+
 ## Security
 
 What protects what, and what does not.
