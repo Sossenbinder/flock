@@ -8,7 +8,20 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 4 (latest, 25 minutes): the owner's install step was rehearsed literally and fixed (`dotnet tool update` kept the
+Round 5 (latest, 2 hours):
+- The owner's steps, followed literally from bare Ubuntu machines (no .NET, no ICU) in the sandbox: init 4 s,
+  add-machine 6 s (97 s with the SDK download), then the sandbox sample, `samples/aspire-env` and **NEXT on that
+  fleet: 5,862 passed, 0 failed in 305 s** (warm; 413 s cold). Six gaps found and fixed (see "Rehearsal from bare
+  machines"); the biggest: flock agent's default ports were Orleans' own 11111/30000, which NEXT's Orleans tests bind,
+  so they failed on every fleet machine. The defaults are now 11311/30311.
+- `flock fleet add-machine --plan <plan>` installs the SDK and runtimes the plan's repository needs (NEXT: .NET 11).
+- A Fleet page in `flock ui`: machines, state, slots, CPU, memory, tools, environments, the shards each machine runs
+  and which run's coordinator it holds.
+- `samples/aspire-testing`: Aspire.Hosting.Testing tests sharded on the fleet, with guidance on per-shard resources
+  versus a warm environment and on Docker contention.
+- A final Fable review found five problems; all fixed with tests (see "Review of round 5").
+
+Round 4 (25 minutes): the owner's install step was rehearsed literally and fixed (`dotnet tool update` kept the
 old build because the version never changes; each build now gets its own version), and step 5 no longer points at a
 NEXT plan as if it ran anywhere. Not done, left for the next round: a from-nothing rehearsal on SDK-less machines, the
 fleet view in `flock ui`, an Aspire.Hosting.Testing sample sharded on the fleet, and a final review.
@@ -646,6 +659,115 @@ Suspicions from the same review:
   names**: not changed and not tested; git's host check would fail on the agents with a clear error in the second
   case.
 
+## Rehearsal from bare machines (round 5)
+
+The owner's steps ("What's left" below) followed literally, from nothing, in the sandbox (`scenarios.sh bare`):
+- "server" and "desktop": `sandbox/fleet/bare`, an `ubuntu:24.04` with sshd, git, curl and the Docker CLI. No .NET,
+  no ICU, no systemd.
+- "laptop": the client container with a fresh HOME and flock installed with `dotnet tool update --global`.
+- All machines share the host's network, so the agents and Redis got non-default ports (`--silo-port`,
+  `--gateway-port`, `--store-port 6392`, and `--redis` because the store's address is a loopback one). Nothing else
+  differs from the documented commands.
+
+| Step | Time | What happened |
+| --- | --- | --- |
+| 1. install | 6 s pack, under 1 s install | `flock fleet init` then ran util-linux's `/usr/bin/flock` ("flock: failed to execute init"). `dotnet tool install --global` appends `~/.dotnet/tools` to the end of PATH, and this laptop's own PATH has `/usr/bin` first too. **Fixed in the docs** (step 1, README) |
+| 2. `init --advertise --store-ssh server` | 4.2 s | CA, Redis on server, the laptop's certificate and fleet.json, "store: answers" |
+| 3. `add-machine desktop` | 14 s, failed | The SDK went into `~/.dotnet`, but dotnet died: no ICU on a bare Ubuntu. flock said only "the monitored command dumped core" and printed no root step. **Fixed**: the inventory reports the ICU line, and add-machine prints `sudo apt-get update && sudo apt-get install -y libicu-dev` (test: `A_dotnet_that_dies_without_ICU_is_reported_with_the_package_to_install`) |
+| root step, then `add-machine desktop` again | 5.8 s | joined. Its output also told the user to set `dotnet` in hosts.json, which is SSH mode's file; add-machine writes fleet.json itself. **Fixed** (`FleetSetupNotes`) |
+| `add-machine server` | 97 s | SDK download included; joined |
+| `fleet status` | | both online, desktop `online*` (transient), .NET 10.0.405 |
+| `samples/plan.json` of the sandbox | 27 s | 15 passed, 1 failed: the planted failure, whose retry marker lives in a volume the bare machines did not mount (the scenario mounts it now) |
+| `samples/aspire-env` | 28 s | 4 passed; cold environment on server 24 s |
+
+For NEXT, step 5 said its SDK "comes with `flock hosts setup --plan`", but that command only knows the machines in
+hosts.json, and fleet machines are not there. **Added `flock fleet add-machine --plan <plan>`**: it reads the plan's
+repository (global.json, the test projects' target frameworks) as `hosts setup --plan` does and installs that SDK and
+those runtimes too. Both machines: 35 s each, SDK 11.0.101 installed next to 10.0.405. For the video tests, the server
+got the root steps a user would run (`apt-get install ffmpeg` and Chromium's libraries) and Playwright's browser cache.
+
+| NEXT run (`flock-plan-mixed.json`, 11 shards, Cloud.Tests in 6 with `requires`) | Result |
+| --- | --- |
+| 1 (cold: 241.7 MiB fetched per machine in 6 s, environments 44 s and 46 s) | 413 s; 5,859 passed, 3 failed. desktop joined "lacks ffmpeg, ~/.cache/ms-playwright/chromium_headless_shell-*" and got no Cloud.Tests shard. Two failures were `PollingGrainReactivationTests`: "Address already in use". NEXT's tests start Orleans with `UseLocalhostClustering()`, which binds 11111 and 30000, **flock agent's default ports**: on every real fleet machine these tests would fail. **Fixed**: the defaults are now 11311 and 30311 (test: `Without_anything_given_or_recorded_the_defaults_and_the_ssh_host_apply`); a machine whose fleet.json names a port keeps it. The third was mine: I had copied Chromium build 1259, NEXT's Playwright wants 1248, and `requires` accepted any `chromium_headless_shell-*` |
+| 2 (sandbox agent-1, which held 11111 here, stopped; Chromium 1248 added) | **305 s; 5,862 passed, 0 failed, 12 skipped.** Fetch 106.7 KiB per machine; both environments reused within a second of joining (AppHost up 7 min); Cloud.Tests built in 6 and 8 s. Every Cloud.Tests shard ran on server (2 slots), desktop ran the Profiles shards and the small projects. One flaky test, NEXT's own: `MatchdayLoadTests_Direct.SmallMatchday` (a duplicate stored event under concurrency) failed once and passed on retry |
+
+What a new user still has to know, now in "What's left": put `~/.dotnet/tools` first on PATH; ICU, ffmpeg and
+Chromium's libraries are root steps; require the exact Chromium build a repository's Playwright wants.
+
+## Fleet view in `flock ui`
+
+`flock ui` has a Fleet page (`/fleet`, the link above the run list). Every 3 s it shows, from the fleet itself:
+- each machine: state (online, stale, offline; transient marked), busy and total slots, CPUs and load, free memory,
+  .NET, flock version, checked tools (missing ones as `!ffmpeg`) and warm environments;
+- what each machine does now: the shards it runs in this machine's runs (with attempt and running time) and which
+  run's coordinator it holds; for other clients' runs, how many slots are busy;
+- the runs in the fleet, with their coordinator; this machine's runs link to their run view.
+
+The UI holds one Orleans client, connected on first use and again after a failure (at most every 15 s), so it starts
+without a fleet and picks one up later. Without a fleet.json it says the machine is not in a fleet. The machine list is
+what `flock fleet status` reads (`IFleetGrain.GetMachines`); the shards and the coordinator come from this machine's
+own `events.jsonl`, so no grain changed and the fleet protocol stays 3. Code: `src/Flock/Ui/FleetView.cs`,
+`/api/fleet` in `UiServer.cs`; tests: `Fleet_endpoint_*` and `Running_shards_*` in `UiServerTests`.
+
+Checked live during NEXT run 1 (above): server showed "coordinator · NEXTtrial 7cc2b0" and its two Cloud.Tests shards
+with running times; desktop, idle, showed its two warm environments.
+
+Not built: drain and undrain buttons (the page is read-only, like the rest of `flock ui`, which `--lan` serves without
+authentication), and shards of other clients' runs (that would need the run grain to list its leases: a grain change).
+
+## Aspire.Hosting.Testing on the fleet
+
+`samples/aspire-testing` is the other way to give integration tests their resources. Its tests start the AppHost
+themselves with `DistributedApplicationTestingBuilder` (Aspire 13.4.6): each test class's fixture gets its own Postgres
+with its own database on a random port, removed when the class ends. The plan (3 shards, one per class) only adds
+`"requires": ["docker"]`; there is no `environment`. flock needs nothing special for it: a shard is `dotnet test` with
+a filter, and whatever the tests start, they start on the machine that runs the shard. CI builds the sample.
+
+Runs on the bare fleet (desktop and server, 2 slots each, Docker of the host):
+
+| Run | Result |
+| --- | --- |
+| 1 (first build on both machines) | 53 s; 6 passed. Both desktop shards failed after 37 s ("resource 'shop' failed to start"), and their retries passed on server (4 tests marked flaky) |
+| 2 (`--host desktop`, two shards at once on one machine, then the third) | 26 s; 6 passed, no retry. Shards 11 to 14 s, of which about 8 s are Postgres starting |
+| 3 and 4 (both machines again) | 202 s and 229 s; 6 passed each, 4 flaky each: desktop's shards waited out the fixture's 3 minutes for Postgres, then passed on server |
+| 5 (desktop's stale aspire-env AppHost killed first) | 231 s; 6 passed, 2 flaky: this time a server shard waited 3 minutes and passed on desktop |
+
+Every test passed in every run, but runs 1 and 3 to 5 needed retries, and I did not find the cause. What the runs show:
+the failures happen only while both simulated machines start Aspire resources at the same time, and either machine can
+be the one that fails (desktop in runs 1, 3 and 4, server in run 5). Two shards at once on one machine never failed
+(run 2). The resource never gets a container: DCP starts, no Postgres container appears, and the fixture times out.
+The simulated machines share one Docker daemon and one network namespace, but not their home and temp directories,
+so two DCPs that each think they own the machine may collide over a session network or a host port. That is a guess:
+I did not confirm it in DCP's source. Separate real machines do not share a daemon, so I expect this not to happen
+there, but that is untested. flock did what it should: each failed shard was retried on the other machine and
+passed.
+
+Per-shard resources (this sample) or a warm environment (`samples/aspire-env`, plan `environment`):
+
+| | Aspire.Hosting.Testing in the tests | Warm environment |
+| --- | --- | --- |
+| Isolation | Complete: own containers per test class | Shared per machine; each shard must isolate itself (its own database, from `FLOCK_SHARD_ID`) |
+| Cost per shard | Container start every time (Postgres about 8 s here; Neo4j Enterprise or Keycloak far more) | Nothing after the first run (NEXT's environment was reused within a second of joining in run 2 of the rehearsal) |
+| Docker per machine | slots × classes running at once × containers per AppHost, plus one DCP per AppHost | One set per machine and repository |
+| Fixed host ports, container names, `Persistent` lifetime in the test AppHost | Break as soon as two shards run on one machine: keep them out of a test AppHost | Fine, with the agent's name in the container name (`FLOCK_AGENT`) |
+| Fits | Small, fast resources; tests that change server state | Heavy resources that start slowly (NEXT's Postgres and Neo4j) |
+
+Docker contention: every slot is a separate `dotnet test`, and xUnit runs test classes in parallel inside it, so a
+machine with 2 slots and 3 classes per shard can start 6 AppHosts and 6 Postgres at once. Size `slots` for that, not
+only for CPU, or limit class parallelism in the test project (`xunit.runner.json`, `maxParallelThreads`). Images are
+pulled per machine, once; give the first run time for that (the fixture here waits up to 3 minutes).
+
+## Review of round 5 (Fable, on `1143959..5a18c76`, then the whole branch)
+
+| Finding | Fix |
+| --- | --- |
+| A cancel the run grain did not take (coordinator moving) was never sent again: Ctrl+C ignored, and the "no agent" give-up could loop forever | `PendingCancel` sends it on every turn until taken and fails the run after 2 minutes (`PendingCancelTests`) |
+| `add-machine --plan` for a .NET 8 repository could leave `~/.dotnet` without runtime 10, and the agent runs from there | The plan's requirements always include flock's runtime (`A_plan_install_always_carries_the_runtime_flock_runs_on`) |
+| After a coordinator outage of 3 to 5 minutes, agents left the run for good while the client still waited; a `Prepared` that could not be reported left the machine "preparing" | An agent that left for an unreachable coordinator looks at the run again after 10 s and rejoins; an unreported `Prepared` leaves the run the same way (`A_run_left_for_an_unreachable_coordinator_is_joined_again_and_a_finished_one_never`; the rejoin itself was not run in the sandbox) |
+| `flock ui` leaked an Orleans client (and its Redis connection) when a fleet request was aborted while connecting; the TLS material of each attempt was never disposed | The client host and TLS are disposed on every failed or cancelled connect, and the UI connects with its own lifetime, not the request's (no test: reading only) |
+| Browser Back from `/fleet` to `/` kept the fleet view | `/` sets the run view again |
+| (note) A fleet.json without ports moves to the new default ports on upgrade | `fleet init` now writes both ports into a new fleet.json (`A_fleet_json_init_creates_names_its_ports`); `add-machine` always did |
+
 ## Security
 
 What protects what, and what does not.
@@ -666,7 +788,9 @@ What protects what, and what does not.
   - rotation is `fleet init` anew plus re-issuing every certificate (no revocation list).
 - **Redis** sees the run state, including plan contents, failure messages and stack traces, in plain form; it is
   protected by mutual TLS only. Run it bound to the LAN address, not 0.0.0.0, if the machine has other networks.
-- **`flock ui --lan`** remains plain HTTP and unauthenticated, as before; it only reads local files.
+- **`flock ui --lan`** remains plain HTTP and unauthenticated, as before. It reads local files and, on the Fleet page,
+  what the fleet reports about its machines (names, resources, versions, runs), which anyone on the LAN can then see.
+  It has no actions.
 - **The warm Aspire dashboard** binds to the LAN address unauthenticated, as in SSH mode (docs/warm-env.md).
 
 ## Open risks
@@ -679,11 +803,11 @@ What protects what, and what does not.
     the grains or the queue rules.
   - Orleans itself must match: 10.4.x on all machines, which one flock build guarantees.
   - .NET SDKs per machine are as in SSH mode (`flock hosts setup`).
-- **Ports.** Agent: silo 11111 and gateway 30000. Client: 7480 while a run is in flight. Redis: 6390.
+- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Client: 7480 while a run is in flight. Redis: 6390.
   - Every machine must reach every agent's silo port, the client must reach some gateway, the agents must reach the
     client's 7480, and everyone must reach Redis.
   - Firewalls need those ports open on the LAN. On Linux with firewalld or ufw, opening a port needs root once
-    (`sudo firewall-cmd --add-port=11111/tcp --add-port=30000/tcp --permanent`, or `sudo ufw allow 11111,30000/tcp`).
+    (`sudo firewall-cmd --add-port=11311/tcp --add-port=30311/tcp --permanent`, or `sudo ufw allow 11311,30311/tcp`).
   - The desktop agent itself needs no root: no port below 1024, and the agent runs as the user in the `docker`
     group. The same goes for the laptop as a client (7480).
 - **The client needs an inbound port** (agents fetch from it). That is the price of not using SSH. A laptop on
@@ -716,51 +840,53 @@ gets Redis; it can be one of the agents too.
 1. Install this branch's flock on the laptop, with a version of its own (the same version again is "already
    installed" and keeps the old build):
    `V=0.1.0-dev.$(date +%Y%m%d%H%M%S); dotnet pack src/Flock -c Release -p:Version=$V && dotnet tool update --global --add-source artifacts/nupkg --version $V --allow-downgrade Flock.Cli`.
+   Then `command -v flock` must print `~/.dotnet/tools/flock`, not `/usr/bin/flock` (util-linux; on this laptop
+   `/usr/bin` comes first). In fish: `fish_add_path -m ~/.dotnet/tools`.
    SSH keys to the desktop and the server must work without prompts, as for SSH mode. The laptop's round-2 agent
    speaks fleet protocol 2: stop it (`systemctl --user stop flock-agent`) or, to keep one there, run
    `flock fleet install-agent --start` again after step 2.
 2. The CA, the laptop's own certificate and `fleet.json`, and Redis on the server:
    `flock fleet init --advertise 192.168.178.91 --store-ssh stefan@<server>`.
 3. Each machine:
-   - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --san 192.168.178.71`;
-   - `flock fleet add-machine server --ssh stefan@<server> --slots 2`;
+   - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --san 192.168.178.71 --plan <NEXT plan>`;
+   - `flock fleet add-machine server --ssh stefan@<server> --slots 2 --plan <NEXT plan>`;
+   - `--plan` also installs the SDK and runtimes that plan's repository needs (NEXT: .NET 11) into `~/.dotnet`; the
+     plan file must lie inside the repository's checkout (flock reads its global.json and test projects);
    - optionally the laptop itself: `flock fleet install-agent --start`.
 4. Run the root commands they print, once per machine (`add-machine` prints them before it waits for the join):
+   - on a bare Ubuntu, ICU (`sudo apt-get install -y libicu-dev`): .NET does not start without it, and add-machine
+     stops there and prints it; run add-machine again afterwards;
    - `sudo loginctl enable-linger stefan`, best before `add-machine` (without it the user's services, the agent
      among them, stop once nobody is logged in there; `add-machine` warns);
-   - open 11111/30000 on each agent, 6390 on the server, and 7480 on the laptop (firewalld or ufw, whichever is
+   - open 11311/30311 on each agent, 6390 on the server, and 7480 on the laptop (firewalld or ufw, whichever is
      active);
    - docker group membership where Docker is not usable yet.
-5. `flock fleet status` lists every machine online; then, in the repository a plan is for,
+5. `flock fleet status` lists every machine online (or `flock ui`, Fleet); then, in the repository a plan is for,
    `flock test --plan <plan> --fleet`. `samples/plan.json` is a NEXT plan: run it from a NEXT checkout, and compare
    with SSH mode on the same commit.
-   - For NEXT, every agent needs the .NET 11 SDK (`add-machine` installs the one flock needs; NEXT's comes with
-     `flock hosts setup --plan <plan>`), ffmpeg, Playwright's Chromium, and 8 to 12 GB for a Cloud.Tests shard.
-     Declare those tools in the plan (`requires`) so machines without them are skipped.
+   - For NEXT, every agent needs the .NET 11 SDK (`add-machine --plan`), and the machines for Cloud.Tests need
+     ffmpeg, Playwright's Chromium with its libraries (root: `apt-get install ffmpeg` and the libraries Playwright
+     lists, or `playwright install --with-deps chromium`), and 8 to 12 GB per Cloud.Tests shard. Declare the tools in
+     the plan (`requires`) so machines without them are skipped, and name the exact browser build NEXT's Playwright
+     wants (`~/.cache/ms-playwright/chromium_headless_shell-1248`): a `-*` glob also matches another build, which
+     then fails the video tests.
    - Generate the plan with class timings and `--shard-project Cloud.Tests=N`.
 6. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
    it never holds the run's coordinator.
 
-Rehearsal (round 4, 21:20): step 1 followed literally into a scratch tool path. Two stumbles, both fixed above: the
-old update command left the previous build in place ("Tool 'flock.cli' is already installed", same version 0.1.0),
-and step 5 pointed at `samples/plan.json`, a NEXT plan, as if it ran from flock's repository. Steps 2 and 3 are what
-`scenarios.sh bootstrap` runs (init 4 s, add-machine 6 s, a run 39 s: under a minute from nothing to green, on SSH
-machines that already had a .NET SDK). Not rehearsed for lack of time: machines without an SDK (add-machine installs
-one into `~/.dotnet`), two machines at once, and `samples/aspire-env`.
+Rehearsal: round 4 ran step 1 literally (two fixes); round 5 ran all of it from bare machines (above, and
+`scenarios.sh bare` repeats it). What the sandbox cannot show: real separate machines (it shares one network and one
+Docker daemon), systemd user units and linger (no systemd in the containers), firewalls, and the desktop booting and
+shutting down during a run.
 
 Open points, none blocking:
-- Updating flock on every machine is running `add-machine` again (it copies the new build and restarts the agent);
-  there is no rolling update command.
+- Updating flock on every machine is running `add-machine` again (6 s per machine in round 5: copies the new build,
+  restarts the agent, waits for the join); there is no rolling update command.
 - Machines without systemd run the agent detached; it does not survive a reboot there.
 - The client's inbound port (see above).
-
-Not built yet (round 4 ran out of time):
-- A from-nothing rehearsal on machines with only SSH and Docker (no SDK), two machines, one `--transient`, through
-  `samples/aspire-env`, timed.
-- A Fleet view in `flock ui` (machines, protocol, slots, CPU, memory, tools, environments, current shard; drain and
-  undrain), from what `flock fleet status` reads.
-- A sample of Aspire integration tests (Aspire.Hosting.Testing) sharded with `--fleet`, with guidance on per-shard
-  versus warm resources and Docker contention between shards on one machine.
+- The Fleet page is read-only: no drain buttons, and it shows shards only for this machine's own runs.
+- An existing fleet.json without `siloPort`/`gatewayPort` (written by hand, or by `fleet init` before round 5) moves to
+  11311/30311 when its agent is updated; open those ports, or write the old ones into the file.
 
 ## Kubernetes later
 

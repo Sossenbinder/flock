@@ -20,6 +20,12 @@ sandbox/fleet/fleet.sh fl test --plan plan.json --fleet   # flock in the client 
 sandbox/fleet/scenarios.sh all                    # every scenario, logs and numbers in sandbox/fleet/.state/results/
 ```
 
+`scenarios.sh bare` is the owner's setup from nothing: two `flock-bare-node` machines (`bare/Dockerfile`: Ubuntu
+24.04 with sshd, git, curl and the Docker CLI, no .NET and no ICU) as "server" (sshd 2223, Redis 6392, agent
+11151/30051) and "desktop" (sshd 2224, transient, agent 11152/30052), and a fresh "laptop" HOME in the client
+container with flock installed as a .NET tool. It runs `fleet init`, `add-machine` (once without ICU, to see the root
+step), the ICU install as root, `add-machine` again, `fleet status` and the sample repositories.
+
 `fleet.sh start|stop|kill|pause|unpause|restart <node>`, `load|unload <agent>` (busy loops on its CPUs), `status`,
 `logs <node>` and `down` drive the nodes by hand; the scenarios use the same commands. `.state/` holds the CA, the
 certificates, each agent's flock home and NuGet cache, the client's repositories and every run's events; it is
