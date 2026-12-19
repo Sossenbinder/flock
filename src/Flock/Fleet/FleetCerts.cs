@@ -74,7 +74,10 @@ public static class FleetCerts
         if (notAfter > ca.NotAfter)
             notAfter = ca.NotAfter;
         // Backdated a day: machines at home do not all keep perfect time.
-        using var cert = req.Create(ca, DateTimeOffset.UtcNow.AddDays(-1), notAfter, serial);
+        var notBefore = DateTimeOffset.UtcNow.AddDays(-1);
+        if (notBefore < ca.NotBefore)
+            notBefore = ca.NotBefore;
+        using var cert = req.Create(ca, notBefore, notAfter, serial);
 
         Directory.CreateDirectory(outDir);
         File.Copy(Path.Combine(caDir, CaCert), Path.Combine(outDir, CaCert), overwrite: true);

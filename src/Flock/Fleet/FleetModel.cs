@@ -8,7 +8,12 @@ namespace Flock.Fleet;
 public static class FleetProtocol
 {
     /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
+#if FLEET_PROTOCOL_NEXT
+    // Only for the sandbox's version-skew scenario: dotnet publish -p:FleetProtocolNext=true.
+    public const int Version = 2;
+#else
     public const int Version = 1;
+#endif
 
     /// <summary>The flock build, as reported by agents and clients.</summary>
     public static string FlockVersion { get; } =

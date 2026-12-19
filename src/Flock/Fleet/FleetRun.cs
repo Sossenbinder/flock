@@ -214,6 +214,8 @@ public static class FleetRun
                     log($"[{raw.Host}] environment {raw.EnvKey}: {raw.Type switch { EventTypes.EnvReused => $"warm, reused (AppHost up {WarmEnvironment.FormatUptime(raw.UptimeSeconds)})", EventTypes.EnvReady => $"started ({raw.DurationSeconds:0} s)", EventTypes.EnvStarting => "starting", _ => $"failed: {raw.Error?.Split('\n')[0]}" }}");
                 else if (raw.Type == EventTypes.RunCancelled)
                     log($"run cancelled: {raw.Reason}");
+                else if (raw.Type == EventTypes.CoordinatorActivated)
+                    log($"run coordinator on {raw.Host} ({raw.Reason})");
                 break;
             case FleetEventKind.Queued when e.ShardId is not null && shards.TryGetValue(e.ShardId, out var q):
                 recorder.ShardQueued(q, e.Attempt);

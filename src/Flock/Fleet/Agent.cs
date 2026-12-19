@@ -356,7 +356,7 @@ public sealed class AgentWorker(
             }
             await sink.FlushAsync();
             await CallAsync(() => run.Prepared(Name, SiloId), ct);
-            await Task.WhenAll(Enumerable.Range(0, options.Slots).Select(slot => SlotLoopAsync(run, spec, executor, slot, ct)));
+            await Task.WhenAll(Enumerable.Range(0, options.Slots).Select(slot => SlotLoopAsync(run, spec, active.StartedAt, executor, slot, ct)));
             logger.LogInformation("run {RunId}: done here", spec.RunId);
         }
         finally
@@ -394,7 +394,7 @@ public sealed class AgentWorker(
 
     // ------------------------------------------------------------------ slots
 
-    private async Task SlotLoopAsync(IRunGrain run, RunSpec spec, RemoteHostExecutor executor, int slot, CancellationToken ct)
+    private async Task SlotLoopAsync(IRunGrain run, RunSpec spec, DateTimeOffset runStarted, RemoteHostExecutor executor, int slot, CancellationToken ct)
     {
         var unreachableSince = (DateTimeOffset?)null;
         var deferredSince = (DateTimeOffset?)null;
@@ -412,12 +412,14 @@ public sealed class AgentWorker(
             }
             try
             {
-                var defer = _drain ? "draining" : await DeferReasonAsync(spec.RunId, ct);
+                var defer = _drain ? "draining" : await DeferReasonAsync(spec.RunId, runStarted, ct);
                 if (defer is not null)
                 {
+                    if (deferredSince is null && !_drain)
+                        logger.LogInformation("[{Name}] slot {Slot}: leaving shards of run {RunId} to others: {Reason}", Name, slot, spec.RunId, defer);
                     deferredSince ??= DateTimeOffset.UtcNow;
-                    // Resource-aware, but never starving: after a minute a deferring machine takes work anyway.
-                    if (_drain || DateTimeOffset.UtcNow - deferredSince < TimeSpan.FromSeconds(60))
+                    // Resource-aware, but never starving: after 30 s a deferring machine takes work anyway.
+                    if (_drain || DateTimeOffset.UtcNow - deferredSince < TimeSpan.FromSeconds(30))
                     {
                         Release();
                         await Task.Delay(TimeSpan.FromSeconds(1), ct);
@@ -473,15 +475,19 @@ public sealed class AgentWorker(
 
     /// <summary>
     /// Why this machine should leave the next shard to another one, or null. Memory below the floor always defers.
-    /// A busy CPU (over 60 % of this machine's quota) defers while another machine in the same run has a free slot
-    /// and a CPU at least 25 points less busy, according to the fleet's live machine states.
+    /// Otherwise a machine defers when its free CPU (quota × idle share) is below half of one slot's share
+    /// (CPUs ÷ slots) and another online machine in the same run has clearly more free CPU: that machine takes the
+    /// shard when its slot frees up. <see cref="SlotLoopAsync"/> caps the deferral, so a busy machine still helps on
+    /// long runs, and a machine alone in a run never defers.
     /// </summary>
-    private async Task<string?> DeferReasonAsync(string runId, CancellationToken ct)
+    private async Task<string?> DeferReasonAsync(string runId, DateTimeOffset runStarted, CancellationToken ct)
     {
         var me = monitor.Latest;
         if (me.MemoryAvailableMb > 0 && me.MemoryAvailableMb < options.MinFreeMemoryMb)
             return $"low memory: {me.MemoryAvailableMb} MB free";
-        if (me.CpuLoad < 0.6)
+        var free = me.Cpus * (1 - me.CpuLoad);
+        var share = me.Cpus / options.Slots;
+        if (free >= share / 2)
             return null;
         if (DateTimeOffset.UtcNow - _fleetViewAt > TimeSpan.FromSeconds(2))
         {
@@ -492,9 +498,19 @@ public sealed class AgentWorker(
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
         }
-        var better = _fleetView.FirstOrDefault(v => v.Online && v.Status.Name != Name && v.Status.Runs.Contains(runId)
-            && v.Status.BusySlots < v.Status.Slots && v.Status.CpuLoad + 0.25 < me.CpuLoad);
-        return better is null ? null : $"CPU {me.CpuLoad:P0}; {better.Status.Name} is at {better.Status.CpuLoad:P0} with a free slot";
+        var better = _fleetView
+            .Where(v => v.Online && v.Status.Name != Name && v.Status.Runs.Contains(runId))
+            .Select(v => (v.Status.Name, Free: v.Status.Cpus * (1 - v.Status.CpuLoad)))
+            .Where(v => v.Free >= free + 0.5)
+            .OrderByDescending(v => v.Free)
+            .FirstOrDefault();
+        if (better.Name is not null)
+            return $"CPU {me.CpuLoad:P0} busy, {free:0.0} of {me.Cpus:0.#} CPUs free; {better.Name} has {better.Free:0.0} free";
+        // At the start of a run the other machines may not have said yet that they joined it: a busy machine waits a
+        // few seconds to see them before it takes anything.
+        return DateTimeOffset.UtcNow - runStarted < TimeSpan.FromSeconds(10)
+            ? $"CPU {me.CpuLoad:P0} busy; waiting to see which machines join the run"
+            : null;
     }
 
     private async Task RunLeaseAsync(IRunGrain run, RunSpec spec, RemoteHostExecutor executor, ShardLease lease, CancellationToken ct)

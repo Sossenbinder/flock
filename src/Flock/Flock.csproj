@@ -13,6 +13,7 @@
     <Version>0.1.0</Version>
     <Description>Run a test shard plan across your own machines over SSH.</Description>
     <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/nupkg</PackageOutputPath>
+    <DefineConstants Condition="'$(FleetProtocolNext)' == 'true'">$(DefineConstants);FLEET_PROTOCOL_NEXT</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

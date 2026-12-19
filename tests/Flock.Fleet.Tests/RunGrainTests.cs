@@ -220,7 +220,9 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         await Grains.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.Zero).WaitAsync(TestContext.Current.CancellationToken);
 
         var after = await DrainEvents(run);
-        Assert.Equal(before.Select(e => e.Seq), after.Select(e => e.Seq));
+        Assert.Equal(before.Select(e => e.Seq), after.Take(before.Count).Select(e => e.Seq));
+        var reactivated = Assert.Single(after.Skip(before.Count));
+        Assert.Contains(EventTypes.CoordinatorActivated, reactivated.Json);
         Assert.True(await run.Renew(lease.LeaseId));
         Assert.True(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
     }

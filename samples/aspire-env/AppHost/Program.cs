@@ -9,8 +9,11 @@ var builder = DistributedApplication.CreateBuilder(args);
 // A fixed password: a persistent container keeps the password it was created with, so a generated one would stop
 // matching after the AppHost restarts.
 var password = builder.AddParameter("postgres-password", "flock-sample", secret: true);
+// A fleet agent exports FLOCK_AGENT (docs/fleet.md). Where several agents share one Docker daemon (the fleet sandbox),
+// a fixed container name would make them share, and purge, one container; the suffix keeps one per agent.
+var agent = Environment.GetEnvironmentVariable("FLOCK_AGENT");
 var postgres = builder.AddPostgres("postgres", password: password)
-    .WithContainerName("flock-sample-postgres")
+    .WithContainerName(string.IsNullOrEmpty(agent) ? "flock-sample-postgres" : $"flock-sample-postgres-{agent}")
     .WithLifetime(ContainerLifetime.Persistent)
     .WithArgs("-c", "max_connections=500");
 

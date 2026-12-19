@@ -139,6 +139,8 @@ public sealed record FleetConfig(
             o.DefunctSiloExpiration = TimeSpan.FromHours(1);
         });
         silo.Services.Configure<GrainCollectionOptions>(o => o.CollectionAge = TimeSpan.FromMinutes(30));
+        // Every fleet grain call is short; a call to a silo that just died should fail fast rather than after 30 s.
+        silo.Services.Configure<SiloMessagingOptions>(o => o.ResponseTimeout = TimeSpan.FromSeconds(15));
     }
 
     public void ConfigureClient(IClientBuilder client, FleetTls tls)
@@ -151,6 +153,8 @@ public sealed record FleetConfig(
         client.UseRedisClustering(o => o.ConfigurationOptions = RedisOptions(tls));
         client.UseTls(tls.Node, o => ConfigureTls(o, tls));
         client.Services.Configure<GatewayOptions>(o => o.GatewayListRefreshPeriod = TimeSpan.FromSeconds(10));
+        // The longest client call is the 5 s event long poll.
+        client.Services.Configure<ClientMessagingOptions>(o => o.ResponseTimeout = TimeSpan.FromSeconds(10));
     }
 
     public static IPAddress ResolveAdvertise(string advertise)

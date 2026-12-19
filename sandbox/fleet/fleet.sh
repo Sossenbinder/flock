@@ -28,11 +28,14 @@ uid="$(id -u)"
 gid="$(id -g)"
 
 # name cpus memory slots silo-port gateway-port
+# rogue: a certificate from another CA (must not get in); agent-p2: a flock build speaking fleet protocol 2.
 agent_spec() {
   case "$1" in
     agent-1) echo "4 6g 2 11111 30001" ;;
     agent-2) echo "2 4g 1 11112 30002" ;;
     agent-3) echo "1 3g 1 11113 30003" ;;
+    rogue) echo "1 2g 1 11114 30004" ;;
+    agent-p2) echo "1 2g 1 11115 30005" ;;
     *) return 1 ;;
   esac
 }
@@ -76,10 +79,25 @@ setup() {
     [ -f "$state/$n/tls/node.crt" ] || flock_local fleet cert "$n" --dir "$state/ca" --out "$state/$n/tls" --san 127.0.0.1 >/dev/null
     echo "$n" > "$state/$n/name"
   done
-  for n in agent-1 agent-2 agent-3; do
+  for n in agent-1 agent-2 agent-3 agent-p2; do
+    mkdir -p "$state/$n/home"
+    echo "$n" > "$state/$n/name"
     read -r _ _ slots silo gw < <(agent_spec "$n")
     write_config "$n" "$state/$n" "$slots" "$silo" "$gw"
   done
+  [ -f "$state/agent-p2/tls/node.crt" ] || flock_local fleet cert agent-p2 --dir "$state/ca" --out "$state/agent-p2/tls" >/dev/null
+  # A machine with a certificate from a CA of its own: the fleet must not let it in.
+  if [ ! -f "$state/rogue/tls/node.crt" ]; then
+    flock_local fleet init --dir "$state/rogue-ca" --cluster-id sandbox >/dev/null
+    flock_local fleet cert rogue --dir "$state/rogue-ca" --out "$state/rogue/tls" --san 127.0.0.1 >/dev/null
+  fi
+  mkdir -p "$state/rogue/home"; echo rogue > "$state/rogue/name"
+  read -r _ _ slots silo gw < <(agent_spec rogue)
+  write_config rogue "$state/rogue" "$slots" "$silo" "$gw"
+  if [ ! -f "$out-p2/Flock.dll" ] || [ "$out/Flock.dll" -nt "$out-p2/Flock.dll" ]; then
+    echo "publishing a protocol-2 flock to $out-p2 (version-skew scenario)"
+    dotnet publish "$repo/src/Flock" -c Release -o "$out-p2" -p:FleetProtocolNext=true -p:IntermediateOutputPath="$repo/src/Flock/obj/p2/" -v quiet -nologo >/dev/null
+  fi
   write_config client "$state/client" 1 0 0
   mkdir -p "$state/redis/data"
 
@@ -95,6 +113,13 @@ setup() {
       git -C "$dst" -c user.name=sandbox -c user.email=sandbox@localhost commit -qm "$r" >/dev/null
     fi
   done
+  # A 12-shard plan (every class twice) for the scenarios that need a run to last a while.
+  python3 - "$state/client/work/sample/plan.json" "$state/client/work/sample/plan-12.json" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+plan["shards"] = [dict(s, id=f"{s['id']}-{i}") for i in (1, 2) for s in plan["shards"]]
+json.dump(plan, open(sys.argv[2], "w"), indent=2)
+PY
   echo "ready: aspire run --project $here/AppHost   (or: fleet.sh start redis agent-1 agent-2 client)"
 }
 
@@ -109,8 +134,10 @@ docker_args() { # node -> docker run arguments (without the command)
         --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt --tls-auth-clients yes \
         --appendonly yes --appendfsync everysec --dir /data
       ;;
-    agent-*)
+    agent-*|rogue)
       read -r cpus mem _ _ _ < <(agent_spec "$n") || die "unknown node $n"
+      local bin="$out"
+      [ "$n" = agent-p2 ] && bin="$out-p2"
       local dir="$state/$n" sock_gid
       sock_gid="$(stat -c %g /var/run/docker.sock)"
       # Host PID namespace: PIDs stay unique across agents, which flock's warm-environment cleanup relies on
@@ -119,7 +146,7 @@ docker_args() { # node -> docker run arguments (without the command)
         --user "$uid:$gid" --group-add "$sock_gid" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "$dir:$dir" -v "$state/shared:/shared" -v "$dir/name:/etc/flock-sandbox-name:ro" \
-        -v "$out:/opt/flock:ro" \
+        -v "$bin:/opt/flock:ro" \
         -e "HOME=$dir/home" -e "NUGET_PACKAGES=$dir/nuget" -e "FLOCK_FLEET_FILE=$dir/fleet.json" \
         -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" \
         "$image" dotnet /opt/flock/Flock.dll agent
@@ -131,7 +158,7 @@ docker_args() { # node -> docker run arguments (without the command)
         -e "HOME=$dir/home" -e "FLOCK_FLEET_FILE=$dir/fleet.json" -e "XDG_STATE_HOME=$dir/state" \
         -w "$dir/work/sample" "$image" dotnet /opt/flock/Flock.dll ui --port "$ui_port" --lan
       ;;
-    *) die "unknown node $n (redis, agent-1, agent-2, agent-3, client)" ;;
+    *) die "unknown node $n (redis, agent-1, agent-2, agent-3, client, rogue, agent-p2)" ;;
   esac
 }
 

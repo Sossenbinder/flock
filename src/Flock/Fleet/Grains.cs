@@ -148,6 +148,7 @@ public sealed class RunGrain(
     [PersistentState("run", FleetStorage.Name)] IPersistentState<RunState> store,
     IClusterMembershipService membership,
     IGrainFactory grains,
+    ILocalSiloDetails silo,
     Microsoft.Extensions.Options.IOptions<RunGrainOptions> options,
     ILogger<RunGrain> logger) : Grain, IRunGrain
 {
@@ -155,18 +156,21 @@ public sealed class RunGrain(
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private RunQueue Queue => new(store.State);
 
-    public override Task OnActivateAsync(CancellationToken ct)
+    public override async Task OnActivateAsync(CancellationToken ct)
     {
         // After a reactivation (the previous silo died) give every agent a full lease period to renew.
         var now = DateTimeOffset.UtcNow;
         foreach (var (id, l) in store.State.Leases.ToList())
             store.State.Leases[id] = l with { RenewedAt = now };
         store.State.ClientSeenAt = now;
-        if (store.State.Spec is not null)
-            logger.LogInformation("run {RunId} activated with {Pending} queued and {Running} running", this.GetPrimaryKeyString(),
-                store.State.Pending.Count, store.State.Leases.Count);
         this.RegisterGrainTimer(TickAsync, _options.TickPeriod, _options.TickPeriod);
-        return Task.CompletedTask;
+        if (store.State.Spec is not null && !store.State.Collected)
+        {
+            logger.LogInformation("run {RunId}: coordinator active on {Silo} with {Pending} queued and {Running} running",
+                this.GetPrimaryKeyString(), silo.Name, store.State.Pending.Count, store.State.Leases.Count);
+            Queue.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "reactivated with its saved state" });
+            await SaveAsync();
+        }
     }
 
     public async Task Start(RunSpec spec)
@@ -175,6 +179,8 @@ public sealed class RunGrain(
             return; // a retried call
         var plan = PlanParser.Parse(spec.PlanJson);
         store.State = RunQueue.Create(spec, plan.Shards, DateTimeOffset.UtcNow);
+        Queue.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "started" });
+        logger.LogInformation("run {RunId}: coordinator started on {Silo}", spec.RunId, silo.Name);
         await SaveAsync();
         await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).RegisterRun(new ActiveRun(spec.RunId, spec.RepoName, store.State.StartedAt));
     }

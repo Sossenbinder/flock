@@ -36,6 +36,8 @@ public static class EventTypes
     /// <summary>An agent fetched the run's snapshot from the client: <c>bytes</c> is what git sent.</summary>
     public const string CodeTransferred = "codeTransferred";
     public const string RunCancelled = "runCancelled";
+    /// <summary>The run grain became active on a silo (<c>host</c>): at the start, and again after its silo died.</summary>
+    public const string CoordinatorActivated = "coordinatorActivated";
 }
 
 public sealed record RunHostInfo(string Name, string? Ssh, int Slots);
