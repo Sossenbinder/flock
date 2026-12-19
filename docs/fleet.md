@@ -680,6 +680,16 @@ The owner's steps ("What's left" below) followed literally, from nothing, in the
 | `samples/plan.json` of the sandbox | 27 s | 15 passed, 1 failed: the planted failure, whose retry marker lives in a volume the bare machines did not mount (the scenario mounts it now) |
 | `samples/aspire-env` | 28 s | 4 passed; cold environment on server 24 s |
 
+`scenarios.sh bare` repeats all of this (without NEXT) and passed at 22:32, from deleting the machines to the last
+result, in 5 min 52 s: init 4 s; add-machine desktop without ICU stopped after 15 s and printed the root step; after
+it, add-machine desktop 5 s and server 19 s; sample 27 s (16 passed, the planted failure passed on retry, as
+intended); aspire-env 22 s (4 passed, 2 retried; see below); aspire-testing 229 s (6 passed, 4 retried; see
+"Aspire.Hosting.Testing on the fleet").
+
+The aspire-env retries in that run have a confirmed cause, and it is the sandbox: desktop's AppHost could not bind
+its dashboard's fixed port ("Failed to bind to address http://127.0.0.1:18890: address already in use") because
+server's AppHost, on the same network namespace, already had it. Its shards were retried on server and passed.
+
 For NEXT, step 5 said its SDK "comes with `flock hosts setup --plan`", but that command only knows the machines in
 hosts.json, and fleet machines are not there. **Added `flock fleet add-machine --plan <plan>`**: it reads the plan's
 repository (global.json, the test projects' target frameworks) as `hosts setup --plan` does and installs that SDK and
@@ -735,10 +745,12 @@ Runs on the bare fleet (desktop and server, 2 slots each, Docker of the host):
 Every test passed in every run, but runs 1 and 3 to 5 needed retries, and I did not find the cause. What the runs show:
 the failures happen only while both simulated machines start Aspire resources at the same time, and either machine can
 be the one that fails (desktop in runs 1, 3 and 4, server in run 5). Two shards at once on one machine never failed
-(run 2). The resource never gets a container: DCP starts, no Postgres container appears, and the fixture times out.
+(run 2). In run 3 I looked while it hung: DCP was running on the failing machine, no Postgres container of its own had been
+created, and the fixture timed out.
 The simulated machines share one Docker daemon and one network namespace, but not their home and temp directories,
-so two DCPs that each think they own the machine may collide over a session network or a host port. That is a guess:
-I did not confirm it in DCP's source. Separate real machines do not share a daemon, so I expect this not to happen
+so two AppHosts or DCPs that each think they own the machine may collide over a fixed port, as aspire-env's two
+AppHosts demonstrably did over the dashboard's 18890 (see the rehearsal). For Aspire.Hosting.Testing that is a guess:
+the test output did not include the AppHost's log, and I did not confirm it in Aspire's or DCP's source. Separate real machines do not share a daemon, so I expect this not to happen
 there, but that is untested. flock did what it should: each failed shard was retried on the other machine and
 passed.
 
