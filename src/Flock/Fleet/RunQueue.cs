@@ -367,7 +367,8 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var start = (int)Math.Clamp(seq, 0, visible);
         var page = state.Events.Skip(start).Take(Math.Min(max, visible - start)).ToArray();
         var inRun = state.Machines.Values.Where(m => MachineStates.InRun(m.State)).ToList();
-        var unplaceable = state.Pending.Where(w => !inRun.Any(m => m.CanRun(w.Shard))).ToList();
+        // Only with machines in the run: with none, every shard is "unplaceable" and every tool "missing everywhere".
+        var unplaceable = inRun.Count == 0 ? [] : state.Pending.Where(w => !inRun.Any(m => m.CanRun(w.Shard))).ToList();
         var missing = unplaceable.SelectMany(w => w.Shard.Requires ?? []).Where(t => inRun.All(m => m.Missing.Contains(t)))
             .Distinct(StringComparer.Ordinal).ToArray();
         return new EventPage(page, Done && visible == state.Events.Count && start + page.Length >= visible,

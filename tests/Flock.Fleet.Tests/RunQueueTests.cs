@@ -301,6 +301,8 @@ public sealed class RunQueueTests
             new Shard("video", "T.csproj", null, 10, ["ffmpeg"]),
             new Shard("plain", "T.csproj", null, 1),
         ]);
+        Assert.Equal(0, q.EventsSince(0).Unplaceable); // nobody in the run yet: nothing to say about tools
+        Assert.Null(q.EventsSince(0).MissingTools);
         Assert.True(q.Join("bare", "s1", 1, "0.1.0", FleetProtocol.Version, ["ffmpeg"]).Accepted);
         q.Prepared("bare", "s1");
         Assert.Equal("plain", Take(q, "bare", "s1").Shard.Id);

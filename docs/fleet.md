@@ -261,6 +261,40 @@ Neo4j Enterprise per machine, 5,862 tests, retries of partial failures), and the
 repeated runs cheap. Getting faster than one machine takes more slots than this laptop can give (memory), shards
 sized from real timings, and machines that already have ffmpeg, Chromium and enough memory.
 
+## Fleet vs SSH mode on the same laptop
+
+Same NEXT commit, same 11-shard plan with timings and the owner's shape (Cloud.Tests in 6, Profiles in 2,
+estimates from 614 + 60 class timings of earlier laptop runs), 3 slots, warm environment, same flock build.
+- **SSH mode:** the laptop as its own local host.
+- **Fleet mode:** the laptop as a native `flock agent` (systemd user unit, full CPU) with Redis in a container; the
+  client is on the laptop too.
+
+Runs were interleaved, because the laptop was shared with other sessions' NEXT suites, Neo4j and ReSharper, at a
+load average of 60 to 140 on 24 cores. That load also explains why every run is about twice the 262–266 s the owner
+measured on an idle laptop: the shards alone took 656 slot-seconds then and 1,220 to 1,585 now.
+
+| Run | Wall | Load at start | Until joined | To first shard (builds) | Shards (slot-seconds, utilisation) | Hand-over gaps | Tests |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| SSH 5 | 525 s | 85 | 0 s | 44 s (35 s) | 481 s (1,380, 96 %) | 0.09 s mean | 5,860 passed, 2 failed |
+| fleet 5 | 570 s | 112 | 2.3 s | 47 s (45 s; fetch 107 KB in 0.1 s) | 522 s (1,517, 97 %) | 0.07 s mean | 5,860 passed, 2 failed |
+| SSH 6 | 614 s | 141 | 0 s | 46 s (36 s) | 567 s (1,585, 93 %) | 0.09 s mean | 5,860 passed, 2 failed |
+| fleet 6 | 456 s | 88 | 3.1 s | 41 s (38 s; fetch 107 KB in 0.1 s) | 414 s (1,220, 98 %) | 0.07 s mean | 5,860 passed, 2 failed |
+
+(The 2 failures are the same `ContentExportAppendRenderingTests` cases in every run, as in the owner's baseline.)
+
+- **What fleet mode costs.** About 2 to 5 s until the agent joins (it looks for new runs every 2 s), and 0.1 s to
+  fetch the delta. Hand-overs between shards are as fast as SSH mode's (0.07 vs 0.09 s), and slots stay 97 to 98 %
+  busy.
+- **Where the time goes.** 93 to 98 % of every run is test execution, the rest building and starting. That part varies
+  with machine load far more than with the mode: the two modes' means (570 s and 513 s) are within the noise.
+- **A trap found on the way: scheduling class.** SSH mode runs the local host's jobs as children of the client, so
+  they inherit its scheduling. Started from this tool's shell (`SCHED_IDLE`), SSH runs took 843 to 1,122 s, because
+  under load they only got idle CPU time. The fleet agent runs as a service under `SCHED_OTHER`. The table's runs
+  started both clients through `systemd-run --user`. Practical point: start `flock test` from a normal shell, and run
+  agents as services.
+- **Restart mid-run.** In one run the agent was restarted (to move its flock home) while preparing. It left the run,
+  rejoined as a new silo, fetched and built from scratch, and the run passed: 669 s.
+
 ## Builds on later runs
 
 Every run used to rebuild NEXT's test projects from scratch: Cloud.Tests took 80 to 135 s on every run in the sandbox,
