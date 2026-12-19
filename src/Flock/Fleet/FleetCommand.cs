@@ -55,7 +55,21 @@ public static class FleetCommand
     {
         await using var c = await ClientAsync(fleetFile, log, ct);
         if (c is null)
+        {
+            // No agent of this protocol to connect to (or no store): say what Redis knows.
+            try
+            {
+                var cfg = FleetConfig.Load(fleetFile);
+                using var tls = FleetTls.Load(cfg.TlsDir);
+                var report = await FleetDiagnostics.ReadAsync(cfg, tls, ct);
+                if (report.StoreProblem is { } problem)
+                    log.WriteLine($"flock: {problem}: {cfg.Redis}");
+                else
+                    PrintOtherProtocols(stdout, report.Members, live: m => m.Live(DateTimeOffset.UtcNow), all: true);
+            }
+            catch (Exception ex) when (ex is FleetConfigException or FleetCertException) { /* ClientAsync said it */ }
             return ExitCodes.Failed;
+        }
         var fleet = c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
         var machines = await fleet.GetMachines();
         var runs = await fleet.GetActiveRuns();
@@ -71,11 +85,32 @@ public static class FleetCommand
             if (s.Tools is { Length: > 0 } || s.MissingTools is { Length: > 0 })
                 stdout.WriteLine($"{"",-12} tools: {string.Join(" ", (s.Tools ?? []).Concat((s.MissingTools ?? []).Select(t => "!" + t)))}");
         }
+        try
+        {
+            using var tls = FleetTls.Load(c.Config.TlsDir);
+            var report = await FleetDiagnostics.ReadAsync(c.Config, tls, ct);
+            PrintOtherProtocols(stdout, report.Members, live: m => m.Live(DateTimeOffset.UtcNow), all: false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* best effort */ }
         if (machines.Any(m => m.Status.Transient))
             stdout.WriteLine("* transient: comes and goes; run coordinators are placed elsewhere while another machine is there");
         foreach (var r in runs)
             stdout.WriteLine($"run {r.RunId} ({r.RepoName}) since {r.StartedAt.ToLocalTime():HH:mm:ss}");
         return ExitCodes.Passed;
+    }
+
+    private static void PrintOtherProtocols(TextWriter stdout, IReadOnlyList<MemberInfo> members, Func<MemberInfo, bool> live, bool all)
+    {
+        var shown = members.Where(m => (all || m.Protocol != FleetProtocol.Version) && live(m)).OrderBy(m => m.Protocol).ThenBy(m => m.SiloName).ToList();
+        if (shown.Count == 0)
+        {
+            if (all)
+                stdout.WriteLine($"no agent online in any protocol (this flock speaks fleet protocol {FleetProtocol.Version})");
+            return;
+        }
+        stdout.WriteLine($"in the store, live, by fleet protocol (this flock speaks {FleetProtocol.Version}):");
+        foreach (var m in shown)
+            stdout.WriteLine($"{m.SiloName,-12} {(m.Protocol == FleetProtocol.Version ? "compatible" : "incompatible"),-12} protocol {m.Protocol}  {m.Address}");
     }
 
     public static async Task<int> DrainAsync(string? fleetFile, string machine, bool off, TextWriter stdout, TextWriter log, CancellationToken ct)
@@ -240,15 +275,19 @@ public static class FleetCommand
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         FleetLogging.Configure(builder.Logging);
         builder.Logging.AddFilter("Orleans", LogLevel.Error);
+        builder.Logging.AddFilter("Microsoft.Extensions.Hosting", LogLevel.None);
         builder.UseOrleansClient(c => cfg.ConfigureClient(c, tls));
         var host = builder.Build();
         try
         {
-            await host.StartAsync(ct);
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            attempt.CancelAfter(TimeSpan.FromSeconds(20));
+            await host.StartAsync(attempt.Token);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            log.WriteLine($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {AgentCommand.FirstLine(ex)}");
+            var why = ex is OperationCanceledException ? "no gateway of this fleet protocol answered within 20 s" : AgentCommand.FirstLine(ex);
+            log.WriteLine($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {why}");
             host.Dispose();
             return null;
         }

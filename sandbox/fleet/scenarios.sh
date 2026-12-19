@@ -347,6 +347,26 @@ scenario_transient() {
   "$F" start agent-1 agent-2 agent-3 >/dev/null
 }
 
+scenario_diagnostics() {
+  begin diagnostics
+  ensure redis client
+  "$F" stop agent-1 agent-2 agent-3 >/dev/null 2>&1 || true
+  "$F" start agent-p2 | tee -a "$log"
+  sleep 15
+  say "only an agent of another protocol is online: fleet status, then flock test"
+  docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet status 2>&1 | tee -a "$log" || true
+  rm -f "$state/shared/planted-failure"
+  docker exec -w "$state/client/work/sample" flock-fleet-client dotnet /opt/flock/Flock.dll test --plan plan.json --fleet --agent-wait 20 2>&1 \
+    | grep -E "waiting|warning|flock:|no agent" | tee -a "$log" || true
+  say "a store that is not there"
+  sed 's/"redis": "127.0.0.1:6390"/"redis": "127.0.0.1:6399"/' "$state/client/fleet.json" > "$state/client/fleet-wrong-redis.json"
+  docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet status --fleet-file "$state/client/fleet-wrong-redis.json" 2>&1 | grep -v "^\s*at " | tail -n 3 | tee -a "$log" || true
+  say "a certificate from another CA"
+  dotnet "$here/../.out/flock/Flock.dll" fleet status --fleet-file "$state/rogue/fleet.json" 2>&1 | grep -v "^\s*at " | tail -n 3 | tee -a "$log" || true
+  "$F" kill agent-p2 >/dev/null 2>&1 || true
+  "$F" start agent-1 agent-2 agent-3 >/dev/null
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -370,7 +390,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

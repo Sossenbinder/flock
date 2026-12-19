@@ -384,6 +384,22 @@ Sandbox (`scenarios.sh transient`): agent-1 and agent-2 half loaded with busy lo
 Killing transient agent-3 while it ran a shard: its shard went back to the queue after 4.7 s, the run passed (57 s,
 32 tests), and the coordinator activated once, at the start: no failover.
 
+## When no agent shows up: diagnostics
+
+`flock test --fleet` and `flock fleet status` read the store's membership tables of every fleet protocol directly
+(`flock/members/<clusterId>-p<N>` in Redis, over the same mutual TLS), so they can say why there is no agent:
+
+| Situation | What flock says (sandbox, `scenarios.sh diagnostics`) |
+| --- | --- |
+| Only agents of another protocol online | `flock test`: "waiting for fleet sandbox-p2: no agent online speaks fleet protocol 2 (this flock's); agents of other protocols are online (protocol 3: agent-p2): update flock there, e.g. flock fleet add-machine again, or use a matching flock here", every 20 s, then gives up with the same reason. `flock fleet status`: "agent-p2  incompatible  protocol 3  127.0.0.1:11115@…" |
+| The store is not reachable | "the store is unreachable (is Redis running, and is the address in fleet.json right?): 127.0.0.1:6399", at once |
+| This machine's certificate is not from the fleet's CA | "the store rejected this machine's certificate (it is not from this fleet's CA, or it expired): 127.0.0.1:6390", at once |
+| No agent ever / none now | "no agent has ever joined this fleet on this protocol …" or "no agent online; the last one seen was desktop at 18:40" |
+
+A member counts as live when Orleans says active and it wrote its I-am-alive within two minutes: a machine that died
+alone is never declared dead by anyone. The Orleans client otherwise searches for a gateway for minutes before
+failing; flock bounds each attempt to 20 s and diagnoses before and between attempts.
+
 ## One command per machine: `flock fleet add-machine`
 
 Run on the machine that holds the fleet CA (and its own `fleet.json`):

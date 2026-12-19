@@ -48,11 +48,18 @@ public static class FleetRun
         if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
 
+        string? noAgentReason = null;
         try
         {
             var machines = await fleetGrain.GetMachines();
             log($"fleet {cfg.OrleansClusterId}: {machines.Count(m => m.Online)} agent(s) online"
                 + (machines.Length > 0 ? ": " + string.Join(", ", machines.Where(m => m.Online).Select(Describe)) : ""));
+            if (!machines.Any(m => m.Online))
+            {
+                noAgentReason = await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, ct);
+                if (noAgentReason is not null)
+                    log($"warning: {noAgentReason}; waiting up to {o.AgentWaitSeconds} s for one");
+            }
         }
         catch (Exception ex) { log($"warning: cannot list the fleet's machines: {ex.Message}"); }
 
@@ -137,7 +144,9 @@ public static class FleetRun
                 if (noAgentSince.Elapsed > wait)
                 {
                     cancelSent = true;
-                    var why = inRun.Count == 0 ? $"no agent joined within {wait.TotalSeconds:0} s"
+                    var reason = inRun.Count == 0 ? await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, CancellationToken.None) ?? noAgentReason : null;
+                    var why = inRun.Count == 0
+                        ? $"no agent joined within {wait.TotalSeconds:0} s" + (reason is null ? "" : $" ({reason})")
                         : lastMissing is { Length: > 0 } ? $"no machine in the run can take the queued shards (missing: {string.Join(", ", lastMissing)})"
                         : $"no agent left in the run for {wait.TotalSeconds:0} s";
                     log($"flock: {why}; giving up");
@@ -203,28 +212,45 @@ public static class FleetRun
     private static async Task<IHost?> ConnectAsync(FleetConfig cfg, FleetTls tls, Action<string> log, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
+        // Look first: a store problem ends it now; missing compatible agents are worth saying before waiting.
+        var why = await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, ct);
+        if (why is not null && why.StartsWith("the store", StringComparison.Ordinal))
+        {
+            log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {why}");
+            return null;
+        }
+        if (why is not null)
+            log($"waiting for fleet {cfg.OrleansClusterId}: {why}");
         while (true)
         {
             var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
             FleetLogging.Configure(builder.Logging);
             builder.Logging.AddFilter("Orleans", Microsoft.Extensions.Logging.LogLevel.Error);
+            builder.Logging.AddFilter("Microsoft.Extensions.Hosting", Microsoft.Extensions.Logging.LogLevel.None);
             builder.UseOrleansClient(c => cfg.ConfigureClient(c, tls));
             var host = builder.Build();
             try
             {
-                await host.StartAsync(ct);
+                // Orleans keeps looking for a gateway for minutes; ask again (and re-diagnose) every 20 s instead.
+                using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    attempt.CancelAfter(TimeSpan.FromSeconds(20));
+                    try { await host.StartAsync(attempt.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("no gateway answered within 20 s"); }
+                }
                 log($"connected to fleet {cfg.OrleansClusterId} (store {cfg.Redis})");
                 return host;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 host.Dispose();
+                why = await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, ct) ?? AgentCommand.FirstLine(ex);
                 if (sw.Elapsed > TimeSpan.FromSeconds(60))
                 {
-                    log($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {AgentCommand.FirstLine(ex)}");
+                    log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {why}");
                     return null;
                 }
-                log($"waiting for fleet {cfg.OrleansClusterId}: {AgentCommand.FirstLine(ex)}");
+                log($"waiting for fleet {cfg.OrleansClusterId}: {why}");
                 await Task.Delay(TimeSpan.FromSeconds(3), ct);
             }
             catch (OperationCanceledException)
