@@ -243,7 +243,30 @@ scenario_mismatch() {
   "$F" kill rogue agent-p2 >/dev/null 2>&1 || true
 }
 
-all=(normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch)
+scenario_security() {
+  begin security
+  ensure redis client agent-1 agent-2
+  # The client's git/results port is open only while a run is in flight.
+  start_run plan.json
+  wait_for "serving the snapshot" 60
+  local port name probe
+  for port in 6390 11111 30001 7480; do
+    case "$port" in 6390) name=redis ;; 11111) name="agent-1 silo" ;; 30001) name="agent-1 gateway" ;; 7480) name="client git/results" ;; esac
+    for who in none rogue client; do
+      local args=(-connect "127.0.0.1:$port" -servername flock-fleet -CAfile "$state/ca/ca.crt")
+      [ "$who" = rogue ] && args+=(-cert "$state/rogue/tls/node.crt" -key "$state/rogue/tls/node.key")
+      [ "$who" = client ] && args+=(-cert "$state/client/tls/node.crt" -key "$state/client/tls/node.key")
+      # Send a byte after the handshake: TLS 1.3 servers reject a missing or foreign client certificate only then.
+      probe="$(printf 'x' | timeout 5 openssl s_client "${args[@]}" -ign_eof 2>&1 || true)"
+      local verdict="accepted"
+      echo "$probe" | grep -qiE "alert|handshake failure|certificate required|unknown ca|bad certificate|errno|Connection refused|unexpected eof" && verdict="rejected"
+      printf '%-20s %-7s %s (%s)\n' "$name" "$who" "$verdict" "$(echo "$probe" | grep -oiE "alert [a-z ]+|certificate required|unknown ca|Verify return code: [0-9]+ \([a-z ]+\)" | head -1)" | tee -a "$log"
+    done
+  done
+  finish_run
+}
+
+all=(normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch security)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

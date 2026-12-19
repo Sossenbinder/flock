@@ -78,7 +78,24 @@ function apply(m, e) {
       for (const s of e.shards || []) m.shards.set(s.id, s);
       break;
     case "hostJoined":
-      Object.assign(host(m, e.host), { status: "joined", slots: e.slots ?? host(m, e.host).slots, reason: e.reason });
+      Object.assign(host(m, e.host), { status: "joined", slots: e.slots ?? host(m, e.host).slots, reason: e.reason, fleet: m.info?.mode === "fleet" });
+      break;
+    // Fleet mode (docs/fleet.md): live machine resources, the git transfer, and where the run's coordinator lives.
+    case "machineStatus":
+      host(m, e.host).machine = {
+        cpus: e.cpus, load: e.cpuLoad, free: e.memoryAvailableMb, total: e.memoryTotalMb, busy: e.busySlots, version: e.version, online: e.online,
+      };
+      break;
+    case "codeTransferred":
+      host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds };
+      break;
+    case "coordinatorActivated":
+      for (const h of m.hosts.values()) h.coordinator = false;
+      host(m, e.host).coordinator = true;
+      m.coordinator = e.host;
+      break;
+    case "runCancelled":
+      m.cancelReason = e.reason;
       break;
     case "hostSkipped":
       Object.assign(host(m, e.host), { status: "skipped", reason: e.reason });
@@ -365,7 +382,22 @@ function purgedBadge(p) {
   return `<span class="env-badge purged" title="${esc(tip)}">old env purged</span>`;
 }
 
+function fmtBytes(b) {
+  return b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${(b / 1024 / 1024).toFixed(1)} MiB`;
+}
+
 function hostDetail(h) {
+  if (h.status === "joined" && h.fleet) {
+    const mc = h.machine;
+    return [
+      "fleet agent",
+      plural(h.slots, "slot"),
+      mc ? `${mc.cpus} CPUs at ${Math.round(100 * (mc.load ?? 0))} %` : null,
+      mc ? `${(mc.free / 1024).toFixed(1)} GB free` : null,
+      h.transfer ? `fetched ${fmtBytes(h.transfer.bytes)}` : null,
+      h.coordinator ? "runs the coordinator" : null,
+    ].filter(Boolean).join(" · ");
+  }
   if (h.status === "joined") return [h.ssh || "this machine", plural(h.slots, "slot")].join(" · ");
   if (h.status === "pending") return "probing…";
   return `${h.status}${h.reason ? `: ${h.reason.split("\n")[0]}` : ""}`;
