@@ -126,7 +126,8 @@ Each decision with its reason. "Verified" means checked in this session against 
      nobody is declared dead and new runs cannot start.
    - Grain state entries expire 7 days after their last write; the membership table never expires.
 7. **Faster, simpler failure detection.**
-   - Probe timeout 3 s with 3 missed probes; a killed machine was declared dead in about 3 s, a paused one in 6 s.
+   - Probe timeout 3 s with 3 missed probes; a killed machine was declared dead in 3 to 6 s, a paused one in 6 to
+     11 s across runs.
    - Orleans 10's connection-liveness check is off (verified in the decompiled `ClusterHealthMonitor`). It suppresses
      death votes while the connection to the suspect saw a message within probe cycle × missed probes, which is
      36 s here. That protects busy servers from GC-pause false positives, but a paused machine then stayed "alive"
@@ -268,14 +269,14 @@ What protects what, and what does not.
 - **Redis is a single point of failure.** Without it no run can start, and death detection stops. It needs a machine
   that is always on; the laptop is not one.
 - **Sleeping machines.** A suspended laptop is a paused silo:
-  - its attempts move after about 6 s, and on wake-up it rejoins as a new silo;
+  - its attempts move after 6 to 11 s, and on wake-up it rejoins as a new silo;
   - its in-flight test processes are killed on wake-up, but processes started outside flock's job control would
     not be.
   - If the client laptop sleeps, the run grain cancels the run after 120 s.
 - **The `[UnsafeAccessor]` into Orleans' internal `EnvironmentStatistics` constructor** can break on an Orleans
   upgrade. The failure is loud: a `MissingMethodException` at the first placement.
 - **The coordinator can land on the evening desktop.** Placement only looks at load, and the desktop is usually
-  idle. When the desktop shuts down, the coordinator moves (seen: 5 to 6 s), but the run pays for one failover.
+  idle. When the desktop shuts down, the coordinator moves (seen: 5 to 9 s), but the run pays for one failover.
   Placement could exclude machines that announce they are transient; not built.
 - **Orleans 10 reactivated the run grain on a surviving silo when another silo died**, even when the grain's own
   silo was fine (kill and churn scenarios). Nothing was lost and the client re-polled. I assume this comes from
