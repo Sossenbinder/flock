@@ -375,3 +375,18 @@ public sealed class RunQueueTests
         Assert.True(q.EventsSince(0, upTo: q.State.NextSeq).Done);
     }
 }
+
+public sealed class StablePlacementTests
+{
+    private static readonly Orleans.Runtime.SiloAddress A = Orleans.Runtime.SiloAddress.New(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 1), 1);
+    private static readonly Orleans.Runtime.SiloAddress B = Orleans.Runtime.SiloAddress.New(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 2), 1);
+    private static readonly Orleans.Runtime.SiloAddress C = Orleans.Runtime.SiloAddress.New(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 3), 1);
+
+    [Fact]
+    public void Transient_silos_are_offered_only_when_nothing_else_is_there()
+    {
+        Assert.Equal([A, C], StablePlacement.Prefer([A, B, C], s => s == B));
+        Assert.Equal([B], StablePlacement.Prefer([B], s => s == B));
+        Assert.Equal([A, B], StablePlacement.Prefer([A, B], _ => true));
+    }
+}

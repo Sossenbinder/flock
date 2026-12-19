@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Flock</RootNamespace>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- ORLEANSEXP004: silo metadata and placement filters (StablePlacement.cs) are marked experimental in Orleans 10.4. -->
+    <NoWarn>$(NoWarn);ORLEANSEXP004</NoWarn>
 
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>flock</ToolCommandName>

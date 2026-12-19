@@ -6,6 +6,8 @@ using Microsoft.Extensions.Hosting;
 using Orleans.Configuration;
 using Orleans.Connections.Security;
 using Orleans.Hosting;
+using Orleans.Placement;
+using Orleans.Runtime.MembershipService.SiloMetadata;
 using StackExchange.Redis;
 
 namespace Flock.Fleet;
@@ -33,7 +35,8 @@ public sealed record FleetConfig(
     int ClientPort = 7480,
     string? Dotnet = null,
     string? FlockHome = null,
-    double ProbeTimeoutSeconds = 3)
+    double ProbeTimeoutSeconds = 3,
+    bool Transient = false)
 {
     public static string DefaultPath =>
         Environment.GetEnvironmentVariable("FLOCK_FLEET_FILE") is { Length: > 0 } p
@@ -120,6 +123,9 @@ public sealed record FleetConfig(
             o.ServiceId = ServiceId;
         });
         silo.Configure<SiloOptions>(o => o.SiloName = name);
+        // Coordinators prefer silos of machines that stay (StablePlacement); this one says whether it does.
+        silo.UseSiloMetadata(new Dictionary<string, string> { [StablePlacement.TransientKey] = Transient ? "true" : "false" });
+        silo.Services.AddPlacementFilter<PreferStableSilosStrategy, PreferStableSilosDirector>(ServiceLifetime.Singleton);
         silo.UseRedisClustering(o => o.ConfigurationOptions = RedisOptions(tls));
         silo.AddRedisGrainStorage(FleetStorage.Name, o =>
         {

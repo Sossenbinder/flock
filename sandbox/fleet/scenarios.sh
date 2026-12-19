@@ -309,6 +309,44 @@ scenario_add_machine() {
   finish_run
 }
 
+coordinators() { # run ids... -> the host each run's coordinator started on
+  for id in "$@"; do
+    python3 -c "import json,sys; print(next((json.loads(l)['host'] for l in open(sys.argv[1]) if '\"coordinatorActivated\"' in l), '?'))" \
+      "$state/client/state/flock/runs/$id/events.jsonl"
+  done | sort | uniq -c | tr '\n' ' '
+}
+
+scenario_transient() {
+  begin transient
+  local ids=()
+  for phase in plain transient; do
+    if [ "$phase" = transient ]; then FLEET_TRANSIENT=agent-3 "$F" setup >/dev/null 2>&1; else "$F" setup >/dev/null 2>&1; fi
+    grep -h '"transient"' "$state/agent-3/fleet.json" | tee -a "$log" || say "agent-3 is not transient"
+    "$F" start agent-1 agent-2 agent-3 >/dev/null
+    sleep 14
+    "$F" load agent-1 2 | tee -a "$log"; "$F" load agent-2 1 | tee -a "$log"
+    sleep 10
+    ids=()
+    for i in 1 2 3 4; do
+      start_run plan.json
+      finish_run > /dev/null
+      ids+=("$last_run")
+    done
+    say "$phase: agent-1 and agent-2 half loaded, agent-3 idle; coordinators of 4 runs: $(coordinators "${ids[@]}")"
+  done
+  say "agent-3 transient: kill it while it runs a shard"
+  start_run plan-12.json
+  wait_for "\[agent-3\] .* started" 120
+  sleep 3
+  mark "kill agent-3 (transient)"
+  "$F" kill agent-3 | tee -a "$log"
+  finish_run
+  say "coordinator moves in that run: $(grep -c 'coordinatorActivated' "$state/client/state/flock/runs/$last_run/events.jsonl") activation event(s)"
+  "$F" unload agent-1 >/dev/null; "$F" unload agent-2 >/dev/null
+  "$F" setup >/dev/null 2>&1
+  "$F" start agent-1 agent-2 agent-3 >/dev/null
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -332,7 +370,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

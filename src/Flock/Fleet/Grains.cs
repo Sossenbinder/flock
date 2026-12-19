@@ -80,6 +80,7 @@ public sealed class RunGrainOptions
 }
 
 [ResourceOptimizedPlacement]
+[PreferStableSilos]
 public sealed class FleetGrain(
     [PersistentState("fleet", FleetStorage.Name)] IPersistentState<List<ActiveRun>> runs,
     IClusterMembershipService membership) : Grain, IFleetGrain
@@ -148,6 +149,7 @@ public sealed class MachineGrain(IGrainFactory grains) : Grain, IMachineGrain
 /// expires attempts nobody renews, and cancels the run when its client is gone.
 /// </summary>
 [ResourceOptimizedPlacement]
+[PreferStableSilos]
 public sealed class RunGrain(
     [PersistentState("run", FleetStorage.Name)] IPersistentState<RunState> store,
     IClusterMembershipService membership,

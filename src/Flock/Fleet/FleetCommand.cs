@@ -65,12 +65,14 @@ public static class FleetCommand
         {
             var s = m.Status;
             var age = DateTimeOffset.UtcNow - s.At;
-            var state = !m.Online ? "offline" : age > TimeSpan.FromSeconds(15) ? "stale" : "online";
+            var state = !m.Online ? "offline" : age > TimeSpan.FromSeconds(15) ? "stale" : s.Transient ? "online*" : "online";
             var envs = s.Environments.Length == 0 ? "-" : string.Join(" ", s.Environments.Select(e => $"{e.Repo}/{e.EnvKey}:{(e.Ready ? "warm" : e.Alive ? "starting" : "down")}"));
             stdout.WriteLine($"{s.Name,-12} {state,-8} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version,-8} {envs}");
             if (s.Tools is { Length: > 0 } || s.MissingTools is { Length: > 0 })
                 stdout.WriteLine($"{"",-12} tools: {string.Join(" ", (s.Tools ?? []).Concat((s.MissingTools ?? []).Select(t => "!" + t)))}");
         }
+        if (machines.Any(m => m.Status.Transient))
+            stdout.WriteLine("* transient: comes and goes; run coordinators are placed elsewhere while another machine is there");
         foreach (var r in runs)
             stdout.WriteLine($"run {r.RunId} ({r.RepoName}) since {r.StartedAt.ToLocalTime():HH:mm:ss}");
         return ExitCodes.Passed;

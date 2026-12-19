@@ -21,7 +21,8 @@ public sealed record AgentCliOptions(
     int? GatewayPort);
 
 /// <summary>What the agent knows about itself; shared by every silo generation of one <c>flock agent</c> process.</summary>
-public sealed record AgentOptions(string Name, int Slots, string FlockHome, string? Dotnet, string ResultsDir)
+/// <param name="Transient">The machine comes and goes (fleet.json <c>transient</c>): coordinators are not placed on it while others are there.</param>
+public sealed record AgentOptions(string Name, int Slots, string FlockHome, string? Dotnet, string ResultsDir, bool Transient = false)
 {
     /// <summary>When the coordinator cannot be reached for this long, the agent gives up an attempt or a run.</summary>
     public TimeSpan OrphanTimeout { get; init; } = TimeSpan.FromMinutes(3);
@@ -67,7 +68,7 @@ public static class AgentCommand
             return ExitCodes.Usage;
         }
         var flockHome = cfg.FlockHome ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".flock");
-        var options = new AgentOptions(name, cfg.Slots, flockHome, cfg.Dotnet, Path.Combine(flockHome, "fleet-results"));
+        var options = new AgentOptions(name, cfg.Slots, flockHome, cfg.Dotnet, Path.Combine(flockHome, "fleet-results"), cfg.Transient);
         var advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
         var monitor = new ResourceMonitor();
         monitor.Sample();
@@ -292,7 +293,8 @@ public sealed class AgentWorker(
         Name, SiloId, FleetProtocol.FlockVersion, FleetProtocol.Version, s.Cpus, s.CpuLoad, s.MemoryTotalMb, s.MemoryAvailableMb,
         options.Slots, Volatile.Read(ref _busy), _docker, _dotnet, _envs, _joined.Keys.ToArray(), DateTimeOffset.UtcNow,
         _tools.Known.Where(t => t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
-        _tools.Known.Where(t => !t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray());
+        _tools.Known.Where(t => !t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
+        options.Transient);
 
     private async Task ProbeToolsAsync(CancellationToken ct)
     {

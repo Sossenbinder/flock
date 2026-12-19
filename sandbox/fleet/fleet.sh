@@ -14,6 +14,7 @@
 #
 # FLEET_DOTNET=<dir> (at setup and start): agents build and test with the dotnet in that host directory, mounted
 # read-only at the same path (e.g. ~/.dotnet with a newer SDK than the image's).
+# FLEET_TRANSIENT="<agent> ..." (at setup): mark these agents transient in their fleet.json (coordinators avoid them).
 # FLEET_AGENT_MEMORY=<size> (at start): one memory limit for every agent (NEXT's Cloud.Tests needs more than 6g).
 # FLEET_PLAYWRIGHT=<dir> (at start): a host Playwright browser cache (~/.cache/ms-playwright) for the agents, read-only.
 #
@@ -51,7 +52,9 @@ die() { echo "fleet.sh: $*" >&2; exit 2; }
 flock_local() { dotnet "$out/Flock.dll" "$@"; }
 
 write_config() { # name dir slots silo gateway
-  local dotnet_line=""
+  local dotnet_line="" transient_line=""
+  case " ${FLEET_TRANSIENT:-} " in *" $1 "*) transient_line="
+  \"transient\": true," ;; esac
   [ -n "${FLEET_DOTNET:-}" ] && dotnet_line="
   \"dotnet\": \"$FLEET_DOTNET/dotnet\","
   cat > "$2/fleet.json" <<EOF
@@ -64,7 +67,7 @@ write_config() { # name dir slots silo gateway
   "slots": $3,
   "siloPort": $4,
   "gatewayPort": $5,
-  "clientPort": $client_port,$dotnet_line
+  "clientPort": $client_port,$dotnet_line$transient_line
   "flockHome": "$2/flock-home"
 }
 EOF

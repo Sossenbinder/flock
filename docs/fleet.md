@@ -361,6 +361,29 @@ anyway. `machineStatus` events and `flock fleet status` list each machine's chec
 When the machines in a run cannot take any of the queued shards, the client warns, naming the tool, and gives up after
 `--agent-wait`, unless a machine that has it joins. This changed the grain interface, so the fleet protocol is now 2.
 
+## Transient machines: coordinators stay off them
+
+A machine that comes and goes (the evening desktop) says so in its `fleet.json` (`"transient": true`, or
+`add-machine --transient`). Its silo carries that as Orleans silo metadata. The run and fleet grains have a placement
+filter, `[PreferStableSilos]` (`StablePlacement.cs`, on Orleans' placement-filter API, marked experimental in
+10.4 as ORLEANSEXP004), which offers the resource-optimized director only non-transient silos when there are any,
+and falls back to transient ones when nothing else is online. Shards still run on transient machines as on any
+other; only the coordinator avoids them, so a desktop shutting down costs its shards a requeue but never moves the run.
+`flock fleet status` marks transient machines `online*`.
+
+Decision: a custom filter rather than Orleans' `PreferredMatchSiloMetadataPlacementFilter`, which prefers silos
+matching the metadata of the silo making the decision: a call arriving at the desktop would prefer the desktop.
+
+Sandbox (`scenarios.sh transient`): agent-1 and agent-2 half loaded with busy loops, agent-3 idle, four runs each.
+
+| agent-3 | Coordinators of 4 runs |
+| --- | --- |
+| not transient | agent-3 2, agent-1 1, agent-2 1 (resource-optimized placement likes the idle machine) |
+| transient | agent-1 4 |
+
+Killing transient agent-3 while it ran a shard: its shard went back to the queue after 4.7 s, the run passed (57 s,
+32 tests), and the coordinator activated once, at the start: no failover.
+
 ## One command per machine: `flock fleet add-machine`
 
 Run on the machine that holds the fleet CA (and its own `fleet.json`):
@@ -511,9 +534,8 @@ What protects what, and what does not.
   - If the client laptop sleeps, the run grain cancels the run after 120 s.
 - **The `[UnsafeAccessor]` into Orleans' internal `EnvironmentStatistics` constructor** can break on an Orleans
   upgrade. The failure is loud: a `MissingMethodException` at the first placement.
-- **The coordinator can land on the evening desktop.** Placement only looks at load, and the desktop is usually
-  idle. When the desktop shuts down, the coordinator moves (seen: 5 to 9 s), but the run pays for one failover.
-  Placement could exclude machines that announce they are transient; not built.
+- **The coordinator on a transient machine.** Solved for machines marked transient (above). An unmarked machine
+  that disappears still costs one coordinator failover (seen: 5 to 9 s).
 - **Orleans 10 reactivated the run grain on a surviving silo when another silo died**, even when the grain's own
   silo was fine (kill and churn scenarios). Nothing was lost and the client re-polled. I assume this comes from
   grain-directory partitions moving, but did not confirm the cause in Orleans' source.

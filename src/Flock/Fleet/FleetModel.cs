@@ -47,7 +47,8 @@ public sealed record MachineStatus(
     string[] Runs,
     DateTimeOffset At,
     string[]? Tools = null,
-    string[]? MissingTools = null);
+    string[]? MissingTools = null,
+    bool Transient = false);
 
 /// <summary>A machine as the fleet sees it: its last status and whether its silo is still a cluster member.</summary>
 [GenerateSerializer, Immutable]
