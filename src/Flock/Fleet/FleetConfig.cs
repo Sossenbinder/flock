@@ -123,9 +123,7 @@ public sealed record FleetConfig(
             o.ServiceId = ServiceId;
         });
         silo.Configure<SiloOptions>(o => o.SiloName = name);
-        // Coordinators prefer silos of machines that stay (StablePlacement); this one says whether it does.
-        silo.UseSiloMetadata(new Dictionary<string, string> { [StablePlacement.TransientKey] = Transient ? "true" : "false" });
-        silo.Services.AddPlacementFilter<PreferStableSilosStrategy, PreferStableSilosDirector>(ServiceLifetime.Singleton);
+        AddFleetPlacement(silo, Transient);
         silo.UseRedisClustering(o => o.ConfigurationOptions = RedisOptions(tls));
         silo.AddRedisGrainStorage(FleetStorage.Name, o =>
         {
@@ -152,6 +150,16 @@ public sealed record FleetConfig(
         silo.Services.Configure<GrainCollectionOptions>(o => o.CollectionAge = TimeSpan.FromMinutes(30));
         // Every fleet grain call is short; a call to a silo that just died should fail fast rather than after 30 s.
         silo.Services.Configure<SiloMessagingOptions>(o => o.ResponseTimeout = TimeSpan.FromSeconds(15));
+    }
+
+    /// <summary>
+    /// What every silo that hosts fleet grains needs for their placement: its transient flag as silo metadata, and the
+    /// filter that keeps coordinators on machines that stay (<see cref="StablePlacement"/>).
+    /// </summary>
+    public static void AddFleetPlacement(ISiloBuilder silo, bool transient)
+    {
+        silo.UseSiloMetadata(new Dictionary<string, string> { [StablePlacement.TransientKey] = transient ? "true" : "false" });
+        silo.Services.AddPlacementFilter<PreferStableSilosStrategy, PreferStableSilosDirector>(ServiceLifetime.Singleton);
     }
 
     public void ConfigureClient(IClientBuilder client, FleetTls tls)

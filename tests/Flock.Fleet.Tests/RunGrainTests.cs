@@ -86,6 +86,7 @@ public sealed class FleetClusterFixture : IAsyncLifetime
     {
         public void Configure(ISiloBuilder silo)
         {
+            FleetConfig.AddFleetPlacement(silo, transient: false);
             silo.Services.AddGrainStorage(FleetStorage.Name, (sp, _) => ActivatorUtilities.CreateInstance<SharedStorage>(sp));
             silo.Services.Configure<RunGrainOptions>(o =>
             {
