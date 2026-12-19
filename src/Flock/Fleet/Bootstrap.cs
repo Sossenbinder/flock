@@ -6,9 +6,10 @@ namespace Flock.Fleet;
 /// <param name="Advertise">This machine's LAN address: when set, it gets its own certificate and fleet.json.</param>
 /// <param name="StoreSsh">The always-on machine for Redis (<c>user@host</c>); Redis runs there in Docker.</param>
 /// <param name="StoreHost">The store's address as the fleet reaches it (default: the SSH host).</param>
+/// <param name="ClusterId">Null: keep the one in this machine's fleet.json (else "home"). Given and different from it: refused.</param>
 public sealed record InitOptions(
     string? CaDir,
-    string ClusterId,
+    string? ClusterId,
     string? Advertise = null,
     string? Name = null,
     string? StoreSsh = null,
@@ -26,11 +27,32 @@ public static class Bootstrap
 {
     public const string RedisImage = "redis:8.0.2-alpine";
 
+    public const string DefaultClusterId = "home";
+
     public static async Task<int> RunAsync(InitOptions o, TextWriter stdout, TextWriter log, CancellationToken ct)
     {
-        if (!PlanParser.SafeName().IsMatch(o.ClusterId))
+        // Read what is there before changing anything: a re-run keeps what the owner set up.
+        var fleetFile = o.FleetFile ?? FleetConfig.DefaultPath;
+        Dictionary<string, JsonElement>? existing = null;
+        if (o.Advertise is not null && File.Exists(fleetFile))
         {
-            log.WriteLine($"flock: cluster id '{o.ClusterId}' may only contain letters, digits, '.', '_' and '-'");
+            try { existing = ReadJsonObject(File.ReadAllText(fleetFile)); }
+            catch (JsonException ex)
+            {
+                log.WriteLine($"flock: {fleetFile} is not valid JSON ({ex.Message}); fix or remove it, then run init again");
+                return ExitCodes.Usage;
+            }
+        }
+        var had = existing is null ? null : Text(existing, "clusterId");
+        if (o.ClusterId is { } given && had is not null && given != had)
+        {
+            log.WriteLine($"flock: {fleetFile} is for fleet '{had}', not '{given}'; drop --cluster-id to keep it, or remove the file to start over");
+            return ExitCodes.Usage;
+        }
+        var clusterId = o.ClusterId ?? had ?? DefaultClusterId;
+        if (!PlanParser.SafeName().IsMatch(clusterId))
+        {
+            log.WriteLine($"flock: cluster id '{clusterId}' may only contain letters, digits, '.', '_' and '-'");
             return ExitCodes.Usage;
         }
         var caDir = o.CaDir ?? FleetCommand.DefaultCaDir;
@@ -38,7 +60,7 @@ public static class Bootstrap
             stdout.WriteLine($"fleet CA: {caDir} (existing, kept)");
         else
         {
-            FleetCerts.CreateCa(caDir, o.ClusterId);
+            FleetCerts.CreateCa(caDir, clusterId);
             stdout.WriteLine($"fleet CA: created in {caDir} (keep {FleetCerts.CaKey} on this machine only)");
         }
         using var ca = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(caDir, FleetCerts.CaCert));
@@ -48,7 +70,7 @@ public static class Bootstrap
         if (o.StoreSsh is { } ssh)
         {
             var host = o.StoreHost ?? AddMachine.SshHost(ssh);
-            store = $"{host}:{o.StorePort}";
+            store = HostPort(host, o.StorePort);
             var ok = await StartStoreAsync(ssh, host, o.StorePort, caDir, ca, stdout, root, ct);
             if (!ok)
             {
@@ -60,10 +82,17 @@ public static class Bootstrap
 
         if (o.Advertise is { } advertise)
         {
-            var name = o.Name ?? SafeHostName();
-            var tlsDir = FleetConfig.DefaultTlsDir;
+            var name = o.Name ?? (existing is null ? null : Text(existing, "name")) ?? SafeHostName();
+            if (!PlanParser.SafeName().IsMatch(name))
+            {
+                log.WriteLine($"flock: '{name}' may only contain letters, digits, '.', '_' and '-' (--name)");
+                return ExitCodes.Usage;
+            }
+            var tlsDir = existing is not null && Text(existing, "tlsDir") is { } t ? FleetConfig.ExpandHome(t) : FleetConfig.DefaultTlsDir;
             var nodeCert = Path.Combine(tlsDir, FleetCerts.NodeCert);
-            if (File.Exists(nodeCert) && AddMachine.CertificateFits(File.ReadAllText(nodeCert), ca, name, [advertise]))
+            var nodeKey = Path.Combine(tlsDir, FleetCerts.NodeKey);
+            if (File.Exists(nodeCert) && File.Exists(nodeKey) && AddMachine.CertificateFits(File.ReadAllText(nodeCert), ca, name, [advertise])
+                && KeyMatches(File.ReadAllText(nodeCert), File.ReadAllText(nodeKey)))
                 stdout.WriteLine($"{name}: certificate in {tlsDir} (existing, kept)");
             else
             {
@@ -72,27 +101,34 @@ public static class Bootstrap
                     File.SetUnixFileMode(tlsDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 stdout.WriteLine($"{name}: certificate issued for {name}, {advertise} into {tlsDir}");
             }
-            var fleetFile = o.FleetFile ?? FleetConfig.DefaultPath;
-            var existing = File.Exists(fleetFile) ? JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(fleetFile)) : null;
+            var redis = store ?? (existing is null ? null : Text(existing, "redis")) ?? "REDIS-HOST:6390";
             var cfg = new Dictionary<string, object?>
             {
-                ["clusterId"] = o.ClusterId,
-                ["redis"] = store ?? (existing?.TryGetValue("redis", out var r) == true ? r.GetString() : null) ?? "REDIS-HOST:6390",
-                ["tlsDir"] = tlsDir,
+                ["clusterId"] = clusterId,
+                ["redis"] = redis,
+                ["tlsDir"] = existing is not null && Text(existing, "tlsDir") is { } keepTls ? keepTls : tlsDir,
                 ["advertise"] = advertise,
                 ["name"] = name,
             };
             // Keep what the owner tuned (slots, ports, dotnet, transient, ...).
             foreach (var (k, v) in existing ?? [])
                 cfg.TryAdd(k, v);
-            Directory.CreateDirectory(Path.GetDirectoryName(fleetFile)!);
-            await File.WriteAllTextAsync(fleetFile, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }) + "\n", ct);
-            stdout.WriteLine($"{name}: wrote {fleetFile} (cluster {o.ClusterId}, store {cfg["redis"]}, advertise {advertise})");
-            root.AddRange(AddMachine.ClientRootSteps(await AddMachine.LocalFirewallAsync(ct), 7480));
+            var json = JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }) + "\n";
+            if (File.Exists(fleetFile) && File.ReadAllText(fleetFile) == json)
+                stdout.WriteLine($"{name}: {fleetFile} unchanged");
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(fleetFile)!);
+                await File.WriteAllTextAsync(fleetFile, json, ct);
+                stdout.WriteLine($"{name}: wrote {fleetFile} (cluster {clusterId}, store {redis}, advertise {advertise}" +
+                                 (existing is null ? ")" : "; other settings kept, comments dropped)"));
+            }
+            var config = FleetConfig.Load(fleetFile);
+            root.AddRange(AddMachine.ClientRootSteps(await AddMachine.LocalFirewallAsync(ct), config.ClientPort));
             if (store is not null)
             {
-                using var tls = FleetTls.Load(tlsDir);
-                var check = await FleetDiagnostics.ReadAsync(FleetConfig.Load(fleetFile), tls, ct);
+                using var tls = FleetTls.Load(config.TlsDir);
+                var check = await FleetDiagnostics.ReadAsync(config, tls, ct);
                 if (check.StoreProblem is { } p)
                 {
                     Print(stdout, root);
@@ -106,6 +142,38 @@ public static class Bootstrap
         Print(stdout, root);
         stdout.WriteLine("next: flock fleet add-machine <name> --ssh <user@host> for each machine (and flock fleet install-agent --start here, to run one on this machine too)");
         return ExitCodes.Passed;
+    }
+
+    /// <summary>A JSON object with comments and trailing commas allowed, as <see cref="FleetConfig.Load"/> reads it.</summary>
+    public static Dictionary<string, JsonElement> ReadJsonObject(string json)
+    {
+        using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new JsonException("not a JSON object");
+        return doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone(), StringComparer.Ordinal);
+    }
+
+    public static string? Text(IReadOnlyDictionary<string, JsonElement> obj, string key) =>
+        obj.TryGetValue(key, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } s ? s : null;
+
+    /// <summary><c>host:port</c>, with an IPv6 address in brackets.</summary>
+    public static string HostPort(string host, int port) =>
+        System.Net.IPAddress.TryParse(host, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+            ? $"[{host}]:{port}"
+            : $"{host}:{port}";
+
+    /// <summary>True when the private key belongs to the certificate.</summary>
+    public static bool KeyMatches(string certPem, string keyPem)
+    {
+        try
+        {
+            using var _ = X509Certificate2.CreateFromPem(certPem, keyPem);
+            return true;
+        }
+        catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     private static string SafeHostName()
@@ -122,8 +190,15 @@ public static class Bootstrap
             echo "user=$(id -un)"
             if command -v docker >/dev/null 2>&1; then docker info >/dev/null 2>&1 && echo docker=ok || echo docker=denied; else echo docker=missing; fi
             if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewall=firewalld
-            elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo firewall=ufw; fi
-            c="$HOME/.config/flock/redis/tls/node.crt"; [ -f "$c" ] && echo "cert=$(base64 -w0 < "$c")"
+            elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo firewall=ufw
+            elif command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1; then echo firewall=unknown; fi
+            d="$HOME/.config/flock/redis/tls"
+            [ -f "$d/node.crt" ] && echo "cert=$(base64 -w0 < "$d/node.crt")"
+            [ -s "$d/node.key" ] && echo key=yes
+            if [ -f "$d/node.crt" ] && [ -s "$d/node.key" ] && command -v openssl >/dev/null 2>&1; then
+              [ "$(openssl x509 -in "$d/node.crt" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$d/node.key" -pubout 2>/dev/null)" ] \
+                && echo keymatch=yes || echo keymatch=no
+            fi
             exit 0
             """), ct);
         if (!probe.Ok)
@@ -132,7 +207,7 @@ public static class Bootstrap
             return false;
         }
         var kv = probe.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(l => l.Split('=', 2)).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
+            .Select(l => l.Split('=', 2)).Where(p => p.Length == 2).GroupBy(p => p[0]).ToDictionary(g => g.Key, g => g.Last()[1]);
         var user = kv.GetValueOrDefault("user", "?");
         switch (kv.GetValueOrDefault("docker"))
         {
@@ -144,18 +219,11 @@ public static class Bootstrap
                 root.Add(new RootStep("this user may not use Docker", $"sudo usermod -aG docker {user}   # then run flock fleet init again", $"on {host}"));
                 return false;
         }
-        switch (kv.GetValueOrDefault("firewall"))
-        {
-            case "firewalld":
-                root.Add(new RootStep("let the fleet reach Redis", $"sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload", $"on {host}"));
-                break;
-            case "ufw":
-                root.Add(new RootStep("let the fleet reach Redis", $"sudo ufw allow {port}/tcp", $"on {host}"));
-                break;
-        }
+        root.AddRange(FirewallSteps(kv.GetValueOrDefault("firewall"), "let the fleet reach Redis", [port], $"on {host}"));
 
         string caPem = File.ReadAllText(Path.Combine(caDir, FleetCerts.CaCert)), certPem, keyPem;
-        var keep = kv.TryGetValue("cert", out var b64) && AddMachine.CertificateFits(System.Text.Encoding.ASCII.GetString(Convert.FromBase64String(b64)), ca, "redis", [host]);
+        var keep = kv.TryGetValue("cert", out var b64) && kv.GetValueOrDefault("key") == "yes" && kv.GetValueOrDefault("keymatch") != "no"
+                   && AddMachine.CertificateFits(System.Text.Encoding.ASCII.GetString(Convert.FromBase64String(b64)), ca, "redis", [host]);
         if (keep)
             (certPem, keyPem) = ("", "");
         else
@@ -173,29 +241,60 @@ public static class Bootstrap
         var bind = System.Net.IPAddress.TryParse(host, out _) ? host : "0.0.0.0";
         var start = await remote.RunScriptAsync(remote.NewScript()
             .Var("CA", caPem).Var("CERT", certPem).Var("KEY", keyPem).Var("PORT", port.ToString(System.Globalization.CultureInfo.InvariantCulture))
-            .Var("BIND", bind).Var("IMAGE", RedisImage).Line("""
-            umask 077
-            d="$HOME/.config/flock/redis"
-            mkdir -p "$d/tls" "$d/data" && chmod 700 "$d" || exit 1
-            printf '%s\n' "$CA" > "$d/tls/ca.crt"
-            if [ -n "$CERT" ]; then printf '%s\n' "$CERT" > "$d/tls/node.crt"; printf '%s\n' "$KEY" > "$d/tls/node.key"; fi
-            chmod 644 "$d/tls/ca.crt" "$d/tls/node.crt"; chmod 600 "$d/tls/node.key"
-            docker rm -f flock-redis >/dev/null 2>&1
-            docker run -d --name flock-redis --restart unless-stopped --network host --user "$(id -u):$(id -g)" \
-              -v "$d/tls:/tls:ro" -v "$d/data:/data" "$IMAGE" redis-server --port 0 --tls-port "$PORT" --bind "$BIND" \
-              --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt --tls-auth-clients yes \
-              --appendonly yes --appendfsync everysec --dir /data >/dev/null || exit 1
-            sleep 3
-            [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' flock-redis)" = "true 0" ] \
-              || { echo "Redis did not stay up:" >&2; docker logs flock-redis 2>&1 | tail -n 5 >&2; exit 1; }
-            """), ct);
+            .Var("BIND", bind).Var("IMAGE", RedisImage).Line(StoreScript), ct);
         if (!start.Ok)
         {
             stdout.WriteLine($"store: could not start Redis on {ssh}: {start.ErrorText}");
             return false;
         }
-        stdout.WriteLine($"store: Redis {RedisImage} running on {host}:{port} (mutual TLS, AOF in ~/.config/flock/redis/data, restarts with Docker); certificate {(keep ? "kept" : "issued")}");
+        var kept = start.StdOut.Contains("redis=kept", StringComparison.Ordinal);
+        stdout.WriteLine($"store: Redis {RedisImage} {(kept ? "already running, left alone," : "running")} on {HostPort(host, port)} " +
+                         $"(mutual TLS, AOF in ~/.config/flock/redis/data, restarts with Docker); certificate {(keep ? "kept" : "issued")}");
         return true;
+    }
+
+    /// <summary>
+    /// Leaves a running store alone when nothing about it changes (same image, port, bind, CA and certificate); otherwise
+    /// pulls the image first, so a failed pull never takes a working store down, and only then replaces the container.
+    /// The data directory survives either way.
+    /// </summary>
+    public const string StoreScript = """
+        umask 077
+        d="$HOME/.config/flock/redis"
+        mkdir -p "$d/tls" "$d/data" && chmod 700 "$d" || exit 1
+        want="$IMAGE $PORT $BIND $(printf '%s' "$CA" | sha256sum | cut -c1-16)"
+        cur="$(docker inspect -f '{{.State.Running}} {{index .Config.Labels "flock.config"}}' flock-redis 2>/dev/null)"
+        if [ -z "$CERT" ] && [ "$cur" = "true $want" ]; then echo redis=kept; exit 0; fi
+        docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE" >/dev/null || { echo "could not pull $IMAGE; the old store (if any) is untouched" >&2; exit 1; }
+        printf '%s\n' "$CA" > "$d/tls/ca.crt.new" && mv "$d/tls/ca.crt.new" "$d/tls/ca.crt" || exit 1
+        if [ -n "$CERT" ]; then
+          printf '%s\n' "$KEY" > "$d/tls/node.key.new" && printf '%s\n' "$CERT" > "$d/tls/node.crt.new" \
+            && mv "$d/tls/node.key.new" "$d/tls/node.key" && mv "$d/tls/node.crt.new" "$d/tls/node.crt" || exit 1
+        fi
+        chmod 644 "$d/tls/ca.crt" "$d/tls/node.crt"; chmod 600 "$d/tls/node.key"
+        docker rm -f flock-redis >/dev/null 2>&1
+        docker run -d --name flock-redis --restart unless-stopped --network host --user "$(id -u):$(id -g)" --label "flock.config=$want" \
+          -v "$d/tls:/tls:ro" -v "$d/data:/data" "$IMAGE" redis-server --port 0 --tls-port "$PORT" --bind "$BIND" \
+          --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt --tls-auth-clients yes \
+          --appendonly yes --appendfsync everysec --dir /data >/dev/null || exit 1
+        sleep 3
+        [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' flock-redis)" = "true 0" ] \
+          || { echo "Redis did not stay up:" >&2; docker logs flock-redis 2>&1 | tail -n 5 >&2; exit 1; }
+        echo redis=started
+        """;
+
+    /// <summary>Firewall commands to open <paramref name="ports"/>, for a firewall the probe saw (or could not read without root).</summary>
+    public static IReadOnlyList<RootStep> FirewallSteps(string? firewall, string reason, IReadOnlyList<int> ports, string? where)
+    {
+        var fw = $"sudo firewall-cmd --permanent {string.Join(' ', ports.Select(p => $"--add-port={p}/tcp"))} && sudo firewall-cmd --reload";
+        var ufw = $"sudo ufw allow {string.Join(',', ports)}/tcp";
+        return firewall switch
+        {
+            "firewalld" => [new RootStep(reason, fw, where)],
+            "ufw" => [new RootStep(reason, ufw, where)],
+            "unknown" => [new RootStep($"{reason} (a firewall is installed, but its state is unreadable without root; if it is on)", $"{ufw}   # or: {fw}", where)],
+            _ => [],
+        };
     }
 
     private static void Print(TextWriter stdout, IReadOnlyList<RootStep> steps)

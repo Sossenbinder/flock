@@ -99,7 +99,7 @@ agent.SetAction((parse, ct) => Flock.Fleet.AgentCommand.RunAsync(new Flock.Fleet
     parse.GetValue(agentSiloPortOption), parse.GetValue(agentGatewayPortOption)), Console.Error, ct));
 
 var caDirOption = new Option<string?>("--dir") { Description = $"CA directory (default: {Flock.Fleet.FleetCommand.DefaultCaDir})" };
-var clusterIdOption = new Option<string>("--cluster-id") { Description = "Fleet name, recorded in the CA", DefaultValueFactory = _ => "home" };
+var clusterIdOption = new Option<string?>("--cluster-id") { Description = "Fleet name, recorded in the CA (default: this machine's fleet.json, else home)" };
 var initAdvertiseOption = new Option<string?>("--advertise") { Description = "This machine's LAN address: also give it a certificate and fleet.json" };
 var initNameOption = new Option<string?>("--name") { Description = "This machine's name in the fleet (default: its host name)" };
 var initStoreSshOption = new Option<string?>("--store-ssh") { Description = "The always-on machine for Redis (user@host): start it there in Docker over SSH" };
@@ -113,8 +113,8 @@ var fleetInit = new Command("init",
 };
 fleetInit.SetAction((parse, ct) =>
     parse.GetValue(initAdvertiseOption) is null && parse.GetValue(initStoreSshOption) is null
-        ? Task.FromResult(Flock.Fleet.FleetCommand.Init(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption)!, Console.Out, Console.Error))
-        : Flock.Fleet.Bootstrap.RunAsync(new Flock.Fleet.InitOptions(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption)!,
+        ? Task.FromResult(Flock.Fleet.FleetCommand.Init(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption) ?? Flock.Fleet.Bootstrap.DefaultClusterId, Console.Out, Console.Error))
+        : Flock.Fleet.Bootstrap.RunAsync(new Flock.Fleet.InitOptions(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption),
             parse.GetValue(initAdvertiseOption), parse.GetValue(initNameOption), parse.GetValue(initStoreSshOption),
             parse.GetValue(initStoreHostOption), parse.GetValue(initStorePortOption), parse.GetValue(fleetFileOption)), Console.Out, Console.Error, ct));
 var certNameArg = new Argument<string>("name") { Description = "Machine (or client, or redis) the certificate is for" };
@@ -140,10 +140,10 @@ var addNameArg = new Argument<string>("name") { Description = "The machine's nam
 var addSshOption = new Option<string>("--ssh") { Description = "user@host or ssh://user@host:port (keys must work without prompts)", Required = true };
 var addSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP for its certificate (repeatable)", AllowMultipleArgumentsPerToken = true };
 var addAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach it at (default: first --san IP, else the SSH host)" };
-var addSlotsOption = new Option<int>("--slots") { Description = "Shards it runs at once", DefaultValueFactory = _ => 1 };
-var addSiloPortOption = new Option<int>("--silo-port") { DefaultValueFactory = _ => 11111 };
-var addGatewayPortOption = new Option<int>("--gateway-port") { DefaultValueFactory = _ => 30000 };
-var addTransientOption = new Option<bool>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators" };
+var addSlotsOption = new Option<int?>("--slots") { Description = "Shards it runs at once (default: what its fleet.json says, else 1)" };
+var addSiloPortOption = new Option<int?>("--silo-port") { Description = "Default: what its fleet.json says, else 11111" };
+var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = "Default: what its fleet.json says, else 30000" };
+var addTransientOption = new Option<bool?>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators (--transient false to undo; default: what its fleet.json says)" };
 var addRedisOption = new Option<string?>("--redis") { Description = "The store as that machine reaches it (default: this machine's fleet.json)" };
 var addJoinWaitOption = new Option<int>("--join-wait") { Description = "Seconds to wait for it to join", DefaultValueFactory = _ => 90 };
 var fleetAddMachine = new Command("add-machine",

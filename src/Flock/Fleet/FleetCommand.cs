@@ -68,6 +68,7 @@ public static class FleetCommand
                     PrintOtherProtocols(stdout, report.Members, live: m => m.Live(DateTimeOffset.UtcNow), all: true);
             }
             catch (Exception ex) when (ex is FleetConfigException or FleetCertException) { /* ClientAsync said it */ }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log.WriteLine($"flock: could not read the store: {ex.Message}"); }
             return ExitCodes.Failed;
         }
         var fleet = c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key);

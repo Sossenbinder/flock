@@ -10,10 +10,11 @@ public static class FleetProtocol
     /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
 #if FLEET_PROTOCOL_NEXT
     // Only for the sandbox's version-skew scenario: dotnet publish -p:FleetProtocolNext=true.
-    public const int Version = 3;
+    public const int Version = 4;
 #else
     // 2: shards carry required tools; Join reports what a machine lacks.
-    public const int Version = 2;
+    // 3: run and fleet grains carry a placement filter on silo metadata (transient machines); an older silo has neither.
+    public const int Version = 3;
 #endif
 
     /// <summary>The flock build, as reported by agents and clients.</summary>

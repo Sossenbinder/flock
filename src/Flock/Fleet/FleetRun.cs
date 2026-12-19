@@ -215,12 +215,14 @@ public static class FleetRun
     {
         var sw = Stopwatch.StartNew();
         // Look first: a store problem ends it now; missing compatible agents are worth saying before waiting.
-        var why = await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, ct);
-        if (why is not null && why.StartsWith("the store", StringComparison.Ordinal))
+        // A rejected certificate does not fix itself; an unreachable store may be restarting, so that one gets the 60 s.
+        var first = await FleetDiagnostics.DiagnoseAsync(cfg, tls, ct);
+        if (first is { Permanent: true })
         {
-            log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {why}");
+            log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {first.Text}");
             return null;
         }
+        var why = first?.Text;
         if (why is not null)
             log($"waiting for fleet {cfg.OrleansClusterId}: {why}");
         while (true)
@@ -246,8 +248,9 @@ public static class FleetRun
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 host.Dispose();
-                why = await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, ct) ?? AgentCommand.FirstLine(ex);
-                if (sw.Elapsed > TimeSpan.FromSeconds(60))
+                var d = await FleetDiagnostics.DiagnoseAsync(cfg, tls, ct);
+                why = d?.Text ?? AgentCommand.FirstLine(ex);
+                if (sw.Elapsed > TimeSpan.FromSeconds(60) || d is { Permanent: true })
                 {
                     log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {why}");
                     return null;

@@ -20,7 +20,17 @@ public sealed record MemberInfo(int Protocol, string SiloName, string Address, i
 /// </summary>
 public static class FleetDiagnostics
 {
-    public sealed record Report(string? StoreProblem, IReadOnlyList<MemberInfo> Members);
+    public sealed record Report(string? StoreProblem, IReadOnlyList<MemberInfo> Members)
+    {
+        /// <summary>The store refused this machine's certificate: waiting does not fix that.</summary>
+        public bool Rejected => StoreProblem == CertificateRejected;
+    }
+
+    /// <summary>Why no agent is there, and whether the store itself is the problem (and if that one is permanent).</summary>
+    public sealed record Diagnosis(string Text, bool StoreProblem, bool Permanent);
+
+    public const string CertificateRejected = "the store rejected this machine's certificate (it is not from this fleet's CA, or it expired)";
+    public const string Unreachable = "the store is unreachable (is Redis running, is the address in fleet.json right, and does no firewall block its port?)";
 
     public static async Task<Report> ReadAsync(FleetConfig cfg, FleetTls tls, CancellationToken ct)
     {
@@ -41,17 +51,24 @@ public static class FleetDiagnostics
         {
             var members = new List<MemberInfo>();
             var prefix = $"{FleetConfig.ServiceId}/members/{cfg.ClusterId}-p";
-            foreach (var endpoint in redis.GetEndPoints())
+            try
             {
-                var server = redis.GetServer(endpoint);
-                await foreach (var key in server.KeysAsync(pattern: prefix + "*").WithCancellation(ct))
+                foreach (var endpoint in redis.GetEndPoints())
                 {
-                    if (!int.TryParse(((string)key!)[prefix.Length..], out var protocol))
-                        continue;
-                    foreach (var entry in await redis.GetDatabase().HashGetAllAsync(key))
-                        if (ParseEntry(protocol, entry.Value!) is { } m)
-                            members.Add(m);
+                    var server = redis.GetServer(endpoint);
+                    await foreach (var key in server.KeysAsync(pattern: prefix + "*").WithCancellation(ct))
+                    {
+                        if (!int.TryParse(((string)key!)[prefix.Length..], out var protocol))
+                            continue;
+                        foreach (var entry in await redis.GetDatabase().HashGetAllAsync(key))
+                            if (ParseEntry(protocol, entry.Value!) is { } m)
+                                members.Add(m);
+                    }
                 }
+            }
+            catch (RedisException ex)
+            {
+                return new Report($"the store answered, but listing the fleet's members failed ({ex.Message})", members);
             }
             return new Report(null, members);
         }
@@ -78,21 +95,25 @@ public static class FleetDiagnostics
     public static string ClassifyStoreError(string message) =>
         message.Contains("AuthenticationFailure", StringComparison.OrdinalIgnoreCase)
         || message.Contains("certificate", StringComparison.OrdinalIgnoreCase)
-            ? "the store rejected this machine's certificate (it is not from this fleet's CA, or it expired)"
-            : "the store is unreachable (is Redis running, and is the address in fleet.json right?)";
+            ? CertificateRejected
+            : Unreachable;
 
     /// <summary>
-    /// One sentence on why no agent is there, or null when agents of this protocol are online. Never throws.
+    /// Why no agent is there, or null when agents of this protocol are online. Never throws.
     /// </summary>
-    public static async Task<string?> ExplainNoAgentsAsync(FleetConfig cfg, FleetTls tls, CancellationToken ct)
+    public static async Task<Diagnosis?> DiagnoseAsync(FleetConfig cfg, FleetTls tls, CancellationToken ct)
     {
         Report report;
         try { report = await ReadAsync(cfg, tls, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { return $"could not read the fleet's membership: {ex.Message}"; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return new($"could not read the fleet's membership: {ex.Message}", true, false); }
         if (report.StoreProblem is { } problem)
-            return $"{problem}: {cfg.Redis}";
-        return Explain(report.Members, FleetProtocol.Version, DateTimeOffset.UtcNow);
+            return new($"{problem}: {cfg.Redis}", true, report.Rejected);
+        return Explain(report.Members, FleetProtocol.Version, DateTimeOffset.UtcNow) is { } why ? new(why, false, false) : null;
     }
+
+    /// <summary>One sentence on why no agent is there, or null when agents of this protocol are online. Never throws.</summary>
+    public static async Task<string?> ExplainNoAgentsAsync(FleetConfig cfg, FleetTls tls, CancellationToken ct) =>
+        (await DiagnoseAsync(cfg, tls, ct))?.Text;
 
     public static string? Explain(IReadOnlyList<MemberInfo> members, int protocol, DateTimeOffset now)
     {

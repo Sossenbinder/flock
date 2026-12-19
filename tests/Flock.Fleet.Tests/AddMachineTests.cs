@@ -31,7 +31,7 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void Root_steps_are_printed_for_linger_and_the_firewall_and_nothing_else()
     {
-        var o = new AddMachineOptions("desktop", "s@d", [], SiloPort: 11111, GatewayPort: 30000);
+        var o = new MachineSettings("192.168.178.71", "r:6390", 1, 11111, 30000, false);
         var steps = AddMachine.RootStepsFor(new MachineProbe("stefan", true, false, "firewalld", null, null, null), o);
         Assert.Contains(steps, s => s.Command == "sudo loginctl enable-linger stefan");
         Assert.Contains(steps, s => s.Command.Contains("--add-port=11111/tcp --add-port=30000/tcp"));
@@ -46,6 +46,11 @@ public sealed class AddMachineTests : IDisposable
         Assert.Equal("sudo ufw allow 7480/tcp", Assert.Single(AddMachine.ClientRootSteps("ufw", 7480)).Command);
         Assert.Contains("--add-port=7480/tcp", Assert.Single(AddMachine.ClientRootSteps("firewalld", 7480)).Command);
         Assert.Empty(AddMachine.ClientRootSteps(null, 7480));
+        // Installed, but unreadable without root (ufw status needs it): both commands, marked as conditional.
+        var unknown = Assert.Single(AddMachine.ClientRootSteps("unknown", 7480));
+        Assert.Contains("sudo ufw allow 7480/tcp", unknown.Command);
+        Assert.Contains("--add-port=7480/tcp", unknown.Command);
+        Assert.Contains("unreadable without root", unknown.Reason);
     }
 
     [Fact]
@@ -68,13 +73,71 @@ public sealed class AddMachineTests : IDisposable
     public void The_machines_fleet_json_takes_cluster_and_store_from_this_one()
     {
         var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91", ClientPort: 7480);
-        var json = AddMachine.RemoteFleetJson(local, new AddMachineOptions("desktop", "s@d", [], Slots: 2, Transient: true), "192.168.178.71",
-            "/home/s/.dotnet/dotnet");
+        var set = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@192.168.178.71", [], Slots: 2, Transient: true), local, null);
+        var json = AddMachine.RemoteFleetJson(local, "desktop", set, "/home/s/.dotnet/dotnet");
         var path = _dir.Combine("fleet.json");
         File.WriteAllText(path, json);
         var cfg = FleetConfig.Load(path);
         Assert.Equal(("home", "192.168.178.91:6390", "192.168.178.71", "desktop", 2), (cfg.ClusterId, cfg.Redis, cfg.Advertise, cfg.Name, cfg.Slots));
+        Assert.True(cfg.Transient);
         Assert.Equal("/home/s/.dotnet/dotnet", cfg.Dotnet);
         Assert.EndsWith(Path.Combine(".config", "flock", "fleet"), cfg.TlsDir);
+    }
+
+    [Fact]
+    public void Running_it_again_keeps_what_the_machines_fleet_json_says_unless_an_option_overrides_it()
+    {
+        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
+        var remote = Bootstrap.ReadJsonObject("""
+            {
+              // tuned by hand
+              "clusterId": "home", "redis": "store.lan:6390", "advertise": "192.168.178.71", "slots": 3,
+              "siloPort": 11200, "gatewayPort": 30200, "transient": true, "flockHome": "/data/flock", "probeTimeoutSeconds": 5,
+            }
+            """);
+        var again = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", []), local, remote);
+        Assert.Equal(new MachineSettings("192.168.178.71", "store.lan:6390", 3, 11200, 30200, true), again);
+        var overridden = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", [], Slots: 1, Transient: false, Redis: "10.0.0.1:6390"), local, remote);
+        Assert.Equal((1, false, "10.0.0.1:6390", 11200), (overridden.Slots, overridden.Transient, overridden.Redis, overridden.SiloPort));
+
+        var path = _dir.Combine("fleet.json");
+        File.WriteAllText(path, AddMachine.RemoteFleetJson(local, "desktop", again, "/d/dotnet", remote));
+        var cfg = FleetConfig.Load(path);
+        Assert.Equal(("/data/flock", 5.0, 3, 11200), (cfg.FlockHome, cfg.ProbeTimeoutSeconds, cfg.Slots, cfg.SiloPort));
+        Assert.Equal("/d/dotnet", cfg.Dotnet);
+    }
+
+    [Fact]
+    public void Without_anything_given_or_recorded_the_defaults_and_the_ssh_host_apply()
+    {
+        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
+        Assert.Equal(new MachineSettings("desktop.lan", "192.168.178.91:6390", 1, 11111, 30000, false),
+            MachineSettings.Resolve(new AddMachineOptions("desktop", "ssh://s@desktop.lan:2222", []), local, null));
+        Assert.Equal("10.0.0.7", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", ["desktop.lan", "10.0.0.7"]), local, null).Advertise);
+    }
+
+    [Fact]
+    public void The_probe_reports_key_presence_key_match_and_the_current_fleet_json()
+    {
+        var b64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("{\"slots\": 4}"));
+        var p = MachineProbe.Parse($"user=u\nnodekey=yes\nkeymatch=no\nfleetjson={b64}\n");
+        Assert.Equal((true, (bool?)false, "{\"slots\": 4}"), (p.NodeKey, p.KeyMatch, p.FleetJson));
+        var q = MachineProbe.Parse("user=u\n");
+        Assert.Equal((false, (bool?)null, (string?)null), (q.NodeKey, q.KeyMatch, q.FleetJson));
+    }
+
+    [Fact]
+    public void Only_a_status_reported_after_the_restart_counts_as_joined()
+    {
+        var started = AddMachine.StartedAt("noise\nstarted=1766167200.250000000\n")!.Value;
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1766167200250), started);
+        Assert.Null(AddMachine.StartedAt("nothing"));
+        MachineView V(DateTimeOffset at, bool online = true) =>
+            new(new MachineStatus("desktop", "s", "v", 3, 4, 0, 1, 1, 1, 0, false, null, [], [], at), online);
+        Assert.False(AddMachine.Joined(V(started.AddSeconds(-1)), "desktop", started)); // the old agent, not yet dropped
+        Assert.True(AddMachine.Joined(V(started.AddSeconds(4)), "desktop", started));
+        Assert.False(AddMachine.Joined(V(started.AddSeconds(4), online: false), "desktop", started));
+        Assert.False(AddMachine.Joined(V(started.AddSeconds(4)), "laptop", started));
+        Assert.True(AddMachine.Joined(V(started.AddSeconds(-1)), "desktop", null));
     }
 }

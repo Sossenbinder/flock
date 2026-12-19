@@ -50,4 +50,12 @@ public sealed class DiagnosticsTests
     [InlineData("It was not possible to connect to the redis server(s). UnableToConnect on 127.0.0.1:6399", "unreachable")]
     public void Store_errors_are_told_apart(string message, string expected) =>
         Assert.Contains(expected, FleetDiagnostics.ClassifyStoreError(message));
+
+    [Fact]
+    public void Only_a_rejected_certificate_counts_as_permanent()
+    {
+        Assert.True(new FleetDiagnostics.Report(FleetDiagnostics.ClassifyStoreError("AuthenticationFailure"), []).Rejected);
+        Assert.False(new FleetDiagnostics.Report(FleetDiagnostics.ClassifyStoreError("UnableToConnect"), []).Rejected);
+        Assert.Contains("firewall", FleetDiagnostics.ClassifyStoreError("UnableToConnect"));
+    }
 }

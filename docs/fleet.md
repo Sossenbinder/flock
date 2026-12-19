@@ -23,6 +23,9 @@ Round 3 (latest):
 - With no usable agent, flock says why: agents of other protocols online (named), store unreachable, or
   certificate rejected. `fleet status` lists incompatible agents.
 - A Fable review of round 2 found twelve problems; all fixed with tests (see "Review of round 2").
+- A second Fable review, of round 3's own code, found thirteen more, mostly in running `init` and `add-machine` a
+  second time (settings reset, a working Redis replaced, a stale agent counted as joined); all fixed with tests (see
+  "Review of round 3"). The fleet protocol is now 3, because the placement filter is new.
 
 Rounds 1 and 2:
 
@@ -231,6 +234,14 @@ Each decision with its reason. "Verified" means checked in this session against 
     cluster to ask it.
 20. **The client's inbound port stays**; it can be chosen per run (`--advertise`, `--client-port`), see "The
     client's inbound port".
+21. **A re-run keeps what is there; options override it.** `init` keeps the cluster id, name, TLS directory and every
+    other key of `fleet.json`, and refuses a `--cluster-id` that differs from the file's. `add-machine` keeps the
+    machine's slots, ports, advertise address, store and transient flag unless an option is given
+    (`--transient false` undoes the flag). The alternative, options as the whole truth, silently reset hand-tuned
+    machines whenever the owner re-ran the command to update flock, which is the documented way to update.
+22. **Fleet protocol 3.** Run and fleet grains now carry a placement filter that reads silo metadata; a round-2 silo has
+    neither, and how Orleans places such grains across mixed silos was not verified. A protocol bump puts old and new
+    agents in separate clusters, and the diagnostics name the old ones.
 
 ## Scenario results
 
@@ -420,8 +431,8 @@ Killing transient agent-3 while it ran a shard: its shard went back to the queue
 
 | Situation | What flock says (sandbox, `scenarios.sh diagnostics`) |
 | --- | --- |
-| Only agents of another protocol online | `flock test`: "waiting for fleet sandbox-p2: no agent online speaks fleet protocol 2 (this flock's); agents of other protocols are online (protocol 3: agent-p2): update flock there, e.g. flock fleet add-machine again, or use a matching flock here", every 20 s, then gives up with the same reason. `flock fleet status`: "agent-p2  incompatible  protocol 3  127.0.0.1:11115@…" |
-| The store is not reachable | "the store is unreachable (is Redis running, and is the address in fleet.json right?): 127.0.0.1:6399", at once |
+| Only agents of another protocol online | `flock test`: "waiting for fleet sandbox-p3: no agent online speaks fleet protocol 3 (this flock's); agents of other protocols are online (protocol 4: agent-p2): update flock there, e.g. flock fleet add-machine again, or use a matching flock here", every 20 s, then gives up with the same reason. `flock fleet status`: "agent-p2  incompatible  protocol 4  127.0.0.1:11115@…" |
+| The store is not reachable | "the store is unreachable (is Redis running, is the address in fleet.json right, and does no firewall block its port?): 127.0.0.1:6399"; retried for 60 s, since a restarting store comes back |
 | This machine's certificate is not from the fleet's CA | "the store rejected this machine's certificate (it is not from this fleet's CA, or it expired): 127.0.0.1:6390", at once |
 | No agent ever / none now | "no agent has ever joined this fleet on this protocol …" or "no agent online; the last one seen was desktop at 18:40" |
 
@@ -443,9 +454,16 @@ On the machine that keeps the CA (the laptop) it:
 3. gives this machine its certificate and `~/.config/flock/fleet.json`, keeping settings already tuned there;
 4. checks that the store answers with this machine's certificate, and fails if not.
 
-Docker missing or not usable by the user, and the firewall ports, are printed as root steps. Running it again keeps
-the CA and both certificates and recreates the Redis container; the data stays. Plain `flock fleet init` without these
-options still only creates the CA.
+Docker missing or not usable by the user, and the firewall ports, are printed as root steps (also when a firewall is
+installed but its state cannot be read without root, as with `ufw status`). Running it again:
+- keeps the CA, both certificates (unless the key no longer matches) and every setting in `fleet.json`, comments
+  allowed; `--cluster-id` and `--name` default to what the file says, and a different `--cluster-id` is refused before
+  anything changes;
+- leaves a running Redis alone when image, port, bind address, CA and certificate are unchanged (a container label
+  records them); otherwise it pulls the image first, so a failed pull never takes a working store down, and only
+  then replaces the container. The data directory stays either way.
+
+Plain `flock fleet init` without these options still only creates the CA.
 
 Sandbox (`scenarios.sh bootstrap`), a fresh "laptop" with its own HOME and an SSH machine with Docker:
 - `init` took 5 s: CA, Redis on the target at 6391, the laptop's certificate and fleet.json, and "store: answers".
@@ -453,6 +471,10 @@ Sandbox (`scenarios.sh bootstrap`), a fresh "laptop" with its own HOME and an SS
 - `fleet status` showed it online.
 - `init` again kept everything.
 - A run on the new fleet fetched 1.2 MiB and ran all six shards.
+
+After the round-3 review fixes (same scenario, 19:20): `init` 4 s; `add-machine` 6 s, joined; `init` again without
+`--cluster-id` and `--name`: "Redis … already running, left alone", certificate kept, `fleet.json` unchanged; `init
+--cluster-id other`: refused ("is for fleet 'boot', not 'other'"); a run: 16 passed, 0 failed in 39 s.
 
 One sandbox detail: the target uses the host's Docker socket, so the bind mounts it asks for resolve on the host; its
 user's home is therefore a host directory mounted at the same path. On a real server Docker is local.
@@ -483,23 +505,31 @@ flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transien
 ```
 
 Over SSH, without sudo, it:
-1. looks at the machine (user, systemd user manager, linger, firewall, installed flock, existing certificate);
-2. issues its certificate (keeps a valid one from this CA with every requested name) into `~/.config/flock/fleet/`
-   (0700, key 0600);
-3. copies the running flock to `~/.local/share/flock/app` (skipped when the same build is there; unpacked beside the
-   old copy and swapped, so a running agent is not disturbed);
-4. checks .NET as `flock hosts setup` does and installs an SDK into `~/.dotnet` when none fits;
-5. writes `~/.config/flock/fleet.json` from this machine's (cluster id, store, client port), with the dotnet it found;
-6. installs and (re)starts the agent as a systemd user unit; where there is no systemd user manager (containers), it
-   starts the agent detached and says it will not survive a reboot;
+Before touching the machine it checks this one: the CA, its own certificate (needed to check the join) and a flock
+build it can copy. Then:
+1. looks at the machine (user, systemd user manager, linger, firewall, installed flock, existing certificate and key,
+   its current `fleet.json`);
+2. issues its certificate (keeps a valid one from this CA with every requested name, when the key is there and
+   matches) into `~/.config/flock/fleet/` (0700, key 0600);
+3. checks .NET as `flock hosts setup` does and installs an SDK into `~/.dotnet` when none fits;
+4. copies the running flock to `~/.local/share/flock/app.new` (skipped when the same build is there) while the old
+   agent keeps running;
+5. writes `~/.config/flock/fleet.json` from this machine's (cluster id, store, client port) and what the machine's
+   file already says, with the dotnet it found;
+6. stops the running agent and waits until it is gone, swaps the new flock in, and starts the agent as a systemd user
+   unit; where there is no systemd user manager (containers), it starts the agent detached and says it will not
+   survive a reboot;
 7. prints, without running them, the commands that need root: `loginctl enable-linger`, the firewall ports (firewalld
-   or ufw, whichever is active), docker;
-8. waits until the machine is online in the fleet and prints it.
+   or ufw, or both when a firewall is installed but unreadable without root), docker;
+8. waits until the machine is online with a status reported after the restart (so the agent it just stopped, still
+   listed until membership drops it, does not count) and prints it. Without linger it warns that the agent stops
+   once nobody is logged in there.
 
 Running it again changes nothing that is already right and restarts the agent. Options: `--san` (more names or
-addresses for its certificate), `--advertise` (default: the first `--san` IP, else the SSH host), `--slots`,
-`--silo-port`, `--gateway-port`, `--transient`, `--redis` (the store as that machine reaches it), `--dir` (the CA),
-`--join-wait`.
+addresses for its certificate), `--advertise` (default: the first `--san` IP, else what its `fleet.json` says, else the
+SSH host), `--slots`, `--silo-port`, `--gateway-port`, `--transient [false]`, `--redis` (the store as that machine
+reaches it; required when this machine's store address is a loopback one), `--dir` (the CA), `--join-wait`. Without
+an option, what the machine's `fleet.json` says stays.
 
 Tested in the sandbox against an SSH machine (the SSH sandbox's image, sshd on port 2222, no systemd, no docker),
 driven from the client container (`scenarios.sh add-machine`):
@@ -510,6 +540,9 @@ driven from the client container (`scenarios.sh add-machine`):
 | Second run | "certificate: present and valid, kept", "flock: same build already installed", agent restarted, joined; exit 0 after 8 s |
 | `fleet status` | `target` online next to agent-1 |
 | Sample plan, `--host target` | ran all 6 shards there (fetch 1.2 MB, build 5.9 s); 15 passed, 1 failed: the planted failure, whose marker lives in a volume this machine did not have yet (now mounted) |
+| After the review fixes: first run with `--slots 2 --silo-port 11131 --gateway-port 30031 --redis 127.0.0.1:6390` | joined; exit 0 after 5 s |
+| Second run with none of those options | kept 2 slots, ports 11131/30031 and the store (its `fleet.json` unchanged in those keys), certificate kept, same build, restarted, joined; exit 0 after 6 s |
+| Sample plan, `--host target` | 16 passed, 0 failed in 40.9 s, all 6 shards on `target` |
 
 Two sandbox details this needed: the node image now carries `openssh-client`, and its entrypoint gives the container's
 uid a passwd entry whose home is `$HOME` (OpenSSH reads `~/.ssh` from the passwd entry, and Ubuntu's own uid-1000 user
@@ -571,6 +604,43 @@ detached-DCP tracking. Every finding was taken; each fix has a test.
 | The DCP ancestor walk widened pid-reuse false positives | A creator whose process started after the container was created is skipped. Found while testing: `ps -o lstart` is localised (German on these machines) and `date` could not parse it, so the start comes from `/proc` |
 | The fake detached DCP waited only 2.5 s and left a `sleep` behind | 10 s, and the fake kills it on exit |
 
+## Review of round 3 (Fable, on `e9e631b..1143959`)
+
+A second Fable review read round 3's own code: `add-machine`, `init --store-ssh`, the diagnostics, the placement
+filter. All thirteen confirmed findings were taken; each fix has a test (unit, or the fake-docker store script test)
+and the sandbox scenarios were run again.
+
+| Finding | Fix |
+| --- | --- |
+| `init` threw on a `fleet.json` with comments (as in `samples/fleet.json`), after Redis was already replaced | The file is read first, with comments and trailing commas allowed; an unreadable one stops `init` before any change |
+| `init` again wrote cluster id `home` and the host name over what the file said, and forced the default TLS directory and client port | Cluster id, name, TLS directory and client port come from the file unless given; a different `--cluster-id` is refused |
+| `add-machine` again reset slots, ports, transient and the store to defaults and dropped other keys, though the diagnostics recommend re-running it | Unset options keep what the machine's `fleet.json` says; other keys stay (decision 21) |
+| The flock copy ran its script in the remote login shell, which fails under fish | `bash -c '…'`, as every other step |
+| `init` removed a working Redis before knowing a new one would start, and restarted it on every run | Left alone when nothing changed (container label); the image is pulled before the old container goes |
+| The join wait could exceed `--join-wait` (an Orleans client start has no deadline), and the firewall steps came only after it | Each client start is bounded by the time left; root steps are printed before the wait |
+| The new build replaced the running agent's files while .NET setup (minutes) still ran | .NET first; the build is unpacked beside the old one and swapped only while the agent is stopped |
+| A missing local certificate surfaced as "did not join" after everything was done | Checked before the first remote change, with the fix named (`init --advertise`) |
+| The agent from before the restart could satisfy the join check; the detached path did not wait for the old process to exit | Only a status reported after the restart (machine clock, printed by the start script) counts; the old process is waited for (30 s, then killed, only if its command line is flock's) |
+| No firewall step when the state is unreadable without root (`ufw status` on Ubuntu), for the store and this machine | The "installed but unreadable" case prints both commands as conditional; the unreachable-store message mentions a firewall |
+| A store hiccup ended `flock test` at once (and was detected by matching a string prefix) | Typed diagnosis: a rejected certificate ends it at once, an unreachable store is retried for the usual 60 s |
+| Exceptions from listing members escaped `init` and `fleet status`; a single-file build failed after the certificate upload | Caught and reported; a build without `Flock.dll` is refused up front |
+| A kept certificate was never checked against its key | The probe reports the key and, where openssl exists, whether it matches; `init` checks its own pair |
+
+Suspicions from the same review:
+- **Linger**: taken; `add-machine` warns after the join when linger is off.
+- **Mixed builds**: taken; protocol 3 (decision 22).
+- **`&` in paths**: taken; the unit placeholders are substituted with quoted replacements, which bash 5.2 does not
+  expand.
+- **IPv6 store address**: taken; it is written in brackets. Not taken: an SSH config alias as `--ssh` still becomes
+  the default advertise address and SAN, which other machines cannot resolve; `--advertise` or `--san` covers it.
+- **Loopback store**: taken; `add-machine` refuses to copy a loopback store address unless `--redis` is given.
+- **Clock skew**: not changed, listed under open risks.
+- **Classifying TLS errors by message text**: not changed; the sandbox showed the expected texts for a foreign
+  certificate and a closed port. Unverified for other failures.
+- **Rootless Docker** (`--user` with 0700 directories) and **`flock test --advertise` outside the certificate's
+  names**: not changed and not tested; git's host check would fail on the agents with a clear error in the second
+  case.
+
 ## Security
 
 What protects what, and what does not.
@@ -598,8 +668,7 @@ What protects what, and what does not.
 
 - **Version skew.**
   - Agents and clients of different fleet protocols simply don't see each other: a separate cluster per protocol.
-    A client then reports "no agent joined" without saying why. `flock fleet status` from an old client shows only
-    old agents.
+    A client of this build names the agents of other protocols (see diagnostics); an older client does not.
   - Within one protocol, mixed flock builds share grains. A run grain then runs the code of whichever agent hosts
     it, so a behaviour change without a protocol bump can surprise. Bump `FleetProtocol.Version` on any change to
     the grains or the queue rules.
@@ -629,6 +698,8 @@ What protects what, and what does not.
 - **Orleans 10 reactivated the run grain on a surviving silo when another silo died**, even when the grain's own
   silo was fine (kill and churn scenarios). Nothing was lost and the client re-polled. I assume this comes from
   grain-directory partitions moving, but did not confirm the cause in Orleans' source.
+- **Clock skew.** The diagnostics call a member live when its I-am-alive time is within two minutes of the reader's
+  clock, so machines more than two minutes apart would show live agents as gone. NTP keeps home machines far closer.
 - **Measured with sleep-based sample tests.** CPU load does not slow them down, so the placement scenario shows the
   routing decision, not a speed-up; with real CPU-bound tests the trade-off should favour it, but that is untested.
 
@@ -639,15 +710,18 @@ gets Redis; it can be one of the agents too.
 
 1. Install this branch's flock on the laptop:
    `dotnet pack src/Flock -c Release && dotnet tool update --global --add-source artifacts/nupkg Flock.Cli`.
-   SSH keys to the desktop and the server must work without prompts, as for SSH mode.
+   SSH keys to the desktop and the server must work without prompts, as for SSH mode. The laptop's round-2 agent
+   speaks fleet protocol 2: stop it (`systemctl --user stop flock-agent`) or, to keep one there, run
+   `flock fleet install-agent --start` again after step 2.
 2. The CA, the laptop's own certificate and `fleet.json`, and Redis on the server:
    `flock fleet init --advertise 192.168.178.91 --store-ssh stefan@<server>`.
 3. Each machine:
    - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --san 192.168.178.71`;
    - `flock fleet add-machine server --ssh stefan@<server> --slots 2`;
    - optionally the laptop itself: `flock fleet install-agent --start`.
-4. Run the root commands they print, once per machine:
-   - `sudo loginctl enable-linger stefan`;
+4. Run the root commands they print, once per machine (`add-machine` prints them before it waits for the join):
+   - `sudo loginctl enable-linger stefan`, best before `add-machine` (without it the user's services, the agent
+     among them, stop once nobody is logged in there; `add-machine` warns);
    - open 11111/30000 on each agent, 6390 on the server, and 7480 on the laptop (firewalld or ufw, whichever is
      active);
    - docker group membership where Docker is not usable yet.

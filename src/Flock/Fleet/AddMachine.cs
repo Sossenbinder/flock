@@ -15,24 +15,28 @@ namespace Flock.Fleet;
 /// <param name="Ssh">How to reach it: <c>user@host</c> or <c>ssh://user@host:port</c>; keys must work without prompts.</param>
 /// <param name="Sans">Extra names or addresses for its certificate (the advertise address is always added).</param>
 /// <param name="Advertise">The address other machines reach it at (default: the first IP in <paramref name="Sans"/>, else the SSH host).</param>
-/// <param name="Redis">The store as this machine reaches it (default: the CA machine's fleet.json).</param>
+/// <param name="Redis">The store as this machine reaches it (default: what its fleet.json says, else the CA machine's).</param>
+/// <param name="Slots">Null (also for the ports and <paramref name="Transient"/>): what the machine's fleet.json says, else the default.</param>
 public sealed record AddMachineOptions(
     string Name,
     string Ssh,
     IReadOnlyList<string> Sans,
     string? Advertise = null,
-    int Slots = 1,
-    int SiloPort = 11111,
-    int GatewayPort = 30000,
-    bool Transient = false,
+    int? Slots = null,
+    int? SiloPort = null,
+    int? GatewayPort = null,
+    bool? Transient = null,
     string? Redis = null,
     string? CaDir = null,
     string? FleetFile = null,
     int JoinWaitSeconds = 90);
 
 /// <summary>What the target machine said about itself before any change.</summary>
+/// <param name="NodeKey">Its node.key is there (not empty).</param>
+/// <param name="KeyMatch">node.key belongs to node.crt (null: openssl is not there to tell).</param>
+/// <param name="FleetJson">Its fleet.json as it is now.</param>
 public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, string? Firewall, string? DotnetPath, string? FlockHash,
-    string? NodeCert)
+    string? NodeCert, bool NodeKey = false, bool? KeyMatch = null, string? FleetJson = null)
 {
     public static MachineProbe Parse(string stdout)
     {
@@ -42,7 +46,27 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
         string? Get(string k) => kv.TryGetValue(k, out var v) && v.Length > 0 ? v : null;
         return new MachineProbe(Get("user") ?? "?", Get("usersystemd") == "yes",
             Get("linger") switch { "yes" => true, "no" => false, _ => null },
-            Get("firewall"), Get("dotnet"), Get("flockhash"), Get("nodecert") is { } b64 ? System.Text.Encoding.ASCII.GetString(Convert.FromBase64String(b64)) : null);
+            Get("firewall"), Get("dotnet"), Get("flockhash"), Decode(Get("nodecert")), Get("nodekey") == "yes",
+            Get("keymatch") switch { "yes" => true, "no" => false, _ => null }, Decode(Get("fleetjson")));
+        static string? Decode(string? b64) => b64 is null ? null : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+    }
+}
+
+/// <summary>What the machine's fleet.json gets: the options given, else what it already says, else the defaults.</summary>
+public sealed record MachineSettings(string Advertise, string Redis, int Slots, int SiloPort, int GatewayPort, bool Transient)
+{
+    public static MachineSettings Resolve(AddMachineOptions o, FleetConfig local, IReadOnlyDictionary<string, JsonElement>? remote)
+    {
+        int? Int(string k) => remote is not null && remote.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
+        bool? Bool(string k) => remote is not null && remote.TryGetValue(k, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
+        string? Text(string k) => remote is null ? null : Bootstrap.Text(remote, k);
+        return new(
+            o.Advertise ?? o.Sans.FirstOrDefault(s => System.Net.IPAddress.TryParse(s, out _)) ?? Text("advertise") ?? AddMachine.SshHost(o.Ssh),
+            o.Redis ?? Text("redis") ?? local.Redis,
+            o.Slots ?? Int("slots") ?? 1,
+            o.SiloPort ?? Int("siloPort") ?? 11111,
+            o.GatewayPort ?? Int("gatewayPort") ?? 30000,
+            o.Transient ?? Bool("transient") ?? false);
     }
 }
 
@@ -50,7 +74,9 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
 /// <c>flock fleet add-machine</c>: run on the machine that holds the fleet CA, it turns a machine reachable over SSH into a
 /// fleet agent without root: certificate, fleet.json, flock itself, the .NET SDK, and the agent as a systemd user unit.
 /// What needs root (linger, firewall, docker group) is printed, not attempted. Running it again changes nothing that is
-/// already right (a valid certificate is kept, an identical flock is not copied again) and restarts the agent.
+/// already right (a valid certificate is kept, an identical flock is not copied again, what its fleet.json says is kept
+/// unless an option overrides it) and restarts the agent. A new flock is unpacked beside the old one while the agent
+/// runs and swapped in only while it is stopped.
 /// </summary>
 public static class AddMachine
 {
@@ -81,15 +107,30 @@ public static class AddMachine
             log.WriteLine($"flock: no fleet CA in {caDir}; run add-machine on the machine that holds it (--ca-dir)");
             return ExitCodes.Usage;
         }
+        // Everything this machine needs for the last step is checked before the first change there.
+        FleetTls tls;
+        try { tls = FleetTls.Load(local.TlsDir); }
+        catch (FleetCertException ex)
+        {
+            log.WriteLine($"flock: this machine has no fleet certificate to check the join with ({ex.Message}); " +
+                          "run flock fleet init --advertise <this machine's address> first");
+            return ExitCodes.Usage;
+        }
+        using var _ = tls;
+        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "Flock.dll")))
+        {
+            log.WriteLine($"flock: add-machine copies this flock's own directory, but {AppContext.BaseDirectory} has no Flock.dll " +
+                          "(a single-file build?); run it from a framework-dependent build (dotnet publish src/Flock, or dotnet tool)");
+            return ExitCodes.Usage;
+        }
         HostConfig host;
-        try { host = Hosts.Parse(JsonSerializer.Serialize(new[] { new { name = o.Name, ssh = o.Ssh, slots = o.Slots } }), "--ssh")[0]; }
+        try { host = Hosts.Parse(JsonSerializer.Serialize(new[] { new { name = o.Name, ssh = o.Ssh, slots = o.Slots ?? 1 } }), "--ssh")[0]; }
         catch (HostsConfigException ex)
         {
             log.WriteLine($"flock: {ex.Message}");
             return ExitCodes.Usage;
         }
         var remote = new Remote(host);
-        var advertise = o.Advertise ?? o.Sans.FirstOrDefault(s => System.Net.IPAddress.TryParse(s, out _)) ?? SshHost(o.Ssh);
         void Step(string what) => stdout.WriteLine($"[{o.Name}] {what}");
         var rootSteps = new List<RootStep>();
 
@@ -105,11 +146,26 @@ public static class AddMachine
         }
         var probe = MachineProbe.Parse(probeResult.StdOut);
         Step($"reachable as {probe.User}; systemd user manager: {(probe.UserSystemd ? "yes" : "no")}; firewall: {probe.Firewall ?? "none found"}");
+        Dictionary<string, JsonElement>? existing = null;
+        if (probe.FleetJson is { } fj)
+        {
+            try { existing = Bootstrap.ReadJsonObject(fj); }
+            catch (JsonException) { Step($"{RemoteFleetFile} there is not valid JSON; it is written anew"); }
+        }
+        var set = MachineSettings.Resolve(o, local, existing);
+        if (o.Redis is null && (existing is null || Bootstrap.Text(existing, "redis") is null) && IsLoopback(set.Redis))
+        {
+            log.WriteLine($"flock: the store is {set.Redis}, a loopback address, which {o.Name} cannot reach; " +
+                          "pass --redis <address:port it reaches the store at>");
+            return ExitCodes.Usage;
+        }
+        if (o.Redis is null && set.Redis != local.Redis)
+            Step($"store: keeping {set.Redis} from its fleet.json (this machine uses {local.Redis}; --redis changes it)");
 
         // 2. Certificate: keep a valid one, else issue.
-        var sans = o.Sans.Append(advertise).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var sans = o.Sans.Append(set.Advertise).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         using var ca = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(caDir, FleetCerts.CaCert));
-        if (probe.NodeCert is { } pem && CertificateFits(pem, ca, o.Name, sans))
+        if (probe.NodeCert is { } pem && probe.NodeKey && probe.KeyMatch != false && CertificateFits(pem, ca, o.Name, sans))
             Step("certificate: present and valid, kept");
         else
         {
@@ -131,19 +187,8 @@ public static class AddMachine
             }
         }
 
-        // 4. flock itself.
-        var localHash = await AppHashAsync(ct);
-        if (probe.FlockHash == localHash)
-            Step("flock: same build already installed");
-        else
-        {
-            var copied = await CopyAppAsync(o.Ssh, ct);
-            if (copied is not null)
-                return Fail(log, $"could not copy flock to {RemoteAppDir}: {copied}");
-            Step($"flock: copied {FleetProtocol.FlockVersion} (fleet protocol {FleetProtocol.Version}) to {RemoteAppDir}");
-        }
-
-        // 5. .NET: the runtime flock needs, and an SDK to build with.
+        // 3. .NET: the runtime flock needs, and an SDK to build with (before flock, so a slow or failed setup leaves the
+        //    running agent as it was).
         var req = new SetupRequirements(null, SetupRequirements.DefaultRollForward, 10, [10], ["flock agent (net10.0)"]);
         var setup = await HostSetup.SetUpAsync(remote, req, ct);
         foreach (var d in setup.Done)
@@ -155,45 +200,76 @@ public static class AddMachine
         if (setup.Result is not ("ready" or "needs root"))
             return Fail(log, $"setting up .NET failed ({setup.Result}); see above", rootSteps, stdout, o.Name);
 
-        // 5b. fleet.json, naming the dotnet that is there now.
+        // 4. flock itself, unpacked beside the running one; the swap happens in step 6 with the agent stopped.
+        var localHash = await AppHashAsync(ct);
+        if (probe.FlockHash == localHash)
+            Step("flock: same build already installed");
+        else
+        {
+            var copied = await CopyAppAsync(o.Ssh, ct);
+            if (copied is not null)
+                return Fail(log, $"could not copy flock to {RemoteAppDir}.new: {copied}");
+            Step($"flock: copied {FleetProtocol.FlockVersion} (fleet protocol {FleetProtocol.Version}); it replaces {RemoteAppDir} when the agent restarts");
+        }
+
+        // 5. fleet.json, naming the dotnet that is there now, keeping what it says otherwise.
         var dotnetPath = (await remote.RunScriptAsync(remote.NewScript().Line("""
             D="$HOME/.dotnet/dotnet"; [ -x "$D" ] || D="$(command -v dotnet)"; echo "$D"
             """), ct)).StdOut.Trim();
-        var fleetJson = RemoteFleetJson(local, o, advertise, dotnetPath.Length > 0 ? dotnetPath : null);
+        var fleetJson = RemoteFleetJson(local, o.Name, set, dotnetPath.Length > 0 ? dotnetPath : null, existing);
         var write = await remote.RunScriptAsync(remote.NewScript().Var("CONTENT", fleetJson).Line("""
             mkdir -p "$HOME/.config/flock" && printf '%s\n' "$CONTENT" > "$HOME/.config/flock/fleet.json.tmp" \
               && mv "$HOME/.config/flock/fleet.json.tmp" "$HOME/.config/flock/fleet.json"
             """), ct);
         if (!write.Ok)
             return Fail(log, $"could not write {RemoteFleetFile}: {write.ErrorText}");
-        Step($"fleet.json: cluster {local.ClusterId}, store {o.Redis ?? local.Redis}, advertise {advertise}, ports {o.SiloPort}/{o.GatewayPort}, " +
-             $"{o.Slots} slot(s){(o.Transient ? ", transient" : "")}");
+        Step($"fleet.json: cluster {local.ClusterId}, store {set.Redis}, advertise {set.Advertise}, ports {set.SiloPort}/{set.GatewayPort}, " +
+             $"{set.Slots} slot(s){(set.Transient ? ", transient" : "")}");
 
-        // 6. The agent as a service.
+        // 6. The agent as a service: stop the old one (and wait for it), swap in a new flock, start.
         var start = await remote.RunScriptAsync(StartAgentScript(remote, probe.UserSystemd), ct);
         if (!start.Ok)
             return Fail(log, $"could not start the agent: {start.ErrorText}", rootSteps, stdout, o.Name);
         Step(probe.UserSystemd
             ? "agent: systemd user unit flock-agent.service installed, enabled and (re)started"
             : "agent: no systemd user manager here, so it was started detached (~/.local/state/flock/agent.log); it does not come back after a reboot");
+        var startedAt = StartedAt(start.StdOut);
 
-        // 7. Root steps, printed: the machine's, and this one's (it runs flock test, agents fetch from it).
-        rootSteps.AddRange(RootStepsFor(probe, o));
+        // 7. Root steps, printed before the wait: a closed firewall is the usual reason for the wait to fail.
+        rootSteps.AddRange(RootStepsFor(probe, set));
         rootSteps.AddRange(ClientRootSteps(await LocalFirewallAsync(ct), local.ClientPort));
-
-        // 8. Did it join?
-        var joined = await WaitForJoinAsync(local, o.Name, TimeSpan.FromSeconds(o.JoinWaitSeconds), ct);
         PrintRootSteps(stdout, o.Name, rootSteps);
+        var noLinger = probe.UserSystemd && probe.Linger != true;
+
+        // 8. Did it join (this agent, not the one that ran before the restart)?
+        Step($"waiting up to {o.JoinWaitSeconds} s for it to join");
+        var joined = await WaitForJoinAsync(local, tls, o.Name, startedAt, TimeSpan.FromSeconds(o.JoinWaitSeconds), ct);
         if (joined is null)
         {
             log.WriteLine($"flock: {o.Name} did not join within {o.JoinWaitSeconds} s. Check its log " +
                           (probe.UserSystemd ? "(journalctl --user -u flock-agent)" : "(~/.local/state/flock/agent.log)") +
-                          $", that it reaches {o.Redis ?? local.Redis}, and that ports {o.SiloPort}/{o.GatewayPort} are open (see above).");
+                          $", that it reaches {set.Redis}, and that ports {set.SiloPort}/{set.GatewayPort} are open (see above)" +
+                          (noLinger ? $"; without linger for {probe.User} its user services stop when nobody is logged in there." : "."));
             return ExitCodes.Failed;
         }
         Step($"joined the fleet: {FleetRun.Describe(joined)}");
+        if (noLinger)
+            Step($"warning: linger is off for {probe.User}, so the agent stops once nobody is logged in there; run the enable-linger step above now");
         return ExitCodes.Passed;
     }
+
+    private static bool IsLoopback(string hostPort)
+    {
+        var h = hostPort.StartsWith('[') ? hostPort[1..Math.Max(1, hostPort.IndexOf(']'))] : hostPort.Split(':')[0];
+        return h.Equals("localhost", StringComparison.OrdinalIgnoreCase) || (System.Net.IPAddress.TryParse(h, out var ip) && System.Net.IPAddress.IsLoopback(ip));
+    }
+
+    /// <summary>When the new agent was started, by the machine's own clock (the clock its status reports use).</summary>
+    public static DateTimeOffset? StartedAt(string stdout) =>
+        stdout.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("started=", StringComparison.Ordinal)) is { } line
+        && double.TryParse(line[8..], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var secs)
+            ? DateTimeOffset.FromUnixTimeMilliseconds((long)(secs * 1000))
+            : null;
 
     private static int Fail(TextWriter log, string message, List<RootStep>? root = null, TextWriter? stdout = null, string? name = null)
     {
@@ -222,7 +298,14 @@ public static class AddMachine
         elif command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1; then echo firewall=unknown
         fi
         f="$HOME/.local/share/flock/app/Flock.dll"; [ -f "$f" ] && echo "flockhash=$(sha256sum "$f" | cut -d' ' -f1)"
-        c="$HOME/.config/flock/fleet/node.crt"; [ -f "$c" ] && echo "nodecert=$(base64 -w0 < "$c")"
+        t="$HOME/.config/flock/fleet"
+        [ -f "$t/node.crt" ] && echo "nodecert=$(base64 -w0 < "$t/node.crt")"
+        [ -s "$t/node.key" ] && echo nodekey=yes
+        if [ -f "$t/node.crt" ] && [ -s "$t/node.key" ] && command -v openssl >/dev/null 2>&1; then
+          [ "$(openssl x509 -in "$t/node.crt" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$t/node.key" -pubout 2>/dev/null)" ] \
+            && echo keymatch=yes || echo keymatch=no
+        fi
+        f="$HOME/.config/flock/fleet.json"; [ -f "$f" ] && echo "fleetjson=$(base64 -w0 < "$f")"
         exit 0
         """);
 
@@ -231,8 +314,9 @@ public static class AddMachine
             umask 077
             d="$HOME/.config/flock/fleet"
             mkdir -p "$d" && chmod 700 "$d" || exit 1
-            printf '%s\n' "$CA" > "$d/ca.crt" && printf '%s\n' "$CERT" > "$d/node.crt" && printf '%s\n' "$KEY" > "$d/node.key" || exit 1
-            chmod 644 "$d/ca.crt" "$d/node.crt" && chmod 600 "$d/node.key"
+            printf '%s\n' "$CA" > "$d/ca.crt.new" && printf '%s\n' "$CERT" > "$d/node.crt.new" && printf '%s\n' "$KEY" > "$d/node.key.new" || exit 1
+            chmod 644 "$d/ca.crt.new" "$d/node.crt.new" && chmod 600 "$d/node.key.new" || exit 1
+            mv "$d/node.key.new" "$d/node.key" && mv "$d/node.crt.new" "$d/node.crt" && mv "$d/ca.crt.new" "$d/ca.crt"
             """);
 
     /// <summary>True when <paramref name="pem"/> is a fleet certificate for <paramref name="name"/> from this CA, valid for 30 more days, with every name in <paramref name="sans"/>.</summary>
@@ -256,21 +340,28 @@ public static class AddMachine
         }
     }
 
-    public static string RemoteFleetJson(FleetConfig local, AddMachineOptions o, string advertise, string? dotnet = null) =>
-        JsonSerializer.Serialize(new Dictionary<string, object?>
+    public static string RemoteFleetJson(FleetConfig local, string name, MachineSettings set, string? dotnet = null,
+        IReadOnlyDictionary<string, JsonElement>? existing = null)
+    {
+        var cfg = new Dictionary<string, object?>
         {
             ["clusterId"] = local.ClusterId,
-            ["redis"] = o.Redis ?? local.Redis,
+            ["redis"] = set.Redis,
             ["tlsDir"] = RemoteTlsDir,
-            ["advertise"] = advertise,
-            ["name"] = o.Name,
-            ["slots"] = o.Slots,
-            ["siloPort"] = o.SiloPort,
-            ["gatewayPort"] = o.GatewayPort,
+            ["advertise"] = set.Advertise,
+            ["name"] = name,
+            ["slots"] = set.Slots,
+            ["siloPort"] = set.SiloPort,
+            ["gatewayPort"] = set.GatewayPort,
             ["clientPort"] = local.ClientPort,
             ["dotnet"] = dotnet ?? "~/.dotnet/dotnet",
-            ["transient"] = o.Transient,
-        }, new JsonSerializerOptions { WriteIndented = true });
+            ["transient"] = set.Transient,
+        };
+        // What else it says (flockHome, probeTimeoutSeconds, ...) stays.
+        foreach (var (k, v) in existing ?? new Dictionary<string, JsonElement>())
+            cfg.TryAdd(k, v);
+        return JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
+    }
 
     /// <summary>SHA-256 of the running Flock.dll, to skip copying an identical build.</summary>
     private static async Task<string> AppHashAsync(CancellationToken ct)
@@ -288,10 +379,10 @@ public static class AddMachine
             await using (var file = File.Create(tarPath))
             await using (var gz = new GZipStream(file, CompressionLevel.Fastest))
                 await TarFile.CreateFromDirectoryAsync(AppContext.BaseDirectory, gz, includeBaseDirectory: false, ct);
-            // Unpack beside the old copy and swap, so a running agent keeps its files until it restarts.
-            const string unpack = "set -e; a=\"$HOME/.local/share/flock\"; mkdir -p \"$a\"; rm -rf \"$a/app.new\"; mkdir \"$a/app.new\"; " +
-                                  "tar -xzf - -C \"$a/app.new\"; rm -rf \"$a/app.old\"; [ -d \"$a/app\" ] && mv \"$a/app\" \"$a/app.old\"; " +
-                                  "mv \"$a/app.new\" \"$a/app\"; rm -rf \"$a/app.old\"";
+            // Unpack beside the running copy; the start step swaps it in with the agent stopped. bash -c, because ssh hands
+            // the command to the login shell, which need not be a POSIX one (fish).
+            const string unpack = "bash -c 'set -e; a=\"$HOME/.local/share/flock\"; mkdir -p \"$a\"; rm -rf \"$a/app.new\"; mkdir \"$a/app.new\"; " +
+                                  "tar -xzf - -C \"$a/app.new\"; touch \"$a/app.new/.complete\"'";
             var r = await Cli.Wrap("ssh").WithArguments([.. Remote.SshOptions(Remote.DefaultConnectTimeoutSeconds), ssh, unpack])
                 .WithStandardInputPipe(PipeSource.FromFile(tarPath))
                 .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
@@ -314,16 +405,33 @@ public static class AddMachine
             P="$R:$PATH"
             # The unit gets these verbatim: refuse what systemd would read differently.
             case "$HOME$D$R$P" in *[%\$\"\\]*) echo "a path contains % \$ \" or \\; write the unit by hand (flock fleet install-agent --print)" >&2; exit 1 ;; esac
+            s="$HOME/.local/state/flock"; mkdir -p "$s"
+            # Stop the agent that runs now, and wait until it is gone (its status must not pass for the new one's).
+            if [ "$SYSTEMD" = yes ]; then systemctl --user stop flock-agent.service 2>/dev/null; fi
+            if [ -s "$s/agent.pid" ]; then
+              p="$(cat "$s/agent.pid")"
+              if kill -0 "$p" 2>/dev/null && grep -qa Flock.dll "/proc/$p/cmdline" 2>/dev/null; then
+                kill "$p"; i=0; while kill -0 "$p" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 1; i=$((i+1)); done
+                kill -0 "$p" 2>/dev/null && kill -9 "$p"
+              fi
+              rm -f "$s/agent.pid"
+            fi
+            a="$HOME/.local/share/flock"
+            if [ -f "$a/app.new/.complete" ]; then
+              rm -f "$a/app.new/.complete"; rm -rf "$a/app.old"
+              if [ -d "$a/app" ]; then mv "$a/app" "$a/app.old" || exit 1; fi
+              mv "$a/app.new" "$a/app" && rm -rf "$a/app.old" || exit 1
+            fi
+            echo "started=$(date +%s.%N)"
             if [ "$SYSTEMD" = yes ]; then
               mkdir -p "$HOME/.config/systemd/user"
-              u="${UNIT//@DOTNET_ROOT@/$R}"; u="${u//@DOTNET@/$D}"; u="${u//@HOME@/$HOME}"; u="${u//@PATH@/$P}"
+              # Unquoted assignments with quoted replacements: bash 5.2 would read an unquoted & in a replacement as the match.
+              u=${UNIT//@DOTNET_ROOT@/"$R"}; u=${u//@DOTNET@/"$D"}; u=${u//@HOME@/"$HOME"}; u=${u//@PATH@/"$P"}
               printf '%s' "$u" > "$HOME/.config/systemd/user/flock-agent.service"
               systemctl --user daemon-reload && systemctl --user enable flock-agent.service >/dev/null 2>&1 \
-                && systemctl --user restart flock-agent.service || exit 1
+                && systemctl --user start flock-agent.service || exit 1
               sleep 2; systemctl --user is-active --quiet flock-agent.service || { journalctl --user -u flock-agent -n 20 --no-pager >&2; exit 1; }
             else
-              s="$HOME/.local/state/flock"; mkdir -p "$s"
-              if [ -s "$s/agent.pid" ] && kill -0 "$(cat "$s/agent.pid")" 2>/dev/null; then kill "$(cat "$s/agent.pid")"; sleep 3; fi
               FLOCK_FLEET_FILE="$HOME/.config/flock/fleet.json" DOTNET_ROOT="$R" PATH="$P" \
                 setsid nohup "$D" "$HOME/.local/share/flock/app/Flock.dll" agent > "$s/agent.log" 2>&1 < /dev/null &
               echo $! > "$s/agent.pid"
@@ -333,17 +441,9 @@ public static class AddMachine
     }
 
     /// <summary>On the machine that runs <c>flock test</c>: agents fetch the snapshot from it and send results to its client port.</summary>
-    public static IReadOnlyList<RootStep> ClientRootSteps(string? firewall, int clientPort)
-    {
-        const string where = "on this machine (it runs flock test; agents fetch from it)";
-        const string reason = "let agents fetch the snapshot and send results while a run is in flight";
-        return firewall switch
-        {
-            "firewalld" => [new RootStep(reason, $"sudo firewall-cmd --permanent --add-port={clientPort}/tcp && sudo firewall-cmd --reload", where)],
-            "ufw" => [new RootStep(reason, $"sudo ufw allow {clientPort}/tcp", where)],
-            _ => [],
-        };
-    }
+    public static IReadOnlyList<RootStep> ClientRootSteps(string? firewall, int clientPort) =>
+        Bootstrap.FirewallSteps(firewall, "let agents fetch the snapshot and send results while a run is in flight", [clientPort],
+            "on this machine (it runs flock test; agents fetch from it)");
 
     public static async Task<string?> LocalFirewallAsync(CancellationToken ct)
     {
@@ -352,6 +452,7 @@ public static class AddMachine
             var r = await new Remote(new HostConfig("local", null, 1)).RunScriptAsync(new BashScript().Line("""
                 if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewalld
                 elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo ufw
+                elif command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1; then echo unknown
                 fi
                 exit 0
                 """), ct);
@@ -360,7 +461,7 @@ public static class AddMachine
         catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
     }
 
-    public static IReadOnlyList<RootStep> RootStepsFor(MachineProbe p, AddMachineOptions o)
+    public static IReadOnlyList<RootStep> RootStepsFor(MachineProbe p, MachineSettings set)
     {
         var steps = new List<RootStep>();
         if (p.UserSystemd && p.Linger != true)
@@ -368,20 +469,7 @@ public static class AddMachine
         if (!p.UserSystemd)
             steps.Add(new RootStep("no systemd user manager: the agent was started detached; for one that survives reboots, enable user services (systemd) or run it from your init system",
                 $"# e.g. sudo loginctl enable-linger {p.User}   (needs systemd)"));
-        switch (p.Firewall)
-        {
-            case "firewalld":
-                steps.Add(new RootStep("let the other machines reach the agent's silo and gateway",
-                    $"sudo firewall-cmd --permanent --add-port={o.SiloPort}/tcp --add-port={o.GatewayPort}/tcp && sudo firewall-cmd --reload"));
-                break;
-            case "ufw":
-                steps.Add(new RootStep("let the other machines reach the agent's silo and gateway", $"sudo ufw allow {o.SiloPort},{o.GatewayPort}/tcp"));
-                break;
-            case "unknown":
-                steps.Add(new RootStep("a firewall is installed but its state is unreadable without root; if it is on, open the agent's ports",
-                    $"sudo ufw allow {o.SiloPort},{o.GatewayPort}/tcp   # or: sudo firewall-cmd --permanent --add-port={o.SiloPort}/tcp --add-port={o.GatewayPort}/tcp && sudo firewall-cmd --reload"));
-                break;
-        }
+        steps.AddRange(Bootstrap.FirewallSteps(p.Firewall, "let the other machines reach the agent's silo and gateway", [set.SiloPort, set.GatewayPort], null));
         return steps;
     }
 
@@ -405,41 +493,51 @@ public static class AddMachine
         }
     }
 
-    private static async Task<MachineView?> WaitForJoinAsync(FleetConfig cfg, string name, TimeSpan wait, CancellationToken ct)
+    /// <summary>
+    /// Waits until <paramref name="name"/> is online with a status reported at or after <paramref name="startedAt"/> (the
+    /// machine's clock), so the agent that ran before the restart, still listed until membership drops it, does not count.
+    /// </summary>
+    private static async Task<MachineView?> WaitForJoinAsync(FleetConfig cfg, FleetTls tls, string name, DateTimeOffset? startedAt,
+        TimeSpan wait, CancellationToken ct)
     {
-        FleetTls tls;
-        try { tls = FleetTls.Load(cfg.TlsDir); }
-        catch (FleetCertException) { return null; }
-        using (tls)
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < wait && !ct.IsCancellationRequested)
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed < wait && !ct.IsCancellationRequested)
+            var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+            FleetLogging.Configure(builder.Logging);
+            builder.Logging.AddFilter("Orleans", LogLevel.Critical);
+            builder.Logging.AddFilter("Microsoft.Extensions.Hosting", LogLevel.None);
+            builder.UseOrleansClient(c => cfg.ConfigureClient(c, tls));
+            using var host = builder.Build();
+            try
             {
-                var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
-                FleetLogging.Configure(builder.Logging);
-                builder.Logging.AddFilter("Orleans", LogLevel.Critical);
-                builder.Logging.AddFilter("Microsoft.Extensions.Hosting", LogLevel.None);
-                builder.UseOrleansClient(c => cfg.ConfigureClient(c, tls));
-                using var host = builder.Build();
-                try
+                // Orleans looks for a gateway for minutes; never past the wait.
+                using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    await host.StartAsync(ct);
-                    var fleet = host.Services.GetRequiredService<IClusterClient>().GetGrain<IFleetGrain>(IFleetGrain.Key);
-                    while (sw.Elapsed < wait)
-                    {
-                        if ((await fleet.GetMachines()).FirstOrDefault(m => m.Status.Name == name && m.Online) is { } m)
-                            return m;
-                        await Task.Delay(TimeSpan.FromSeconds(3), ct);
-                    }
+                    var left = wait - sw.Elapsed;
+                    attempt.CancelAfter(left < TimeSpan.FromSeconds(20) ? (left > TimeSpan.Zero ? left : TimeSpan.FromMilliseconds(1)) : TimeSpan.FromSeconds(20));
+                    try { await host.StartAsync(attempt.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("no gateway yet"); }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException) { /* not yet: try again with a fresh client */ }
-                finally
+                var fleet = host.Services.GetRequiredService<IClusterClient>().GetGrain<IFleetGrain>(IFleetGrain.Key);
+                while (sw.Elapsed < wait)
                 {
-                    try { await host.StopAsync(TimeSpan.FromSeconds(5)); } catch { /* never started */ }
+                    if ((await fleet.GetMachines()).FirstOrDefault(m => Joined(m, name, startedAt)) is { } m)
+                        return m;
+                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
                 }
-                await Task.Delay(TimeSpan.FromSeconds(3), ct);
             }
-            return null;
+            catch (Exception ex) when (ex is not OperationCanceledException) { /* not yet: try again with a fresh client */ }
+            finally
+            {
+                try { await host.StopAsync(TimeSpan.FromSeconds(5)); } catch { /* never started */ }
+            }
+            if (sw.Elapsed < wait)
+                await Task.Delay(TimeSpan.FromSeconds(3), ct);
         }
+        return null;
     }
+
+    public static bool Joined(MachineView m, string name, DateTimeOffset? startedAt) =>
+        m.Status.Name == name && m.Online && (startedAt is null || m.Status.At >= startedAt);
 }

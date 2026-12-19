@@ -229,7 +229,7 @@ scenario_mismatch() {
   ensure redis client agent-1 agent-2 agent-3
   mark "start rogue (certificate from another CA)"
   "$F" start rogue | tee -a "$log"
-  mark "start agent-p2 (fleet protocol 2)"
+  mark "start agent-p2 (the next fleet protocol)"
   "$F" start agent-p2 | tee -a "$log"
   sleep 25
   say "rogue's log:"
@@ -288,16 +288,18 @@ scenario_add_machine() {
   "$F" start ssh-target | tee -a "$log"
   sleep 3
   docker exec flock-fleet-client bash -c 'ssh-keyscan -p 2222 127.0.0.1 > "$HOME/.ssh/known_hosts" 2>/dev/null'
+  # The store is on loopback here (host network), so --redis has to be explicit.
   local add=(docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet add-machine target --ssh ssh://dev@127.0.0.1:2222
-    --advertise 127.0.0.1 --silo-port 11131 --gateway-port 30031 --dir "$state/client/fleet-ca" --join-wait 60)
+    --dir "$state/client/fleet-ca" --join-wait 60)
   local t0=$SECONDS
   say "add-machine, first time"
-  "${add[@]}" 2>&1 | tee -a "$log"
-  say "exit ${PIPESTATUS[0]} after $((SECONDS - t0)) s"
+  "${add[@]}" --advertise 127.0.0.1 --silo-port 11131 --gateway-port 30031 --slots 2 --redis 127.0.0.1:6390 2>&1 | tee -a "$log" && rc=0 || rc=$?
+  say "exit $rc after $((SECONDS - t0)) s"
   t0=$SECONDS
-  say "add-machine again (must change nothing that is right)"
-  "${add[@]}" 2>&1 | tee -a "$log"
-  say "exit ${PIPESTATUS[0]} after $((SECONDS - t0)) s"
+  say "add-machine again without the options (must keep them and change nothing that is right)"
+  "${add[@]}" 2>&1 | tee -a "$log" && rc=0 || rc=$?
+  say "exit $rc after $((SECONDS - t0)) s"
+  say "its fleet.json: $(docker exec flock-fleet-ssh-target cat "$state/ssh-target/home/.config/flock/fleet.json" | grep -E '"(siloPort|gatewayPort|slots|advertise|redis)"' | tr -d ' \n')"
   docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet status 2>&1 | tee -a "$log"
   say "the sample plan on the new machine alone"
   marks=()
@@ -385,11 +387,13 @@ scenario_bootstrap() {
   say "took $((SECONDS - t0)) s"
   t0=$SECONDS
   say "2. flock fleet add-machine"
-  "${as[@]}" fleet add-machine target --ssh ssh://dev@127.0.0.1:2222 --advertise 127.0.0.1 --silo-port 11141 --gateway-port 30041 --dir "$b/ca" 2>&1 | tee -a "$log" || true
+  "${as[@]}" fleet add-machine target --ssh ssh://dev@127.0.0.1:2222 --advertise 127.0.0.1 --silo-port 11141 --gateway-port 30041 --redis 127.0.0.1:6391 --dir "$b/ca" 2>&1 | tee -a "$log" || true
   say "took $((SECONDS - t0)) s"
   "${as[@]}" fleet status 2>&1 | tee -a "$log" || true
-  say "init again (nothing changes)"
-  "${as[@]}" fleet init --dir "$b/ca" --cluster-id boot --advertise 127.0.0.1 --name laptop --store-ssh ssh://dev@127.0.0.1:2222 --store-port 6391 2>&1 | tee -a "$log" || true
+  say "init again without --cluster-id and --name (nothing changes; Redis is left running)"
+  "${as[@]}" fleet init --dir "$b/ca" --advertise 127.0.0.1 --store-ssh ssh://dev@127.0.0.1:2222 --store-port 6391 2>&1 | tee -a "$log" || true
+  say "init with another --cluster-id (must be refused)"
+  "${as[@]}" fleet init --dir "$b/ca" --cluster-id other --advertise 127.0.0.1 2>&1 | tee -a "$log" || true
   say "a run on the new fleet"
   rm -f "$state/shared/planted-failure"
   docker exec -e "HOME=$b" -e "FLOCK_FLEET_FILE=$b/.config/flock/fleet.json" -w "$state/client/work/sample" flock-fleet-client \

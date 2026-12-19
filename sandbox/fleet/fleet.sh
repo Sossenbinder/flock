@@ -35,7 +35,7 @@ uid="$(id -u)"
 gid="$(id -g)"
 
 # name cpus memory slots silo-port gateway-port
-# rogue: a certificate from another CA (must not get in); agent-p2: a flock build speaking fleet protocol 2.
+# rogue: a certificate from another CA (must not get in); agent-p2: a flock build speaking the next fleet protocol.
 agent_spec() {
   case "$1" in
     agent-1) echo "4 6g 2 11111 30001" ;;
