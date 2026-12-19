@@ -670,17 +670,29 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
 
     public async Task RecordContainersAsync(string envKey, CancellationToken ct)
     {
-        // Aspire's DCP runs in the AppHost's session (setsid made the AppHost its leader), and DCP labels each
-        // container with the pid that created it. So a persistent container whose creator is in that session is ours.
+        // DCP labels each container with the pid of the DCP process that created it. Which AppHost that DCP serves:
+        // older Aspire ran DCP in the AppHost's session (setsid made the AppHost its leader); Aspire 13 detaches it
+        // into a session of its own, but its API server runs with `--monitor <AppHost pid>`, and the creating
+        // `dcp run-controllers` is that server's child. So walk up from the creator a few levels, looking for either.
         await remote.RunScriptAsync(Script(envKey).Line("""
             command -v docker >/dev/null 2>&1 || exit 0
             pid="$(__env_pid "$ENV_DIR")" || exit 0
+            __served_by() { # creator pid -> 0 when it belongs to AppHost $pid
+              local p="$1" i=0
+              while [ "$i" -lt 6 ] && [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+                [ "$(ps -o sid= -p "$p" 2>/dev/null | tr -d ' ')" = "$pid" ] && return 0
+                case " $(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) " in *" --monitor $pid "*) return 0 ;; esac
+                p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+                i=$((i + 1))
+              done
+              return 1
+            }
             REC="$BASE/containers"
             touch "$REC"
             for id in $(docker ps -aq --no-trunc --filter label=com.microsoft.developer.usvc-dev.persistent=true); do
               cpid="$(docker inspect -f '{{index .Config.Labels "com.microsoft.developer.usvc-dev.creatorProcessId"}}' "$id" 2>/dev/null)"
               case "$cpid" in ''|*[!0-9]*) continue ;; esac
-              [ "$(ps -o sid= -p "$cpid" 2>/dev/null | tr -d ' ')" = "$pid" ] || continue
+              __served_by "$cpid" || continue
               awk -v id="$id" '$NF == id { found = 1 } END { exit !found }' "$REC" || echo "$KEY $id" >> "$REC"
             done
             exit 0

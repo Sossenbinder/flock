@@ -627,9 +627,17 @@ public sealed class RemoteEnvHostTests : IDisposable
         fi
         # dotnet <dll>: an AppHost. Creates a "persistent container" (see the fake docker) with itself as creator,
         # like DCP in the AppHost's session; becomes ready after a moment; stops on SIGTERM.
-        trap 'kill "$child" 2>/dev/null; exit 0' TERM
-        state="$(dirname "$0")/docker-state"; mkdir -p "$state"
-        printf 'pg-%s\n%s\nvol-%s \n' $$ $$ $$ > "$state/cid$$"
+        trap 'kill "$child" "$dcp" 2>/dev/null; exit 0' TERM
+        dir="$(dirname "$0")"; state="$dir/docker-state"; mkdir -p "$state"
+        creator=$$
+        if [ -e "$dir/detached-dcp" ]; then
+          # Aspire 13: DCP's API server in a session of its own, `--monitor <AppHost pid>` on its command line; its child
+          # creates the containers.
+          setsid bash -c 'sleep 300 & echo $! > "$1"; wait' dcp "$dir/dcp-child.$$" --monitor $$ & dcp=$!
+          for _ in $(seq 1 50); do [ -s "$dir/dcp-child.$$" ] && break; sleep 0.05; done
+          creator="$(cat "$dir/dcp-child.$$")"
+        fi
+        printf 'pg-%s\n%s\nvol-%s \n' $$ "$creator" $$ > "$state/cid$$"
         sleep 0.3
         printf '{"ready":true,"variables":{"DASHBOARD":"%s","ConnectionStrings__db":"Host=localhost;Password=p'"'"'q"}}' "$ASPNETCORE_URLS" > "$FLOCK_ENV_FILE.tmp"
         mv "$FLOCK_ENV_FILE.tmp" "$FLOCK_ENV_FILE"
@@ -752,6 +760,16 @@ public sealed class RemoteEnvHostTests : IDisposable
         Assert.Matches(@"local\s+R\s+key2\s+stopped", status.ToString());
 
         Assert.Equal([EventTypes.EnvStarting, EventTypes.EnvReady, EventTypes.EnvReused, EventTypes.EnvStarting, EventTypes.EnvPurged, EventTypes.EnvReady], EnvEvents());
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Containers_created_by_a_detached_DCP_are_recorded_as_the_AppHosts()
+    {
+        // Aspire 13 detaches DCP into its own session; only `--monitor <AppHost pid>` ties it to the AppHost.
+        File.WriteAllText(_tools.Combine("detached-dcp"), "");
+        Assert.NotNull(await Env("key1").PrepareAsync(Ct));
+        var apphost = Pid("key1");
+        Assert.Equal([$"key1 cid{apphost}"], RecordedContainers());
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
