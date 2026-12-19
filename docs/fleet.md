@@ -1,0 +1,324 @@
+# flock fleet mode: Orleans
+
+Status: a working prototype on branch `fleet-orleans`, proven on a simulated cluster (`sandbox/fleet/`), not yet tried on
+the real laptop and desktop. SSH mode (`hosts.json`) is unchanged and remains the default.
+
+The upfront plan, Fable's review of it, and which review points were adopted or rejected (and why) are in
+[fleet-plan.md](fleet-plan.md).
+
+## Summary
+
+- `flock agent` runs one Orleans silo per machine. It publishes the machine's live resources to a `MachineGrain`
+  and pulls shards from the run's `RunGrain` while it has free slots and enough free CPU and memory.
+- `flock test --fleet` is an Orleans client. It serves the snapshot to the agents over git's smart HTTP, so only
+  missing objects travel; a one-line change costs about 570 bytes per agent. It receives their TRX files and writes
+  the same `events.jsonl` as SSH mode, so `flock ui` works unchanged and now shows each machine's CPU, memory,
+  transfer and the coordinator.
+- Membership and run state live in Redis. Silo-to-silo, client-to-gateway, agent-to-client and everyone-to-Redis
+  connections are mutual TLS with a CA that `flock fleet init` creates.
+- A run survives: an agent killed, paused or restarted mid-shard; the agent that hosts the run's coordinator dying;
+  agents joining and leaving repeatedly; and Redis restarting. Each of these was run in the sandbox, with numbers
+  below.
+- The scenarios turned up five real bugs, all fixed: a split brain after a paused silo woke up, events shown before
+  they were persisted, Orleans 10 suppressing death votes for 36 s, a 30 s call timeout hiding failover, and NuGet
+  breaking on a cache shared between containers.
+
+## Architecture
+
+```
+ laptop (client)                        Redis (always-on machine)              desktop / server (agents)
+ ───────────────                        ─────────────────────────              ─────────────────────────
+ flock test --fleet                     membership table (Orleans)             flock agent = Orleans silo
+  ├ Orleans client ── gateway (mTLS) ─▶ run + fleet grain state       ◀────── ├ MachineGrain (its own, local)
+  ├ HTTPS :7480 (mTLS)                                                         ├ RunGrain / FleetGrain (wherever
+  │   /git/<run>   ◀── git fetch ─────────────────────────────────────────────│   placement puts them)
+  │   /runs/<run>/results  ◀── PUT TRX ───────────────────────────────────────├ worker: pull shards, run them with
+  └ events.jsonl ─▶ flock ui                                                   │   the SSH mode's host-side code
+                                                                               └ warm Aspire environment (as before)
+```
+
+**Grains** (`src/Flock/Fleet/Grains.cs`):
+
+| Grain | Key | Placement | State | Role |
+| --- | --- | --- | --- | --- |
+| `MachineGrain` | machine name | prefer-local (lives on its machine's silo, dies with it) | soft: last status, drain flag | the agent reports every 2 s: CPUs (cgroup-aware), CPU load, free memory, slots, busy slots, docker, dotnet, warm environments, runs; answers whether to drain |
+| `FleetGrain` | `fleet` | resource-optimized | active runs persisted; machine statuses soft | registry: agents find runs here, `flock fleet status` reads it |
+| `RunGrain` | run id | resource-optimized | persisted on every change: queue, leases, machines, attempts, events | owns the run's queue and its rules; failover |
+
+There is no shard grain. A shard attempt has to run where the worktree, the build and the warm environment are, so
+it is a lease in the run's state rather than a grain activation that placement could put anywhere.
+
+**A run, step by step:**
+
+1. The client snapshots the working tree (as in SSH mode), starts its HTTPS endpoint, connects to the fleet, and
+   calls `RunGrain.Start` with the plan, commit, envKey and its URLs. The run registers with the `FleetGrain`.
+2. Every agent polls the `FleetGrain` every 2 s, finds the run, and calls `Join`. Each one prepares on its own: it
+   fetches the commit into its mirror over HTTPS, then locks a worktree, checks out, builds, and brings up the warm
+   environment. This is the same `RemoteHostExecutor` and `WarmEnvironment` code as SSH mode, with `git fetch` in
+   place of `git push`.
+3. Each free slot calls `Take`. It gets a lease (the longest shard first) or "nothing now" or "done". The agent
+   renews the lease every 5 s while the attempt runs, uploads the TRX, then calls `Complete` with the outcome and,
+   when the TRX names them, the failed tests.
+4. The run grain decides about retries exactly like the SSH scheduler. A failed or timed-out attempt is retried
+   once, at the front of the queue, on a different machine while another one is in the run, and only the failed
+   tests are rerun when known. An attempt lost with its machine goes back unchanged and does not use up the retry.
+5. The client long-polls `GetEvents`. It turns queued/started/finished entries into the same `RunRecorder` calls
+   the SSH scheduler makes and writes the agents' build and environment events as they are, so events.jsonl looks
+   the same in both modes. At the end it calls `Collect` and prints the usual table, `class-timings.json` and
+   `summary.json`.
+
+**Failover:**
+
+| What happens | How the run notices | What it does |
+| --- | --- | --- |
+| A machine dies (kill, crash, power) | Orleans declares its silo `Dead` in the membership table; the run grain checks the membership snapshot every 2 s | Its attempts go back to the queue (`hostLost`, no retry used); the machine leaves the run (`hostDropped`) |
+| A machine freezes (paused container, suspended laptop) | Same, once probes fail (connection-liveness suppression is turned off, see below) | Same. When it wakes up, its silo learns it is dead, the agent kills its attempts and starts a new silo |
+| An agent restarts quickly (before Orleans noticed) | `Join` from the same machine with a new silo address | The old silo's attempts are lost at once |
+| An agent stops gracefully (Ctrl-C, `docker stop`) | It reports its attempts as ended without a verdict | Requeued at once, like lost ones |
+| An agent is wedged but alive | Its lease is not renewed for 60 s | Requeued |
+| The silo hosting the run grain dies | The next call from an agent or the client activates the grain elsewhere, from Redis | Nothing is lost: state is written before every reply that changed it. A `coordinatorActivated` event says where it went |
+| The dead silo comes back with a stale activation | Its writes, or the new activation's, fail on the storage ETag | The loser reloads the stored state and re-applies its operation, so it lands exactly once. Clients only ever see persisted events |
+| The client dies | No `GetEvents` for 120 s | The run is cancelled; agents kill their attempts at the next renewal |
+| The coordinator is unreachable from an agent | Calls fail; a failed renewal is not a "no" | After 3 min the agent kills the attempt and leaves the run |
+| No agent is left in the run | The client sees no machine in it | Gives up after `--agent-wait` (120 s), or after 15 s when every online agent has already been in the run and left |
+
+## Decisions
+
+Each decision with its reason. "Verified" means checked in this session against the Orleans 10.4.2 binaries
+(decompiled), the docs XML in the packages, or a run.
+
+1. **Orleans 10.4.2, inside the one `flock` tool.** It was the latest stable release on NuGet (2026-12-19). One
+   package and one binary per machine: the agent needs the same host-side code as SSH mode (worktree locks, jobs,
+   warm environment), and a separate agent package would only add a version to keep in step.
+2. **Pull, not push.** Agents ask for work when a slot is free. That gives work stealing, lets late joiners take part
+   without rebalancing, and keeps the resource decision local, where the numbers are fresh.
+3. **No shard grain; leases in a persisted run grain.** The work has to run where the worktree and build are;
+   placement cannot choose that. The run grain writes its state to Redis before every reply that changed it, so
+   failover is "activate somewhere else and read".
+4. **ETag conflicts: reload and re-apply.** A paused silo can process the calls queued for it after it wakes up and
+   before it learns that it is dead, so for a moment two activations exist. Storage ETags serialise them: whichever
+   write loses reloads and re-applies its operation. Found by the pause scenario; covered by a test that writes
+   behind the grain's back.
+5. **Events in the run state; the client long-polls.** A run has a few hundred small events. Keeping them in the
+   persisted state means a coordinator that moved resumes the client's stream exactly, with no epochs or
+   snapshots. `GetEvents` is `[AlwaysInterleave]`, so a waiting poll never blocks `Take` or `Complete`. It returns
+   only events already in storage, because unpersisted ones can vanish on a reload and their sequence numbers get
+   reused. Orleans streams would need a queue provider and pub-sub storage; observers do not survive a coordinator
+   move.
+6. **Redis for membership and grain state** (`Microsoft.Orleans.Clustering.Redis`, `…Persistence.Redis`).
+   - Both providers work for the sandbox and the home fleet. Redis is one small container with no schema. ADO.NET
+     needs Orleans' SQL scripts for the main, clustering and persistence tables applied first, and a Postgres to
+     keep for it.
+   - The same Redis holds run state, so a fleet has exactly one dependency.
+   - It runs with AOF (`appendfsync everysec`), so a restart keeps the membership table and the runs. The
+     redis-restart scenario reloaded the AOF in 0.011 s mid-run without disturbing the run.
+   - It must live on an always-on machine; while it is down, running silos keep their cached view, but nobody joins,
+     nobody is declared dead and new runs cannot start.
+   - Grain state entries expire 7 days after their last write; the membership table never expires.
+7. **Faster, simpler failure detection.**
+   - Probe timeout 3 s with 3 missed probes; a killed machine was declared dead in about 3 s, a paused one in 6 s.
+   - Orleans 10's connection-liveness check is off (verified in the decompiled `ClusterHealthMonitor`). It suppresses
+     death votes while the connection to the suspect saw a message within probe cycle × missed probes, which is
+     36 s here. That protects busy servers from GC-pause false positives, but a paused machine then stayed "alive"
+     for the whole 40 s pause with the run stuck on it. At home a silent machine is far more likely asleep, and a
+     false positive costs one re-run shard.
+   - Response timeouts are 15 s on silos and 10 s on clients instead of 30 s, since every fleet call is short (the
+     longest is the 5 s event poll). With 30 s, the client's view lagged 27 s behind a failover the agents had long
+     completed.
+8. **The agent supervises its silo.** Orleans' `FatalErrorHandler` calls `Environment.FailFast` when a silo learns
+   it was declared dead (verified). The agent registers its own `IFatalErrorHandler`, which stops the host; the
+   agent then starts a new silo (a new generation) in the same process. A machine that slept rejoins by itself.
+   On real machines a systemd unit with `Restart=always` is the second line of defence.
+9. **The fleet protocol version is part of the Orleans cluster id** (`<clusterId>-p<N>`). Builds that cannot talk to
+   each other form separate clusters and never host each other's grains. Within one protocol, `Join` also refuses a
+   protocol mismatch with a `hostSkipped` event, and `hostJoined` records each agent's build.
+10. **Resource-aware placement is the agent's decision, fed by the fleet's live state.**
+    - A slot only asks for a shard when the machine has at least half of one slot's share of CPU free
+      (`free CPUs = quota × (1 − load)`, share = CPUs ÷ slots) and at least 768 MB of free memory.
+    - When it is busy, it leaves the shard to another online machine in the run with clearly more free CPU,
+      according to that machine's `MachineGrain` status. In the first 10 s of a run it waits to see who joins.
+    - The deferral is capped at 30 s, so a loaded machine still helps on long runs, and a machine alone in a run
+      never defers.
+    - CPU and memory come from the cgroup (`cpu.stat` over `cpu.max`, `memory.current` less inactive file cache over
+      `memory.max`) when the agent runs in a container, else from `/proc/stat` and `/proc/meminfo`. They cover the
+      whole machine or container, not just the agent.
+11. **`[ResourceOptimizedPlacement]` only for the run and fleet grains, with machine-level numbers.**
+    - Verified by decompiling: Orleans' own statistics provider reads the `System.Runtime` `cpu-usage` counter and
+      GC memory, which describe the silo process only. Builds, test processes and containers would be invisible to
+      it.
+    - The agent replaces `IEnvironmentStatisticsProvider` with one fed by the sampler above. `EnvironmentStatistics`
+      has only an internal constructor in 10.4.2, so it is built through `[UnsafeAccessor]`, a contained hack to
+      revisit on upgrades.
+    - This genuinely fits the coordinator: the run grain lands on a machine that is not busy. It does not fit
+      shards (decision 3).
+12. **Code transfer stays git, over HTTPS from the client.**
+    - Kestrel runs `git http-backend` as a CGI with `GIT_PROTOCOL` passed through. Protocol v2 lets an agent fetch
+      the unreferenced snapshot commit by SHA, and `uploadpack.allowAnySHA1InWant` covers v0 clients.
+    - Upload-pack only: receive-pack is off, and `REMOTE_USER` is never set.
+    - Agents fetch with `--no-tags` into their mirror and then set `refs/flock/last`, so the next negotiation has a
+      base and only new objects travel. The client counts the bytes each fetch sent (`codeTransferred`).
+    - A git bundle of missing objects would need the client to know what each agent has; fetch negotiation already
+      does that.
+    - Side note: SSH mode deletes `refs/flock/<runId>` after each run and keeps no base ref, so its pushes probably
+      resend everything each time. Not measured, and not changed here.
+13. **Results over the same endpoint.** Agents `PUT` TRX files to `/runs/<run>/results/<machine>/<file>.trx`. The
+    machine must equal the common name in the caller's certificate, so an agent cannot overwrite another's results.
+    Timings are computed on the client from the TRX files, as before.
+14. **Mutual TLS everywhere, with a private CA.**
+    - `flock fleet init` creates an ECDSA P-256 CA (10 years). `flock fleet cert <name> --san …` issues node
+      certificates (2 years, server and client auth, `O=flock-fleet`, backdated a day for clock skew).
+    - Orleans silos and gateways use `UseTls` with `RequireCertificate` both ways, and the validation callback
+      accepts only chains to the fleet CA. The system trust store plays no part, and `AllowAnyRemoteCertificate` is
+      never used.
+    - Kestrel requires client certificates; Redis runs with `tls-auth-clients yes`.
+    - Host names are not checked between silos, since home IPs change. git does check them when agents fetch from
+      the client, so a client's certificate must list the names or addresses agents use (`--san`).
+    - Details under Security below.
+15. **The sandbox runs agents as executables wrapping `docker run`, on the host network.** See
+    [sandbox/fleet/README.md](../sandbox/fleet/README.md). In short: host networking makes the ports that
+    Testcontainers and Aspire publish reachable at `localhost` from inside an agent (`TESTCONTAINERS_HOST_OVERRIDE=localhost`).
+    Aspire 13.6.5 did not start a `--network host` container (a spike: nothing started, no error, while the same
+    container without the flag came up at once). Agent state sits at identical paths inside and out, agents share
+    the host PID namespace, and each has its own NuGet cache.
+16. **`FLOCK_AGENT` is the one new contract for repositories.** Agents export it to the warm AppHost and to shards.
+    An AppHost with fixed container names adds it when agents share a Docker daemon (docs/warm-env.md). Nothing
+    project-specific went into flock.
+
+## Scenario results
+
+All on the sandbox: one laptop (24 CPUs, 61 GB) also running other workloads, Redis plus three agents (4 CPUs/6 GB/2
+slots, 2/4/1, 1/3/1). Plans: the SSH sandbox's sample (6 shards whose tests wait 3 to 20 s, one planted failure that
+passes on retry) and `plan-12.json` (every shard twice). Reproduce with `sandbox/fleet/scenarios.sh <name>`; logs
+with times and the per-run analysis are in `sandbox/fleet/.state/results/<name>.log`.
+
+SCENARIO_TABLE
+
+## Security
+
+What protects what, and what does not.
+
+- **Nobody without a fleet certificate gets anywhere.** The TLS probe scenario connected with no certificate, with
+  one from another CA, and with a fleet certificate to Redis, a silo port, a gateway port and the client's
+  git/results port. Only the fleet certificate was accepted:
+  - Redis answers `tlsv13 alert certificate required`;
+  - the Orleans and Kestrel endpoints close the connection right after the handshake.
+  - A rogue agent with a foreign CA cannot even reach Redis, so it never shows up in the membership table.
+- **What a fleet certificate allows: everything.** Any holder can start a run, and a run executes arbitrary code
+  (builds and tests) on every agent, with the agent user's rights and its Docker socket (on a usual Docker setup,
+  root on that machine). It can read the client's repository over git. Orleans has no per-call identity, so roles
+  in certificates would not be enforced. Mitigations:
+  - keep `ca.key` on one machine (the laptop), never on agents;
+  - keys are 0600 PEM files;
+  - certificates last 2 years;
+  - rotation is `fleet init` anew plus re-issuing every certificate (no revocation list).
+- **Redis** sees the run state, including plan contents, failure messages and stack traces, in plain form; it is
+  protected by mutual TLS only. Run it bound to the LAN address, not 0.0.0.0, if the machine has other networks.
+- **`flock ui --lan`** remains plain HTTP and unauthenticated, as before; it only reads local files.
+- **The warm Aspire dashboard** binds to the LAN address unauthenticated, as in SSH mode (docs/warm-env.md).
+
+## Open risks
+
+- **Version skew.**
+  - Agents and clients of different fleet protocols simply don't see each other: a separate cluster per protocol.
+    A client then reports "no agent joined" without saying why. `flock fleet status` from an old client shows only
+    old agents.
+  - Within one protocol, mixed flock builds share grains. A run grain then runs the code of whichever agent hosts
+    it, so a behaviour change without a protocol bump can surprise. Bump `FleetProtocol.Version` on any change to
+    the grains or the queue rules.
+  - Orleans itself must match: 10.4.x on all machines, which one flock build guarantees.
+  - .NET SDKs per machine are as in SSH mode (`flock hosts setup`).
+- **Ports.** Agent: silo 11111 and gateway 30000. Client: 7480 while a run is in flight. Redis: 6390.
+  - Every machine must reach every agent's silo port, the client must reach some gateway, the agents must reach the
+    client's 7480, and everyone must reach Redis.
+  - Firewalls need those ports open on the LAN. On Linux with firewalld or ufw, opening a port needs root once
+    (`sudo firewall-cmd --add-port=11111/tcp --add-port=30000/tcp --permanent`, or `sudo ufw allow 11111,30000/tcp`).
+  - The desktop agent itself needs no root: no port below 1024, and the agent runs as the user in the `docker`
+    group. The same goes for the laptop as a client (7480).
+- **The client needs an inbound port** (agents fetch from it). That is the price of not using SSH. A laptop on
+  another network (VPN, travel) cannot be a client. The alternative, agents pushing to a receive-pack on each
+  agent, was not built.
+- **Redis is a single point of failure.** Without it no run can start, and death detection stops. It needs a machine
+  that is always on; the laptop is not one.
+- **Sleeping machines.** A suspended laptop is a paused silo:
+  - its attempts move after about 6 s, and on wake-up it rejoins as a new silo;
+  - its in-flight test processes are killed on wake-up, but processes started outside flock's job control would
+    not be.
+  - If the client laptop sleeps, the run grain cancels the run after 120 s.
+- **The `[UnsafeAccessor]` into Orleans' internal `EnvironmentStatistics` constructor** can break on an Orleans
+  upgrade. The failure is loud: a `MissingMethodException` at the first placement.
+- **The coordinator can land on the evening desktop.** Placement only looks at load, and the desktop is usually
+  idle. When the desktop shuts down, the coordinator moves (seen: 5 to 6 s), but the run pays for one failover.
+  Placement could exclude machines that announce they are transient; not built.
+- **Orleans 10 reactivated the run grain on a surviving silo when another silo died**, even when the grain's own
+  silo was fine (kill and churn scenarios). Nothing was lost and the client re-polled. I assume this comes from
+  grain-directory partitions moving, but did not confirm the cause in Orleans' source.
+- **Measured with sleep-based sample tests.** CPU load does not slow them down, so the placement scenario shows the
+  routing decision, not a speed-up; with real CPU-bound tests the trade-off should favour it, but that is untested.
+
+## What's left before the real laptop and desktop
+
+1. Decide where Redis lives: the always-on server, not the laptop. Run it with the compose snippet below and a
+   certificate whose SAN is that machine's LAN address.
+2. `flock fleet init` on the laptop. Then `flock fleet cert desktop --san 192.168.178.71`, the same for the laptop
+   and the server, plus one for Redis. Copy each directory to its machine as `~/.config/flock/fleet/` (0700).
+3. On each machine: `dotnet tool update` to this branch's build, `~/.config/flock/fleet.json` from
+   `samples/fleet.json`, a systemd user unit for `flock agent` (`Restart=always`, `loginctl enable-linger` so it
+   runs without a login), and open 11111/30000 in the firewall (root, once).
+4. On the laptop: open 7480 inbound while running the client, or run the client from the always-on machine.
+5. Run the sample plan, then a NEXT plan; compare with SSH mode on the same commit.
+6. Watch a desktop evening cycle: it joins mid-run when it boots and drops when it shuts down (graceful `systemctl
+   stop` hands back its attempts at once).
+
+Redis on the always-on machine (the key must be readable by the Redis user, uid 999 in the official image; or
+run it with `user:` as below):
+
+```yaml
+services:
+  flock-redis:
+    image: redis:8.0.2-alpine
+    user: "1000:1000"
+    network_mode: host
+    restart: unless-stopped
+    volumes: [ "./tls:/tls:ro", "./data:/data" ]
+    command: >
+      redis-server --port 0 --tls-port 6390 --bind 192.168.178.91
+      --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt
+      --tls-auth-clients yes --appendonly yes --appendfsync everysec --dir /data
+```
+
+The agent as a systemd user unit:
+
+```ini
+# ~/.config/systemd/user/flock-agent.service
+[Unit]
+Description=flock fleet agent
+After=network-online.target docker.service
+
+[Service]
+ExecStart=%h/.dotnet/tools/flock agent
+Restart=always
+RestartSec=5
+Environment=DOTNET_ROOT=%h/.dotnet
+
+[Install]
+WantedBy=default.target
+```
+
+## Kubernetes later
+
+Nothing here blocks it:
+
+- **Clustering.** Redis works the same from pods. `Microsoft.Orleans.Hosting.Kubernetes` (10.4.2 is on NuGet)
+  adds pod-aware silo configuration and removes dead pods from membership faster. Use it alongside, not instead
+  of, the Redis provider; the clustering setup is all in `FleetConfig.ConfigureSilo`.
+- **Packaging.** The agent is `flock agent` in an image like `sandbox/fleet/node/Dockerfile`. A StatefulSet would
+  give agents stable names (`FLOCK_AGENT`/`--name`) and a volume for the flock home (mirrors, worktrees, NuGet
+  cache). Advertise the pod IP (`--advertise $(POD_IP)`) and expose silo and gateway ports in-cluster.
+- **Docker.** Agents need a Docker daemon for Testcontainers and the warm environment. Options: a
+  Docker-in-Docker sidecar (privileged), the node's socket (as the sandbox does), or Testcontainers' Kubernetes
+  alternatives. This is the real work.
+- **Code transfer.** The client must be reachable from pods (an Ingress or a port-forward to 7480), or the
+  direction flips: agents fetch from a git server the client pushes to.
+- **Certificates.** Mount the node certificate as a Secret; cert-manager with the fleet CA as an issuer could
+  replace `flock fleet cert`.
+- A kind cluster could replace the sandbox's Docker setup for testing.

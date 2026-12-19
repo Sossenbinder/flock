@@ -243,6 +243,44 @@ scenario_mismatch() {
   "$F" kill rogue agent-p2 >/dev/null 2>&1 || true
 }
 
+scenario_ssh_compare() {
+  begin ssh-compare
+  ensure redis client agent-1 agent-2 agent-3
+  local work="$state/client/work/sample" dir="$state/client"
+  echo '[ { "name": "client-local", "slots": 2 } ]' > "$dir/hosts-local.json"
+  say "SSH mode (the client machine as the only host, 2 slots)"
+  rm -f "$state/shared/planted-failure"
+  docker exec -w "$work" flock-fleet-client dotnet /opt/flock/Flock.dll test --plan plan.json --json --hosts-file "$dir/hosts-local.json" \
+    > "$results/ssh-compare.ssh.json" 2>> "$log" || true
+  say "fleet mode (3 agents)"
+  rm -f "$state/shared/planted-failure"
+  docker exec -w "$work" flock-fleet-client dotnet /opt/flock/Flock.dll test --plan plan.json --json --fleet \
+    > "$results/ssh-compare.fleet.json" 2>> "$log" || true
+  python3 - "$results/ssh-compare.ssh.json" "$results/ssh-compare.fleet.json" <<'PY' | tee -a "$log"
+import json, sys
+ssh, fleet = (json.load(open(p)) for p in sys.argv[1:3])
+def rows(s):
+    return {x["id"]: (x["passed"], x["failed"], x["skipped"], x["flaky"], x["outcome"]) for x in s["shards"]}
+a, b = rows(ssh), rows(fleet)
+print(f"{'shard':<24} {'ssh (p/f/s/flaky outcome)':<26} {'fleet (p/f/s/flaky outcome)':<26} same")
+for k in sorted(a):
+    print(f"{k:<24} {str(a[k]):<26} {str(b.get(k)):<26} {a[k] == b.get(k)}")
+print("identical per-shard results:", a == b, "| exit codes:", ssh.get("exitCode"), fleet.get("exitCode"))
+PY
+}
+
+scenario_drain() {
+  begin drain
+  ensure redis client agent-1 agent-2 agent-3
+  start_run plan-12.json
+  wait_for "\[agent-1\] .* started" 120
+  sleep 3
+  mark "drain agent-1"
+  docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet drain agent-1 2>&1 | tee -a "$log"
+  finish_run
+  docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet drain agent-1 --off 2>&1 | tee -a "$log"
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -266,7 +304,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch security)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

@@ -20,6 +20,9 @@ public sealed class SharedStorage(Serializer serializer) : IGrainStorage
 {
     private static readonly ConcurrentDictionary<string, (byte[] Data, int ETag)> Store = new();
 
+    /// <summary>Makes the next write of a key ending in this suffix fail, as a Redis timeout would.</summary>
+    public static string? FailNextWriteOf { get; set; }
+
     private static string Key(string state, GrainId id) => $"{state}/{id}";
 
     public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
@@ -36,6 +39,11 @@ public sealed class SharedStorage(Serializer serializer) : IGrainStorage
     public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
     {
         var key = Key(stateName, grainId);
+        if (FailNextWriteOf is { } failing && key.EndsWith(failing, StringComparison.Ordinal))
+        {
+            FailNextWriteOf = null;
+            throw new IOException("simulated storage timeout");
+        }
         lock (Store)
         {
             // ETag check, as the Redis provider does it.
@@ -272,6 +280,47 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.Single(events, e => e.Kind == FleetEventKind.Finished);
         Assert.False(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
         Assert.Equal("a", (await run.Take("m1", "s1", 0)).Lease!.Shard.Id);
+    }
+
+    [Fact]
+    public async Task A_failed_write_leaves_nothing_half_done_and_the_retry_applies()
+    {
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 1))));
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Prepared("m1", "s1");
+        var lease = (await run.Take("m1", "s1", 0)).Lease!;
+        var before = (await DrainEvents(run)).Count;
+
+        SharedStorage.FailNextWriteOf = runId;
+        await Assert.ThrowsAnyAsync<Exception>(() => run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+        Assert.Equal(before, (await DrainEvents(run)).Count);
+        Assert.False((await run.GetEvents(0, TimeSpan.Zero)).Done);
+
+        Assert.True(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+        Assert.True((await run.GetEvents(0, TimeSpan.Zero)).Done);
+    }
+
+    [Fact]
+    public async Task A_lease_granted_by_another_activation_is_renewed_not_refused()
+    {
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 1))));
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Prepared("m1", "s1");
+
+        // The zombie hands out the lease; the live activation has not seen it.
+        var serializer = fixture.Cluster.Client.ServiceProvider.GetRequiredService<Serializer>();
+        ShardLease? granted = null;
+        SharedStorage.WriteBehind<RunState>(serializer, "run", runId, state =>
+        {
+            granted = new RunQueue(state).Take("m1", "s1", 0).Lease;
+            return state;
+        });
+        Assert.True(await run.Renew(granted!.LeaseId));
+        Assert.True(await run.Complete(granted.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
     }
 
     [Fact]

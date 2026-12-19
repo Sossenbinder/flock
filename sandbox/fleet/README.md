@@ -1,0 +1,50 @@
+# flock fleet sandbox
+
+The Orleans fleet ([docs/fleet.md](../../docs/fleet.md)) on one machine: Redis with mutual TLS, three agents with
+different CPU and memory limits, and a client, all containers started by an Aspire AppHost.
+
+| Node | CPUs | Memory | Slots | Silo / gateway port |
+| --- | --- | --- | --- | --- |
+| `redis` | | | | 6390 (TLS only, client certificate required) |
+| `agent-1` | 4 | 6 GB | 2 | 11111 / 30001 |
+| `agent-2` | 2 | 4 GB | 1 | 11112 / 30002 |
+| `agent-3` | 1 | 3 GB | 1 | 11113 / 30003 (starts only when asked: the join scenario) |
+| `client` | | | | 7480 (git and results, during a run), live view on 5191 |
+| `rogue` | 1 | 2 GB | 1 | 11114 / 30004: a certificate from another CA (must not get in) |
+| `agent-p2` | 1 | 2 GB | 1 | 11115 / 30005: a flock build speaking fleet protocol 2 |
+
+```sh
+sandbox/fleet/fleet.sh setup                      # publish flock, build the image, CA, certificates, configs, sample repos
+aspire run --project sandbox/fleet/AppHost        # or: dotnet run --project sandbox/fleet/AppHost (dashboard :18908)
+sandbox/fleet/fleet.sh fl test --plan plan.json --fleet   # flock in the client container; live view http://localhost:5191
+sandbox/fleet/scenarios.sh all                    # every scenario, logs and numbers in sandbox/fleet/.state/results/
+```
+
+`fleet.sh start|stop|kill|pause|unpause|restart <node>`, `load|unload <agent>` (busy loops on its CPUs), `status`,
+`logs <node>` and `down` drive the nodes by hand; the scenarios use the same commands. `.state/` holds the CA, the
+certificates, each agent's flock home and NuGet cache, the client's repositories and every run's events; it is
+ignored by git. `rm -rf sandbox/fleet/.state` (after `fleet.sh down`) starts over.
+
+## How it is wired
+
+- **Host network.** Every container uses the host's network. An agent mounts the host's Docker socket, so the
+  containers that Testcontainers or the warm Aspire environment start from inside it run next to it on the host,
+  with their ports published on the host: on the host network `localhost` is the host, so the connection strings
+  they hand out work unchanged, and `TESTCONTAINERS_HOST_OVERRIDE=localhost` keeps Testcontainers (and Ryuk) on it.
+  On a bridge network every one of those addresses would need rewriting.
+- **Not Aspire container resources.** Aspire 13.6.5 did not start a container given `--network host` as a runtime
+  argument (no error; the same container without it started in seconds), so the AppHost runs each node as an
+  executable, `fleet.sh run <node>`, which `exec`s `docker run`. The dashboard still shows each node's logs and
+  state, and can stop and start them.
+- **Same paths inside and out.** Each agent's state lives at the same absolute path in the container and on the
+  host, because a bind mount requested from inside an agent (Testcontainers, Aspire) is resolved by the host's
+  daemon.
+- **Host PID namespace.** Aspire labels a persistent container with the PID of the process that created it, and
+  flock's warm-environment cleanup matches containers by that PID. In separate PID namespaces two agents could see
+  the same PID, so agents share the host's.
+- **One Docker daemon, three agents.** Fixed container names would make the agents share, and purge, each other's
+  warm containers; agents export `FLOCK_AGENT`, and `samples/aspire-env` names its Postgres
+  `flock-sample-postgres-<agent>` (docs/warm-env.md).
+- **Own NuGet cache per agent.** A shared one broke concurrent restores: NuGet's cross-process lock lives in `/tmp`,
+  which containers do not share.
+- **Agents run as you** (your uid, plus the Docker socket's group), so nothing in `.state/` ends up owned by root.

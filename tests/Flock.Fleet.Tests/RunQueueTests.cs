@@ -259,6 +259,41 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void A_machine_that_leaves_no_longer_holds_up_the_retry_rule_and_its_leases_go_back()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1), new Shard("b", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        Ready(q, "m2", "s2");
+        q.Complete(Take(q, "m1", "s1").LeaseId, Failed("T.A"));
+        var held = Take(q, "m2", "s2"); // the retry of "a" (attempt 2): m2 is the other machine
+        Assert.Equal(("a", 2), (held.Shard.Id, held.Attempt));
+        q.Leave("m2", "s2");
+        Assert.Equal(MachineStates.Left, q.State.Machines["m2"].State);
+        Assert.Equal(Outcomes.HostLost, q.State.Attempts[^1].Outcome);
+        Assert.False(q.Renew(held.LeaseId));
+        // m1 is alone now: it takes "a" again (attempt 3, avoiding nobody) and "b".
+        var leases = new[] { Take(q, "m1", "s1"), Take(q, "m1", "s1") };
+        Assert.Contains(leases, l => l.Shard.Id == "a" && l.Attempt == 3);
+        Assert.Contains(leases, l => l.Shard.Id == "b");
+        Assert.Contains(RawEvents(q), e => e.Type == EventTypes.HostDropped && e.Host == "m2" && e.Outcome == "left");
+    }
+
+    [Fact]
+    public void A_shard_that_keeps_losing_its_machine_is_not_requeued_forever()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);
+        for (var i = 1; i <= RunQueue.MaxLostAttempts; i++)
+        {
+            Ready(q, $"m{i}", $"s{i}");
+            Take(q, $"m{i}", $"s{i}");
+            q.SilosDead([$"s{i}"]);
+        }
+        Assert.Empty(q.State.Pending);
+        Assert.True(q.Done);
+        Assert.Equal(RunQueue.MaxLostAttempts, q.State.Attempts.Count(a => a.Outcome == Outcomes.HostLost));
+    }
+
+    [Fact]
     public void Events_page_from_a_sequence_number_and_report_done_at_the_end()
     {
         var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);

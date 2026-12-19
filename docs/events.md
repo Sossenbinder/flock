@@ -40,6 +40,20 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `envFailed` | `host`, `envKey`, `error`, `reason` (`check`, `start`, `envKey`), `durationSeconds` | the host runs its shards without the environment |
 | `runFinished` | `outcome` (`passed`/`failed`/`cancelled`), `exitCode`, `durationSeconds`, `passed`, `failed`, `skipped` | always the last line |
 
+Fleet mode ([fleet.md](fleet.md)) writes the same events, with these differences and additions. `runStarted` has
+`mode: "fleet"` and an empty `hosts` list (machines join as the run goes). `hostJoined` `reason` names the agent's
+flock build and silo; `hostDropped` also comes when Orleans declares a machine's silo dead or its agent restarts, and
+`hostSkipped` when an agent refuses the run (another fleet protocol). Attempts lost with their machine, or handed back
+by an agent that is stopping, are `shardFinished` with `outcome` `hostLost`. Timestamps of shard events are when the
+client recorded them; build and environment events carry the agent's clock.
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `coordinatorActivated` | `host` (machine whose silo hosts the run grain), `reason` (`started`, `reactivated with its saved state`) | the run grain started, or came back on another silo after its own died |
+| `codeTransferred` | `host`, `bytes` (what `git upload-pack` sent), `durationSeconds` | an agent fetched the snapshot from the client |
+| `machineStatus` | `host`, `cpus`, `cpuLoad` (0..1), `memoryTotalMb`, `memoryAvailableMb`, `slots`, `busySlots`, `version`, `online` | every 5 s for each machine in the run, from the fleet's live machine state |
+| `runCancelled` | `reason` | the client was cancelled or gone, or no agent was left in the run |
+
 ## `flock ui` API
 
 `flock ui [--port 5180] [--lan]` serves the live run view and a read-only JSON API over the same files. It binds to

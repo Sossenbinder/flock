@@ -45,7 +45,8 @@ public static class FleetRun
             $"{baseUrl}/git/{run.RunId}", $"{baseUrl}/runs/{run.RunId}/results", FleetProtocol.FlockVersion, FleetProtocol.Version,
             timeout.ShardTimeout.TotalSeconds, timeout.MaxAttempts, timeout.RetryFailedTestsOnly,
             o.Hosts is { Count: > 0 } only ? only.ToArray() : null);
-        await grain.Start(spec);
+        if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
+            return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
 
         try
         {
@@ -58,6 +59,7 @@ public static class FleetRun
         var shards = run.Plan.Shards.ToDictionary(s => s.Id, StringComparer.Ordinal);
         var recorder = new RunRecorder(events);
         var inRun = new HashSet<string>(StringComparer.Ordinal);
+        var lost = new HashSet<string>(StringComparer.Ordinal);
         long since = 0;
         var noAgentSince = Stopwatch.StartNew();
         var lastMachines = Stopwatch.StartNew();
@@ -100,7 +102,7 @@ public static class FleetRun
             foreach (var e in page.Events)
             {
                 since = e.Seq;
-                Apply(e, shards, recorder, events, inRun, run.LocalRunDir, log);
+                Apply(e, shards, recorder, events, inRun, lost, run.LocalRunDir, log);
             }
 
             if (lastMachines.Elapsed > TimeSpan.FromSeconds(5) || page.Events.Any(e => e.Kind == FleetEventKind.Raw))
@@ -118,7 +120,8 @@ public static class FleetRun
                 // Wait for agents, but not for long when every agent online has already been in the run and left
                 // it (all failed to prepare): nobody else is coming.
                 var wait = TimeSpan.FromSeconds(o.AgentWaitSeconds);
-                if (inRun.Count > 0 && noAgentSince.Elapsed > TimeSpan.FromSeconds(15) && await AllOnlineAlreadyLeftAsync(fleetGrain, inRun))
+                // A lost machine may be restarting its silo; only failed preparations end the wait early.
+                if (inRun.Count > 0 && lost.Count == 0 && noAgentSince.Elapsed > TimeSpan.FromSeconds(15) && await AllOnlineAlreadyLeftAsync(fleetGrain, inRun))
                     wait = TimeSpan.FromSeconds(15);
                 if (noAgentSince.Elapsed > wait)
                 {
@@ -130,7 +133,10 @@ public static class FleetRun
             }
         }
 
-        var outcome = await grain.Collect();
+        RunOutcome? outcome = null;
+        await RetryAsync(async () => outcome = await grain.Collect(), "collect the run's outcome", log, CancellationToken.None);
+        if (outcome is null)
+            return new FleetRunResult(null, [], ExitCodes.Failed);
         server.Stop(run.RunId);
         lock (transfers)
             if (transfers.Count > 0)
@@ -146,9 +152,38 @@ public static class FleetRun
         return new FleetRunResult(schedule, hostSummaries, null);
     }
 
+    /// <summary>Retries a call for up to 2 minutes: the coordinator may be moving after its silo died.</summary>
+    private static async Task<bool> RetryAsync(Func<Task> call, string what, Action<string> log, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        for (var delay = 1; ; delay = Math.Min(delay * 2, 10))
+        {
+            try
+            {
+                await call();
+                return true;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && sw.Elapsed < TimeSpan.FromMinutes(2))
+            {
+                log($"warning: could not {what} yet, retrying: {AgentCommand.FirstLine(ex)}");
+            }
+            catch (Exception ex)
+            {
+                log($"flock: could not {what}: {AgentCommand.FirstLine(ex)}");
+                return false;
+            }
+            try { await Task.Delay(TimeSpan.FromSeconds(delay), ct); }
+            catch (OperationCanceledException) { return false; }
+        }
+    }
+
     private static async Task<bool> AllOnlineAlreadyLeftAsync(IFleetGrain fleet, HashSet<string> inRun)
     {
-        try { return (await fleet.GetMachines()).Where(m => m.Online).All(m => inRun.Contains(m.Status.Name)); }
+        try
+        {
+            var online = (await fleet.GetMachines()).Where(m => m.Online).ToList();
+            return online.Count > 0 && online.All(m => inRun.Contains(m.Status.Name));
+        }
         catch (Exception) { return false; }
     }
 
@@ -188,7 +223,7 @@ public static class FleetRun
     }
 
     private static void Apply(FleetEvent e, Dictionary<string, Shard> shards, RunRecorder recorder, RunEventLog events,
-        HashSet<string> inRun, string localRunDir, Action<string> log)
+        HashSet<string> inRun, HashSet<string> lost, string localRunDir, Action<string> log)
     {
         switch (e.Kind)
         {
@@ -199,9 +234,12 @@ public static class FleetRun
                 if (raw is null)
                     return;
                 events.Append(raw);
+                if (raw.Type == EventTypes.HostDropped && raw.Host is not null && raw.Outcome == "lost")
+                    lost.Add(raw.Host);
                 if (raw.Type == EventTypes.HostJoined && raw.Host is not null)
                 {
                     inRun.Add(raw.Host);
+                    lost.Remove(raw.Host);
                     log($"[{raw.Host}] joins ({raw.Slots} slot(s); {raw.Reason})");
                 }
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
@@ -257,7 +295,10 @@ public static class FleetRun
 
     internal static ShardAttempt ToShardAttempt(AttemptRecord a, IReadOnlyDictionary<string, Shard> shards, string localRunDir)
     {
-        var trx = a.TrxFile is null ? null : Path.Combine(localRunDir, a.Machine, a.TrxFile);
+        // Names come from agents: only plain file and machine names are used as paths.
+        var trx = a.TrxFile is null || !PlanParser.SafeName().IsMatch(a.TrxFile) || !PlanParser.SafeName().IsMatch(a.Machine)
+            ? null
+            : Path.Combine(localRunDir, a.Machine, a.TrxFile);
         return new ShardAttempt(shards[a.ShardId], a.Machine, a.Attempt, Outcomes.ToAttemptOutcome(a.Outcome), TimeSpan.FromSeconds(a.DurationSeconds),
             a.ExitCode, trx is not null && File.Exists(trx) ? trx : null, a.Output, a.RetriedTests);
     }

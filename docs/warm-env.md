@@ -10,8 +10,12 @@ Today every shard starts its own Postgres, Neo4j, MinIO and Redis containers thr
 2. **Environment file.** The repo's test AppHost writes JSON to the path in env var `FLOCK_ENV_FILE` once all of its resources are healthy:
    `{ "ready": true, "variables": { "<NAME>": "<value>", ... } }`
    Variables are generic name → value pairs, e.g. connection strings. flock doesn't interpret them.
-3. **Shard process.** flock passes every variable from the environment file to each shard's `dotnet test`, plus `FLOCK_SHARD_ID`: lowercase `[a-z0-9]`, starts with a letter, at most 30 characters, unique per shard attempt.
-4. **Repo side.** When `FLOCK_SHARD_ID` and the variables the fixtures need are both set, fixtures use the warm services and create their own isolated namespace instead of starting containers:
+3. **Fleet agents** ([fleet.md](fleet.md)) also export `FLOCK_AGENT=<machine name>` to the AppHost and to every
+   shard. An AppHost that gives its containers fixed names should add it to them when several agents can share one
+   Docker daemon (the fleet sandbox runs three agents on one), or they would share and purge each other's containers;
+   `samples/aspire-env` does.
+4. **Shard process.** flock passes every variable from the environment file to each shard's `dotnet test`, plus `FLOCK_SHARD_ID`: lowercase `[a-z0-9]`, starts with a letter, at most 30 characters, unique per shard attempt.
+5. **Repo side.** When `FLOCK_SHARD_ID` and the variables the fixtures need are both set, fixtures use the warm services and create their own isolated namespace instead of starting containers:
    - Postgres: a database `s_<FLOCK_SHARD_ID>`
    - Neo4j: a database `s<FLOCK_SHARD_ID>` (needs Neo4j Enterprise; use the `-enterprise` tag of the version the tests use today, with the eval licence)
 

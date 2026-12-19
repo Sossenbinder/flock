@@ -44,6 +44,10 @@ public interface IRunGrain : IGrainWithStringKey
     Task<TakeResult> Take(string machine, string silo, int slot);
     Task<bool> Renew(string leaseId);
     Task<bool> Complete(string leaseId, AttemptReport report);
+
+    /// <summary>The agent is done with this run; it no longer counts as in it.</summary>
+    Task Leave(string machine, string silo);
+
     Task Cancel(string reason);
 
     /// <summary>
@@ -188,13 +192,15 @@ public sealed class RunGrain(
 
     public async Task Start(RunSpec spec)
     {
-        if (store.State.Spec is not null)
-            return; // a retried call
-        var plan = PlanParser.Parse(spec.PlanJson);
-        store.State = RunQueue.Create(spec, plan.Shards, DateTimeOffset.UtcNow);
-        Queue.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "started" });
-        logger.LogInformation("run {RunId}: coordinator started on {Silo}", spec.RunId, silo.Name);
-        await SaveAsync();
+        if (store.State.Spec is null)
+        {
+            var plan = PlanParser.Parse(spec.PlanJson);
+            store.State = RunQueue.Create(spec, plan.Shards, DateTimeOffset.UtcNow);
+            Queue.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "started" });
+            logger.LogInformation("run {RunId}: coordinator started on {Silo}", spec.RunId, silo.Name);
+            await SaveAsync();
+        }
+        // Also on a retried call: registering is idempotent, and the first try may have failed after the save.
         await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).RegisterRun(new ActiveRun(spec.RunId, spec.RepoName, store.State.StartedAt));
     }
 
@@ -227,10 +233,29 @@ public sealed class RunGrain(
     public Task<TakeResult> Take(string machine, string silo, int slot) =>
         !Queue.Started ? Task.FromResult(new TakeResult(null, true)) : MutateAsync(q => q.Take(machine, silo, slot), r => r.Lease is not null);
 
-    // Not persisted: after a reactivation or reload every lease gets a fresh renewal time anyway.
-    public Task<bool> Renew(string leaseId) => Task.FromResult(Queue.Renew(leaseId));
+    // Not persisted: after a reactivation or reload every lease gets a fresh renewal time anyway. Before saying "no",
+    // check storage: another activation (a woken zombie) may have granted the lease this one has not seen.
+    public async Task<bool> Renew(string leaseId)
+    {
+        if (Queue.Renew(leaseId))
+            return true;
+        await ReloadAsync();
+        return Queue.Renew(leaseId);
+    }
 
-    public Task<bool> Complete(string leaseId, AttemptReport report) => MutateAsync(q => q.Complete(leaseId, report), ok => ok);
+    public async Task<bool> Complete(string leaseId, AttemptReport report)
+    {
+        if (await MutateAsync(q => q.Complete(leaseId, report), ok => ok))
+            return true;
+        await ReloadAsync();
+        return await MutateAsync(q => q.Complete(leaseId, report), ok => ok);
+    }
+
+    public Task Leave(string machine, string silo) => !Queue.Started ? Task.CompletedTask : MutateAsync(q =>
+    {
+        q.Leave(machine, silo);
+        return true;
+    });
 
     public Task Cancel(string reason) => !Queue.Started ? Task.CompletedTask : MutateAsync(q =>
     {
@@ -243,7 +268,7 @@ public sealed class RunGrain(
         store.State.ClientSeenAt = DateTimeOffset.UtcNow;
         if (!Queue.Started)
             return new EventPage([], false, 0, 0, 0);
-        if (store.State.NextSeq <= since && !Queue.Done)
+        if (_persistedSeq <= since && !Queue.Done)
         {
             var changed = _changed.Task;
             await Task.WhenAny(changed, Task.Delay(wait));
@@ -253,6 +278,8 @@ public sealed class RunGrain(
 
     public async Task<RunOutcome> Collect()
     {
+        if (!Queue.Done)
+            await ReloadAsync();
         var collectNow = await MutateAsync(q =>
         {
             if (!q.Done || q.State.Collected)
@@ -261,12 +288,28 @@ public sealed class RunGrain(
             return true;
         }, changed => changed);
         if (collectNow)
-            await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).UnregisterRun(this.GetPrimaryKeyString());
+            await UnregisterAsync();
         return Queue.Outcome();
+    }
+
+    private async Task UnregisterAsync()
+    {
+        await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).UnregisterRun(this.GetPrimaryKeyString());
+        await MutateAsync(q =>
+        {
+            q.State.Unregistered = true;
+            return true;
+        });
     }
 
     private async Task TickAsync(CancellationToken ct)
     {
+        if (store.State.Collected && !store.State.Unregistered)
+        {
+            try { await UnregisterAsync(); }
+            catch (Exception ex) { logger.LogDebug("run {RunId}: unregister failed, retrying: {Error}", this.GetPrimaryKeyString(), ex.Message); }
+            return;
+        }
         if (!Queue.Started || store.State.Collected)
             return;
         var members = membership.CurrentSnapshot.Members;
@@ -295,7 +338,7 @@ public sealed class RunGrain(
             return (Changed: q.State.NextSeq != before || abandon, Abandon: abandon);
         }, r => r.Changed);
         if (unregister.Abandon)
-            await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).UnregisterRun(this.GetPrimaryKeyString());
+            await UnregisterAsync();
     }
 
     /// <summary>
@@ -308,7 +351,6 @@ public sealed class RunGrain(
     {
         for (var attempt = 1; ; attempt++)
         {
-            var clientSeen = store.State.ClientSeenAt;
             var result = op(Queue);
             if (save is not null && !save(result))
                 return result;
@@ -321,12 +363,34 @@ public sealed class RunGrain(
             {
                 logger.LogWarning("run {RunId}: another activation wrote the run state; reloading it (attempt {Attempt})",
                     this.GetPrimaryKeyString(), attempt);
-                await store.ReadStateAsync();
-                _persistedSeq = store.State.NextSeq;
-                GraceLeases();
-                store.State.ClientSeenAt = clientSeen > store.State.ClientSeenAt ? clientSeen : store.State.ClientSeenAt;
+                await ReloadAsync();
+            }
+            catch (Exception)
+            {
+                // Any other failed write (Redis down): memory must not run ahead of storage, or the change would look
+                // done to the next caller without ever being saved. The caller retries.
+                try { await ReloadAsync(); }
+                catch (Exception reload) { logger.LogWarning("run {RunId}: reload after a failed write failed too: {Error}", this.GetPrimaryKeyString(), reload.Message); DeactivateOnIdle(); }
+                throw;
             }
         }
+    }
+
+    /// <summary>
+    /// Replaces memory with what is stored. Renewal times are not persisted: leases this activation knew keep theirs,
+    /// leases it did not know (granted by another activation) get a full period.
+    /// </summary>
+    private async Task ReloadAsync()
+    {
+        var clientSeen = store.State.ClientSeenAt;
+        var renewed = store.State.Leases.ToDictionary(l => l.Key, l => l.Value.RenewedAt, StringComparer.Ordinal);
+        await store.ReadStateAsync();
+        _persistedSeq = store.State.NextSeq;
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (id, l) in store.State.Leases.ToList())
+            store.State.Leases[id] = l with { RenewedAt = renewed.TryGetValue(id, out var at) ? at : now };
+        if (clientSeen > store.State.ClientSeenAt)
+            store.State.ClientSeenAt = clientSeen;
     }
 
     private static bool IsConflict(Exception ex)

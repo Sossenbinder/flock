@@ -241,7 +241,8 @@ public sealed class AgentWorker(
                     logger.LogInformation("agent {Name}: {State}", Name, drain ? "draining: no new shards" : "taking shards again");
                 _drain = drain;
 
-                foreach (var run in await fleet.GetActiveRuns())
+                // A draining machine finishes what it runs and joins nothing new.
+                foreach (var run in _drain ? [] : await fleet.GetActiveRuns())
                 {
                     if (_runs.ContainsKey(run.RunId) || (_skipUntil.TryGetValue(run.RunId, out var until) && until > DateTimeOffset.UtcNow))
                         continue;
@@ -258,8 +259,13 @@ public sealed class AgentWorker(
             }
 
             foreach (var (id, task) in _runs)
-                if (task.IsCompleted && _runs.TryRemove(id, out _))
-                    _skipUntil.TryAdd(id, DateTimeOffset.MaxValue);
+            {
+                if (!task.IsCompleted || !_runs.TryRemove(id, out _))
+                    continue;
+                if (task.Exception is { } failure)
+                    logger.LogError(failure.GetBaseException(), "run {RunId}: the agent's work on it failed", id);
+                _skipUntil.TryAdd(id, DateTimeOffset.MaxValue);
+            }
 
             try { await Task.Delay(TimeSpan.FromSeconds(2), ct); }
             catch (OperationCanceledException) { break; }
@@ -362,6 +368,8 @@ public sealed class AgentWorker(
         finally
         {
             _joined.TryRemove(spec.RunId, out _);
+            // Tell the run we are out (drained, done, or gave up), so it stops counting this machine.
+            await OnceAsync(async () => { await run.Leave(Name, SiloId); return true; }, TimeSpan.FromSeconds(5));
             await executor.DisposeAsync();
             await sink.FlushAsync();
         }
@@ -412,14 +420,19 @@ public sealed class AgentWorker(
             }
             try
             {
-                var defer = _drain ? "draining" : await DeferReasonAsync(spec.RunId, runStarted, ct);
-                if (defer is not null)
+                // Draining: this slot is done with the run; when all are, the agent leaves it.
+                if (_drain)
+                    return;
+                var defer = await DeferReasonAsync(spec.RunId, runStarted, ct);
+                if (defer is null)
+                    deferredSince = null;
+                else
                 {
-                    if (deferredSince is null && !_drain)
+                    if (deferredSince is null)
                         logger.LogInformation("[{Name}] slot {Slot}: leaving shards of run {RunId} to others: {Reason}", Name, slot, spec.RunId, defer);
                     deferredSince ??= DateTimeOffset.UtcNow;
                     // Resource-aware, but never starving: after 30 s a deferring machine takes work anyway.
-                    if (_drain || DateTimeOffset.UtcNow - deferredSince < TimeSpan.FromSeconds(30))
+                    if (DateTimeOffset.UtcNow - deferredSince < TimeSpan.FromSeconds(30))
                     {
                         Release();
                         await Task.Delay(TimeSpan.FromSeconds(1), ct);
@@ -465,6 +478,13 @@ public sealed class AgentWorker(
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 return;
+            }
+            catch (Exception ex)
+            {
+                // A bug must not silently end a slot for the rest of the run.
+                logger.LogError(ex, "[{Name}] slot {Slot} of run {RunId}: unexpected error; going on", Name, slot, spec.RunId);
+                Release();
+                try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch (OperationCanceledException) { return; }
             }
             finally
             {
@@ -521,13 +541,16 @@ public sealed class AgentWorker(
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(spec.ShardTimeoutSeconds));
         using var attemptCt = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, timeout.Token);
+        // Renewals go on until the coordinator has the result (through the upload and Complete), so a slow upload
+        // cannot let the lease expire. Only an explicit "no" from the coordinator stops the attempt.
+        using var renewing = new CancellationTokenSource();
         var revoked = false;
         var renew = Task.Run(async () =>
         {
             var lastOk = DateTimeOffset.UtcNow;
-            while (!attemptCt.IsCancellationRequested)
+            while (!renewing.IsCancellationRequested)
             {
-                try { await Task.Delay(TimeSpan.FromSeconds(5), attemptCt.Token); }
+                try { await Task.Delay(TimeSpan.FromSeconds(5), renewing.Token); }
                 catch (OperationCanceledException) { return; }
                 try
                 {
@@ -536,19 +559,23 @@ public sealed class AgentWorker(
                         lastOk = DateTimeOffset.UtcNow;
                         continue;
                     }
+                    if (renewing.IsCancellationRequested)
+                        return;
                     logger.LogWarning("[{Name}] {Shard} attempt {Attempt}: the coordinator withdrew it (run cancelled or attempt given to another machine); killing it",
                         Name, shard.Id, lease.Attempt);
                 }
-                catch (Exception ex) when (!attemptCt.IsCancellationRequested)
+                catch (Exception ex)
                 {
                     // A failed call is not a "no": the coordinator may be moving to another silo.
+                    if (renewing.IsCancellationRequested)
+                        return;
                     if (DateTimeOffset.UtcNow - lastOk < options.OrphanTimeout)
                         continue;
                     logger.LogWarning("[{Name}] {Shard}: coordinator unreachable for {Seconds:0} s; killing the attempt: {Error}",
                         Name, shard.Id, options.OrphanTimeout.TotalSeconds, AgentCommand.FirstLine(ex));
                 }
                 revoked = true;
-                await stop.CancelAsync();
+                try { await stop.CancelAsync(); } catch (ObjectDisposedException) { }
                 return;
             }
         }, CancellationToken.None);
@@ -581,30 +608,47 @@ public sealed class AgentWorker(
             outcome = Outcomes.Failed;
             output = ex.Message;
         }
+
+        bool? accepted;
+        try
+        {
+            var attempt = new ShardAttempt(shard, Name, lease.Attempt, Outcomes.ToAttemptOutcome(outcome), sw.Elapsed, exitCode, trx, output, tests);
+            var failedTests = Retry.FailedTests(attempt)?.ToArray();
+            string? trxName = null;
+            if (!revoked && trx is not null && File.Exists(trx) && await UploadAsync(spec, trx, ct.IsCancellationRequested ? 1 : 3))
+                trxName = Path.GetFileName(trx);
+            if (output is { Length: > 4000 })
+                output = "…" + output[^4000..];
+            var report = new AttemptReport(outcome, sw.Elapsed.TotalSeconds, exitCode, trxName, output, failedTests);
+            // While the agent stops (its silo is going away) one quick try; the coordinator requeues it otherwise.
+            accepted = ct.IsCancellationRequested
+                ? await OnceAsync(() => run.Complete(lease.LeaseId, report), TimeSpan.FromSeconds(5))
+                : await CallAsync(() => run.Complete(lease.LeaseId, report), CancellationToken.None);
+        }
         finally
         {
-            await stop.CancelAsync();
-            await renew;
+            await renewing.CancelAsync();
+            try { await renew; } catch (Exception) { /* the renew loop only logs */ }
         }
-
-        var attempt = new ShardAttempt(shard, Name, lease.Attempt, Outcomes.ToAttemptOutcome(outcome), sw.Elapsed, exitCode, trx, output, tests);
-        var failedTests = Retry.FailedTests(attempt)?.ToArray();
-        string? trxName = null;
-        if (trx is not null && File.Exists(trx) && await UploadAsync(spec, trx, CancellationToken.None))
-            trxName = Path.GetFileName(trx);
-
-        if (output is { Length: > 4000 })
-            output = "…" + output[^4000..];
-        var report = new AttemptReport(outcome, sw.Elapsed.TotalSeconds, exitCode, trxName, output, failedTests);
-        var accepted = await CallAsync(() => run.Complete(lease.LeaseId, report), CancellationToken.None);
         logger.LogInformation("[{Name}] {Shard} attempt {Attempt} {Outcome} ({Seconds:0} s){Note}", Name, shard.Id, lease.Attempt, outcome,
             sw.Elapsed.TotalSeconds, accepted == false ? "; the coordinator had already given it to another machine" : "");
     }
 
-    private async Task<bool> UploadAsync(RunSpec spec, string path, CancellationToken ct)
+    private async Task<bool?> OnceAsync(Func<Task<bool>> call, TimeSpan timeout)
     {
+        try { return await call().WaitAsync(timeout); }
+        catch (Exception ex)
+        {
+            logger.LogDebug("coordinator call failed while stopping: {Error}", ex.Message);
+            return null;
+        }
+    }
+
+    private async Task<bool> UploadAsync(RunSpec spec, string path, int tries)
+    {
+        var ct = CancellationToken.None;
         var url = $"{spec.ResultsUrl}/{Uri.EscapeDataString(Name)}/{Uri.EscapeDataString(Path.GetFileName(path))}";
-        for (var i = 1; i <= 3; i++)
+        for (var i = 1; i <= tries; i++)
         {
             try
             {
@@ -614,11 +658,12 @@ public sealed class AgentWorker(
                     return true;
                 logger.LogWarning("[{Name}] upload of {File} failed: HTTP {Status}", Name, Path.GetFileName(path), (int)r.StatusCode);
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+            catch (Exception ex)
             {
                 logger.LogWarning("[{Name}] upload of {File} failed: {Error}", Name, Path.GetFileName(path), ex.Message);
             }
-            await Task.Delay(TimeSpan.FromSeconds(i), ct);
+            if (i < tries)
+                await Task.Delay(TimeSpan.FromSeconds(i), ct);
         }
         return false;
     }

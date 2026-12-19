@@ -1,0 +1,16 @@
+{
+  // ~/.config/flock/fleet.json on every machine of the fleet (docs/fleet.md). Values below: the desktop.
+  "clusterId": "home",
+  // The Redis that holds membership and run state, on an always-on machine; TLS, client certificate required.
+  "redis": "192.168.178.91:6390",
+  // ca.crt, node.crt, node.key for this machine (flock fleet cert desktop --san 192.168.178.71 on the CA machine).
+  "tlsDir": "~/.config/flock/fleet",
+  // How the other machines reach this one: the agent's silo, and the client's git/results endpoint.
+  "advertise": "192.168.178.71",
+  "name": "desktop",
+  "slots": 2,
+  "siloPort": 11111,
+  "gatewayPort": 30000,
+  "clientPort": 7480,
+  "dotnet": "~/.dotnet/dotnet"
+}

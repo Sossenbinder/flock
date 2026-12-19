@@ -109,6 +109,28 @@ start it before, during or after a run, the run itself never depends on it. The 
 and shows the selected one live: one lane per host with its builds and shard attempts in time order, and the failed
 tests (message and stack trace) of a failed shard on click. Event format and API: [docs/events.md](docs/events.md).
 
+## Fleet mode (Orleans)
+
+Instead of SSH, every machine can run `flock agent`: an Orleans silo that publishes the machine's live resources
+(CPUs, load, free memory, slots, docker, dotnet, warm environments) and pulls shards while it has capacity, so
+machines can join and leave mid-run and a run survives a machine dying mid-shard. `flock test --fleet` connects as an
+Orleans client, serves the snapshot to the agents over git's smart HTTP (only missing objects travel) and receives
+their TRX files; events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
+connection is mutual TLS with a CA that `flock fleet init` creates. Design, decisions and measured scenarios:
+[docs/fleet.md](docs/fleet.md). SSH mode (`hosts.json`) is unchanged.
+
+```sh
+flock fleet init                                  # the fleet's CA, in ~/.config/flock/fleet-ca (once)
+flock fleet cert desktop --san 192.168.178.71     # a machine's certificate; copy the directory to it
+flock agent                                       # on each machine (~/.config/flock/fleet.json, samples/fleet.json)
+flock fleet status                                # machines, resources, warm environments, active runs
+flock fleet drain desktop [--off]                 # finish current shards, take no new ones
+flock test --plan plan.json --fleet [--host a,b] [--agent-wait 120]
+```
+
+A simulated fleet (Redis, three agents with different CPU and memory limits, a client) runs on one machine:
+[sandbox/fleet/](sandbox/fleet/README.md).
+
 ## Warm test environment
 
 A plan can name a test AppHost (`"environment": { "appHost": "src/tests/Tests.AppHost/Tests.AppHost.csproj" }`).
@@ -168,7 +190,7 @@ Found or confirmed in the sandbox (below):
 
 ```sh
 dotnet build Flock.slnx
-dotnet test --solution Flock.slnx   # xUnit v3 on Microsoft.Testing.Platform (see global.json)
+dotnet test --solution Flock.slnx   # xUnit v3 on Microsoft.Testing.Platform (see global.json); fleet tests in tests/Flock.Fleet.Tests
 ```
 
 ### Sandbox: two SSH hosts on one machine

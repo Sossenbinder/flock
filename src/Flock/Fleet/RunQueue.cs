@@ -4,7 +4,8 @@ namespace Flock.Fleet;
 
 /// <summary>A queued attempt. <see cref="Failures"/>: failed or timed-out attempts so far (lost ones do not count).</summary>
 [GenerateSerializer, Immutable]
-public sealed record WorkItem(FleetShard Shard, int Attempt, string? AvoidMachine, int Failures, string[]? Tests);
+/// <param name="Lost">Attempts lost with their machine so far; past <see cref="RunQueue.MaxLostAttempts"/> the shard stops being requeued.</param>
+public sealed record WorkItem(FleetShard Shard, int Attempt, string? AvoidMachine, int Failures, string[]? Tests, int Lost = 0);
 
 /// <summary>An attempt an agent holds. <see cref="Silo"/> is the agent's silo; when Orleans declares it dead, the lease is lost.</summary>
 [GenerateSerializer, Immutable]
@@ -20,6 +21,9 @@ public static class MachineStates
 
     /// <summary>Its silo was declared dead (or replaced by a new one). A restarted agent may join again.</summary>
     public const string Lost = "lost";
+
+    /// <summary>The agent left the run (drained, or done with it while others still run shards).</summary>
+    public const string Left = "left";
 
     public static bool InRun(string state) => state is Preparing or Ready;
 }
@@ -55,6 +59,9 @@ public sealed class RunState
 
     /// <summary>Set once the client has read the outcome; the grain then leaves the active-run list.</summary>
     [Id(13)] public bool Collected { get; set; }
+
+    /// <summary>The run is off the fleet's active list (retried by the timer until it is).</summary>
+    [Id(14)] public bool Unregistered { get; set; }
 }
 
 /// <summary>
@@ -66,6 +73,12 @@ public sealed class RunState
 /// </summary>
 public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
 {
+    /// <summary>
+    /// A shard whose attempts keep taking their machine down (out of memory, say) is not requeued forever: after this
+    /// many lost attempts its last one is final.
+    /// </summary>
+    public const int MaxLostAttempts = 3;
+
     private readonly Func<DateTimeOffset> _now = clock ?? (() => DateTimeOffset.UtcNow);
 
     public RunState State => state;
@@ -148,7 +161,26 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
             return;
         m.State = MachineStates.Dropped;
         m.Error = error;
-        Raw(new RunEvent { Type = EventTypes.HostDropped, Host = machine, Reason = error });
+        Raw(new RunEvent { Type = EventTypes.HostDropped, Host = machine, Reason = error, Outcome = "dropped" });
+    }
+
+    /// <summary>
+    /// The agent is done with this run (drained, or every slot was told the run is over for it). It no longer counts
+    /// as in the run, so retries stop waiting for it; anything it still held goes back to the queue.
+    /// </summary>
+    public void Leave(string machine, string silo)
+    {
+        if (!state.Machines.TryGetValue(machine, out var m) || m.Silo != silo || !MachineStates.InRun(m.State))
+            return;
+        var now = _now();
+        foreach (var l in state.Leases.Values.Where(l => l.Silo == silo).ToList())
+        {
+            state.Leases.Remove(l.Lease.LeaseId);
+            Finish(l, Outcomes.HostLost, (now - l.StartedAt).TotalSeconds, null, null, $"{machine} left the run", null);
+        }
+        m.State = MachineStates.Left;
+        if (!Done)
+            Raw(new RunEvent { Type = EventTypes.HostDropped, Host = machine, Reason = "left the run", Outcome = "left" });
     }
 
     // ------------------------------------------------------------------ shards
@@ -210,12 +242,12 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var item = l.Item;
         var hostLost = outcome == Outcomes.HostLost;
         var failed = outcome is Outcomes.Failed or Outcomes.TimedOut;
-        var retry = !state.Cancelled && (hostLost || (failed && item.Failures + 1 < Spec.MaxAttempts));
+        var retry = !state.Cancelled && ((hostLost && item.Lost + 1 < MaxLostAttempts) || (failed && item.Failures + 1 < Spec.MaxAttempts));
         // A lost attempt says nothing about the tests, so it goes back as it was; a failed one narrows to its failed tests.
         var nextTests = hostLost ? item.Tests
             : retry && Spec.RetryFailedTestsOnly ? failedTests is { Length: > 0 } ? failedTests : null
             : null;
-        var next = new WorkItem(item.Shard, item.Attempt + 1, l.Machine, item.Failures + (failed ? 1 : 0), nextTests);
+        var next = new WorkItem(item.Shard, item.Attempt + 1, l.Machine, item.Failures + (failed ? 1 : 0), nextTests, item.Lost + (hostLost ? 1 : 0));
 
         var record = new AttemptRecord(item.Shard.Id, l.Machine, item.Attempt, outcome, Math.Round(seconds, 1), exitCode, trx, output,
             item.Tests, l.Lease.Slot);
@@ -254,7 +286,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         {
             m.State = MachineStates.Lost;
             m.Error = reason;
-            Raw(new RunEvent { Type = EventTypes.HostDropped, Host = m.Name, Reason = reason });
+            Raw(new RunEvent { Type = EventTypes.HostDropped, Host = m.Name, Reason = reason, Outcome = "lost" });
         }
         return lost.Count;
     }
