@@ -252,7 +252,7 @@ public static class FleetCommand
         CliWrap.Buffered.BufferedCommandExtensions.ExecuteBufferedAsync(
             CliWrap.Cli.Wrap("systemctl").WithArguments(args).WithValidation(CliWrap.CommandResultValidation.None), ct);
 
-    internal sealed class Client(IHost host, FleetConfig config) : IAsyncDisposable
+    internal sealed class Client(IHost host, FleetConfig config, FleetTls tls) : IAsyncDisposable
     {
         public IGrainFactory Grains => host.Services.GetRequiredService<IClusterClient>();
         public FleetConfig Config => config;
@@ -261,6 +261,7 @@ public static class FleetCommand
         {
             try { await host.StopAsync(TimeSpan.FromSeconds(5)); } catch { /* best effort */ }
             host.Dispose();
+            tls.Dispose();
         }
     }
 
@@ -290,13 +291,17 @@ public static class FleetCommand
             attempt.CancelAfter(TimeSpan.FromSeconds(20));
             await host.StartAsync(attempt.Token);
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+        catch (Exception ex)
         {
+            // Disposed on every failure, a cancelled caller included: a long-lived flock ui connects again and again.
+            host.Dispose();
+            tls.Dispose();
+            if (ct.IsCancellationRequested)
+                throw;
             var why = ex is OperationCanceledException ? "no gateway of this fleet protocol answered within 20 s" : AgentCommand.FirstLine(ex);
             log.WriteLine($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {why}");
-            host.Dispose();
             return null;
         }
-        return new Client(host, cfg);
+        return new Client(host, cfg, tls);
     }
 }

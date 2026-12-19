@@ -333,4 +333,12 @@ public sealed class CodeTransferTests : IAsyncLifetime
         var unknown = await http.GetAsync($"https://127.0.0.1:{_port}/git/nope/info/refs?service=git-upload-pack", ct);
         Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
     }
+
+    [Fact]
+    public void A_run_left_for_an_unreachable_coordinator_is_joined_again_and_a_finished_one_never()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal(now.AddSeconds(10), AgentWorker.SkipAfterRun(orphaned: true, now));
+        Assert.Null(AgentWorker.SkipAfterRun(orphaned: false, now));
+    }
 }

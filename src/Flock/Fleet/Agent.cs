@@ -194,6 +194,8 @@ public sealed class AgentWorker(
     private readonly SemaphoreSlim _slots = new(options.Slots, options.Slots);
     private readonly ConcurrentDictionary<string, Task> _runs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _skipUntil = new(StringComparer.Ordinal);
+    // Runs this agent left because their coordinator stayed unreachable: it joins them again once they answer.
+    private readonly ConcurrentDictionary<string, byte> _orphaned = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _joined = new(StringComparer.Ordinal);
     private readonly HttpClient _http = CreateHttpClient(tls);
     private readonly ToolCheck _tools = new();
@@ -278,7 +280,10 @@ public sealed class AgentWorker(
                     continue;
                 if (task.Exception is { } failure)
                     logger.LogError(failure.GetBaseException(), "run {RunId}: the agent's work on it failed", id);
-                _skipUntil.TryAdd(id, DateTimeOffset.MaxValue);
+                if (SkipAfterRun(_orphaned.TryRemove(id, out _), DateTimeOffset.UtcNow) is { } until)
+                    _skipUntil[id] = until;
+                else
+                    _skipUntil.TryAdd(id, DateTimeOffset.MaxValue);
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(2), ct); }
@@ -316,6 +321,13 @@ public sealed class AgentWorker(
     }
 
     // ------------------------------------------------------------------ one run
+
+    /// <summary>
+    /// When to look at a run again after this agent's work on it ended. Done, drained or failed: never (null: skip
+    /// for good). Left because the coordinator was unreachable: soon, so that a run which outlived the outage gets
+    /// its machines back instead of waiting on agents that had given it up.
+    /// </summary>
+    public static DateTimeOffset? SkipAfterRun(bool orphaned, DateTimeOffset now) => orphaned ? now + TimeSpan.FromSeconds(10) : null;
 
     private void Skip(string runId, TimeSpan? @for) =>
         _skipUntil[runId] = @for is { } t ? DateTimeOffset.UtcNow + t : DateTimeOffset.MaxValue;
@@ -382,7 +394,13 @@ public sealed class AgentWorker(
                 return;
             }
             await sink.FlushAsync();
-            await CallAsync(() => run.Prepared(Name, SiloId), ct);
+            if (await CallAsync(async () => { await run.Prepared(Name, SiloId); return true; }, ct) is null && !ct.IsCancellationRequested)
+            {
+                // The run would keep this machine as preparing; leave it and join again once the coordinator answers.
+                logger.LogWarning("run {RunId}: could not report the preparation; leaving the run", spec.RunId);
+                _orphaned[spec.RunId] = 1;
+                return;
+            }
             await Task.WhenAll(Enumerable.Range(0, options.Slots).Select(slot => SlotLoopAsync(run, spec, active.StartedAt, executor, slot, ct)));
             logger.LogInformation("run {RunId}: done here", spec.RunId);
         }
@@ -474,6 +492,7 @@ public sealed class AgentWorker(
                     {
                         logger.LogWarning("run {RunId}: coordinator unreachable for {Seconds:0} s; leaving the run: {Error}",
                             spec.RunId, options.OrphanTimeout.TotalSeconds, AgentCommand.FirstLine(ex));
+                        _orphaned[spec.RunId] = 1;
                         return;
                     }
                     Release();

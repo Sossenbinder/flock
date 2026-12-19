@@ -87,6 +87,17 @@ public sealed class BootstrapTests : IDisposable
         Assert.True(Bootstrap.KeyMatches(File.ReadAllText(Path.Combine(tlsDir, FleetCerts.NodeCert)), File.ReadAllText(Path.Combine(tlsDir, FleetCerts.NodeKey))));
     }
 
+    [Fact]
+    public async Task A_fleet_json_init_creates_names_its_ports()
+    {
+        // So that a later change of flock's defaults never moves a running agent and its firewall rules.
+        var fleetFile = _dir.Combine("new", "fleet.json");
+        Assert.Equal(ExitCodes.Passed, (await Init(new InitOptions(_dir.Combine("ca"), null, "10.0.0.2", FleetFile: fleetFile))).Code);
+        var cfg = FleetConfig.Load(fleetFile);
+        Assert.Equal((11311, 30311), (cfg.SiloPort, cfg.GatewayPort));
+        Assert.Contains("\"siloPort\": 11311", File.ReadAllText(fleetFile));
+    }
+
     [Theory]
     [InlineData("192.168.178.10", 6390, "192.168.178.10:6390")]
     [InlineData("store.lan", 6390, "store.lan:6390")]

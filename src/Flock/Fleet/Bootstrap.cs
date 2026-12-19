@@ -110,6 +110,13 @@ public static class Bootstrap
                 ["advertise"] = advertise,
                 ["name"] = name,
             };
+            // A new file names its ports, so that a later change of flock's defaults never moves a running agent
+            // (and its firewall rules) to other ports.
+            if (existing is null)
+            {
+                cfg["siloPort"] = FleetConfig.DefaultSiloPort;
+                cfg["gatewayPort"] = FleetConfig.DefaultGatewayPort;
+            }
             // Keep what the owner tuned (slots, ports, dotnet, transient, ...).
             foreach (var (k, v) in existing ?? [])
                 cfg.TryAdd(k, v);

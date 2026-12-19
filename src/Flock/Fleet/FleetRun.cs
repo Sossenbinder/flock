@@ -72,17 +72,23 @@ public static class FleetRun
         long since = 0;
         var noAgentSince = Stopwatch.StartNew();
         var lastMachines = Stopwatch.StartNew();
-        var cancelSent = false;
+        // A cancel stays owed until the run grain took it: a coordinator that is moving would otherwise lose Ctrl+C,
+        // or the give-up below, for good.
+        var cancel = new PendingCancel(TimeSpan.FromMinutes(2));
         string? lastError = null;
         string[]? lastMissing = null;
         var errorSince = (Stopwatch?)null;
         while (true)
         {
-            if (ct.IsCancellationRequested && !cancelSent)
+            if (ct.IsCancellationRequested && cancel.Reason is null)
             {
-                cancelSent = true;
+                cancel.Request("cancelled by the client");
                 log("cancelling the run; agents kill their attempts");
-                try { await grain.Cancel("cancelled by the client"); } catch (Exception ex) { log($"warning: could not cancel: {ex.Message}"); }
+            }
+            if (!await cancel.TrySendAsync(grain.Cancel, log))
+            {
+                log("flock: the run coordinator did not take the cancel for 2 minutes; giving up");
+                return new FleetRunResult(null, [], ExitCodes.Failed);
             }
 
             EventPage page;
@@ -135,7 +141,7 @@ public static class FleetRun
                 lastMissing = null;
             if ((page.MachinesInRun > 0 || page.Running > 0) && !stuck)
                 noAgentSince.Restart();
-            else if (!cancelSent)
+            else if (cancel.Reason is null)
             {
                 // Wait for agents, but not for long when every agent online has already been in the run and left
                 // it (all failed to prepare): nobody else is coming.
@@ -145,14 +151,15 @@ public static class FleetRun
                     wait = TimeSpan.FromSeconds(15);
                 if (noAgentSince.Elapsed > wait)
                 {
-                    cancelSent = true;
                     var reason = inRun.Count == 0 ? await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, CancellationToken.None) ?? noAgentReason : null;
                     var why = inRun.Count == 0
                         ? $"no agent joined within {wait.TotalSeconds:0} s" + (reason is null ? "" : $" ({reason})")
                         : lastMissing is { Length: > 0 } ? $"no machine in the run can take the queued shards (missing: {string.Join(", ", lastMissing)})"
                         : $"no agent left in the run for {wait.TotalSeconds:0} s";
                     log($"flock: {why}; giving up");
-                    try { await grain.Cancel(why); } catch { /* reported below */ }
+                    cancel.Request(why);
+                    if (!await cancel.TrySendAsync(grain.Cancel, log))
+                        return new FleetRunResult(null, [], ExitCodes.Failed);
                 }
             }
         }
@@ -366,4 +373,39 @@ public static class FleetRun
         < 1024 * 1024 => $"{bytes / 1024.0:0.0} KiB",
         _ => $"{bytes / (1024.0 * 1024):0.0} MiB",
     };
+}
+
+/// <summary>
+/// A cancel the client owes the run grain: sent again on every turn of the event loop until the grain takes it, and
+/// given up (the caller fails the run) once it has failed for <paramref name="giveUpAfter"/>.
+/// </summary>
+public sealed class PendingCancel(TimeSpan giveUpAfter)
+{
+    private Stopwatch? _failingSince;
+
+    public string? Reason { get; private set; }
+    public bool Sent { get; private set; }
+
+    /// <summary>The first reason counts; a later one (Ctrl+C after a give-up) changes nothing.</summary>
+    public void Request(string reason) => Reason ??= reason;
+
+    /// <summary>False when sending has failed for longer than the give-up time; true otherwise (sent, nothing to send, or retry later).</summary>
+    public async Task<bool> TrySendAsync(Func<string, Task> cancel, Action<string> log)
+    {
+        if (Reason is null || Sent)
+            return true;
+        try
+        {
+            await cancel(Reason);
+            Sent = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (_failingSince is null)
+                log($"warning: could not cancel the run yet, retrying: {AgentCommand.FirstLine(ex)}");
+            _failingSince ??= Stopwatch.StartNew();
+            return _failingSince.Elapsed <= giveUpAfter;
+        }
+    }
 }

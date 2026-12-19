@@ -160,4 +160,15 @@ public sealed class AddMachineTests : IDisposable
         Assert.Equal(ExitCodes.Usage, rc);
         Assert.Contains("--plan", log.ToString());
     }
+
+    [Fact]
+    public void A_plan_install_always_carries_the_runtime_flock_runs_on()
+    {
+        // A repository on .NET 8: its install alone would give ~/.dotnet no runtime 10, and the agent runs from there.
+        var plan = new SetupRequirements("8.0.400", "latestFeature", null, [8], ["global.json"]);
+        var req = AddMachine.WithFlockRuntime(plan);
+        Assert.Equal([8, 10], req.RuntimeMajors);
+        Assert.Equal("8.0.400", req.SdkVersion);
+        Assert.Equal([11], AddMachine.WithFlockRuntime(plan with { RuntimeMajors = [11, 10] }).RuntimeMajors.Except([10]));
+    }
 }

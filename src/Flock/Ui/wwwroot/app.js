@@ -605,7 +605,11 @@ function routeFromUrl() {
     state.follow = false;
     select(decodeURIComponent(match[1]), { push: false });
   } else {
+    // "/" (also Back from /fleet): the run view, following the newest active run.
+    state.view = "run";
     state.follow = true;
+    render();
+    loadRuns();
   }
 }
 

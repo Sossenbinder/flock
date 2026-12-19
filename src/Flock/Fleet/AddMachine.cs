@@ -207,7 +207,7 @@ public static class AddMachine
 
         // 3. .NET: the runtime flock needs, and an SDK to build with (before flock, so a slow or failed setup leaves the
         //    running agent as it was).
-        var req = new SetupRequirements(null, SetupRequirements.DefaultRollForward, 10, [10], ["flock agent (net10.0)"]);
+        var req = FlockRequirements;
         var setup = await HostSetup.SetUpAsync(remote, req, ct);
         foreach (var d in setup.Done)
             Step($"setup: {d}");
@@ -218,7 +218,7 @@ public static class AddMachine
         {
             Step($"setup for {Path.GetFileName(o.PlanPath)}: needs {planReq.DescribeSdk()}" +
                  (planReq.RuntimeMajors.Count > 0 ? $"; runtimes {string.Join(", ", planReq.RuntimeMajors.Select(m => $"{m}.0"))}" : ""));
-            setup = await HostSetup.SetUpAsync(remote, planReq, ct);
+            setup = await HostSetup.SetUpAsync(remote, WithFlockRuntime(planReq), ct);
             foreach (var d in setup.Done.Where(d => d.StartsWith("installed", StringComparison.Ordinal) || d.StartsWith("dotnet ok", StringComparison.Ordinal)))
                 Step($"setup for the plan: {d}");
             foreach (var n in FleetSetupNotes(setup.Notes))
@@ -299,6 +299,17 @@ public static class AddMachine
         && double.TryParse(line[8..], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var secs)
             ? DateTimeOffset.FromUnixTimeMilliseconds((long)(secs * 1000))
             : null;
+
+    /// <summary>What flock agent itself needs: runtime 10 (with ASP.NET Core) and an SDK to build with.</summary>
+    public static readonly SetupRequirements FlockRequirements =
+        new(null, SetupRequirements.DefaultRollForward, 10, [10], ["flock agent (net10.0)"]);
+
+    /// <summary>
+    /// The plan's requirements plus flock's runtime: the agent runs from <c>~/.dotnet/dotnet</c> once that exists, so
+    /// an install made for a plan alone (an SDK 8, say) must still carry runtime 10, or the agent cannot start there.
+    /// </summary>
+    public static SetupRequirements WithFlockRuntime(SetupRequirements plan) =>
+        plan with { RuntimeMajors = plan.RuntimeMajors.Union(FlockRequirements.RuntimeMajors).Order().ToList() };
 
     /// <summary>
     /// Host setup's notes for a fleet machine: its advice to point hosts.json at the installed dotnet is SSH mode's;

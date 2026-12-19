@@ -44,6 +44,8 @@ public interface IFleetSource : IAsyncDisposable
 public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // Connecting outlives the request that started it: a page closed mid-connect must not leave half a client.
+    private readonly CancellationTokenSource _lifetime = new();
     private FleetCommand.Client? _client;
     private DateTimeOffset _retryAt;
     private string? _lastProblem;
@@ -61,7 +63,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 if (DateTimeOffset.UtcNow < _retryAt)
                     return FleetSnapshot.Unavailable(_lastProblem ?? "connecting");
                 var log = new StringWriter();
-                _client = await FleetCommand.ClientAsync(fleetFile, log, ct);
+                _client = await FleetCommand.ClientAsync(fleetFile, log, _lifetime.Token);
                 if (_client is null)
                 {
                     _retryAt = DateTimeOffset.UtcNow.AddSeconds(15);
@@ -104,9 +106,12 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
 
     public async ValueTask DisposeAsync()
     {
+        await _lifetime.CancelAsync();
+        await _gate.WaitAsync();
         if (_client is { } c)
             await c.DisposeAsync();
-        _gate.Dispose();
+        _client = null;
+        _lifetime.Dispose();
     }
 }
 
