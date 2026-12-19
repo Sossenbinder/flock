@@ -581,6 +581,7 @@ public sealed class AgentWorker(
         }, CancellationToken.None);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        var oomBefore = monitor.OomKills();
         string outcome;
         int? exitCode = null;
         string? trx = null, output = null;
@@ -608,6 +609,11 @@ public sealed class AgentWorker(
             outcome = Outcomes.Failed;
             output = ex.Message;
         }
+
+        // A test process killed for memory looks like a crash; say what happened.
+        if (outcome != Outcomes.Passed && oomBefore is { } before && monitor.OomKills() is { } after && after > before)
+            output = $"the kernel's out-of-memory killer killed {after - before} process(es) on {Name} during this attempt "
+                + $"(memory limit {monitor.Latest.MemoryTotalMb} MB)\n{output}";
 
         bool? accepted;
         try

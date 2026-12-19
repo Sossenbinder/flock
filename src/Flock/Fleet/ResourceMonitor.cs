@@ -40,6 +40,25 @@ public sealed class ResourceMonitor
 
     public ResourceSample Latest { get; private set; } = new(Environment.ProcessorCount, 0, 0, 0, "none");
 
+    /// <summary>
+    /// Processes the kernel's out-of-memory killer has killed so far: in this container's cgroup
+    /// (<c>memory.events</c> <c>oom_kill</c>), or machine-wide (<c>/proc/vmstat</c> <c>oom_kill</c>). Null when unknown.
+    /// </summary>
+    public long? OomKills()
+    {
+        try
+        {
+            var (path, key) = _useCgroup ? (Path.Combine(_cgroup, "memory.events"), "oom_kill ") : ("/proc/vmstat", "oom_kill ");
+            if (!File.Exists(path))
+                return null;
+            foreach (var line in File.ReadLines(path))
+                if (line.StartsWith(key, StringComparison.Ordinal))
+                    return long.Parse(line.AsSpan(key.Length), CultureInfo.InvariantCulture);
+        }
+        catch (Exception ex) when (ex is IOException or FormatException or UnauthorizedAccessException) { }
+        return null;
+    }
+
     /// <summary>Takes a reading. Call every second or two; the CPU figure is the use since the previous call.</summary>
     public ResourceSample Sample()
     {

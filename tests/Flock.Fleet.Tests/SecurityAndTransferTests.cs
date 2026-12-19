@@ -118,6 +118,10 @@ public sealed class ResourceMonitorTests : IDisposable
         File.WriteAllText(Path.Combine(cg, "cpu.stat"), $"usage_usec {usec}\n");
         var second = m.Sample();
         Assert.InRange(second.CpuLoad, 0.8, 1.0);
+
+        Assert.Null(m.OomKills());
+        File.WriteAllText(Path.Combine(cg, "memory.events"), "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\n");
+        Assert.Equal(1, m.OomKills());
     }
 
     [Fact]

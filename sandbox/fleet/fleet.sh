@@ -14,6 +14,7 @@
 #
 # FLEET_DOTNET=<dir> (at setup and start): agents build and test with the dotnet in that host directory, mounted
 # read-only at the same path (e.g. ~/.dotnet with a newer SDK than the image's).
+# FLEET_AGENT_MEMORY=<size> (at start): one memory limit for every agent (NEXT's Cloud.Tests needs more than 6g).
 # FLEET_PLAYWRIGHT=<dir> (at start): a host Playwright browser cache (~/.cache/ms-playwright) for the agents, read-only.
 #
 # Nodes: redis, agent-1 (4 CPUs, 6 GB, 2 slots), agent-2 (2 CPUs, 4 GB, 1 slot), agent-3 (1 CPU, 3 GB, 1 slot), client.
@@ -143,6 +144,7 @@ docker_args() { # node -> docker run arguments (without the command)
       ;;
     agent-*|rogue)
       read -r cpus mem _ _ _ < <(agent_spec "$n") || die "unknown node $n"
+      mem="${FLEET_AGENT_MEMORY:-$mem}"
       local bin="$out"
       [ "$n" = agent-p2 ] && bin="$out-p2"
       local dir="$state/$n" sock_gid
