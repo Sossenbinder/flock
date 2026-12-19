@@ -37,7 +37,7 @@ public static class FleetCerts
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
         req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, false));
-        using var ca = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(years));
+        using var ca = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(years));
         WritePrivate(Path.Combine(dir, CaKey), key.ExportPkcs8PrivateKeyPem());
         File.WriteAllText(certPath, ca.ExportCertificatePem() + "\n");
     }
@@ -73,7 +73,8 @@ public static class FleetCerts
         var notAfter = DateTimeOffset.UtcNow.AddYears(years);
         if (notAfter > ca.NotAfter)
             notAfter = ca.NotAfter;
-        using var cert = req.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-5), notAfter, serial);
+        // Backdated a day: machines at home do not all keep perfect time.
+        using var cert = req.Create(ca, DateTimeOffset.UtcNow.AddDays(-1), notAfter, serial);
 
         Directory.CreateDirectory(outDir);
         File.Copy(Path.Combine(caDir, CaCert), Path.Combine(outDir, CaCert), overwrite: true);

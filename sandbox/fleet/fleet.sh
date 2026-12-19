@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# flock fleet sandbox: Redis (mutual TLS) + three agents with different CPU and memory limits + a client, as
+# containers on the host network with the host's Docker socket. The Aspire AppHost (sandbox/fleet/AppHost) runs
+# `fleet.sh run <node>` for each; the same commands drive the scenarios by hand. See sandbox/fleet/README.md.
+#
+#   fleet.sh setup                  publish flock, build the image, create the CA, certificates, configs, sample repos
+#   fleet.sh run <node>             run a node in the foreground (what the AppHost does)
+#   fleet.sh start|stop|kill|pause|unpause|restart <node>
+#   fleet.sh load <agent> [n]       busy-loop n CPUs inside an agent (default: all of its CPUs); unload <agent>
+#   fleet.sh status                 containers, plus `flock fleet status` from the client
+#   fleet.sh fl <flock args...>     run flock in the client container, in /work/sample (or FLOCK_REPO=aspire-env)
+#   fleet.sh logs <node>            docker logs -f
+#   fleet.sh down                   remove every sandbox container (state in .state/ stays; `rm -rf` it to reset)
+#
+# Nodes: redis, agent-1 (4 CPUs, 6 GB, 2 slots), agent-2 (2 CPUs, 4 GB, 1 slot), agent-3 (1 CPU, 3 GB, 1 slot), client.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+state="${FLOCK_FLEET_STATE:-$here/.state}"
+out="$repo/sandbox/.out/flock"
+image=flock-fleet-node
+redis_image=redis:8.0.2-alpine
+redis_port=6390
+client_port=7480
+ui_port=5191
+uid="$(id -u)"
+gid="$(id -g)"
+
+# name cpus memory slots silo-port gateway-port
+agent_spec() {
+  case "$1" in
+    agent-1) echo "4 6g 2 11111 30001" ;;
+    agent-2) echo "2 4g 1 11112 30002" ;;
+    agent-3) echo "1 3g 1 11113 30003" ;;
+    *) return 1 ;;
+  esac
+}
+
+container() { echo "flock-fleet-$1"; }
+die() { echo "fleet.sh: $*" >&2; exit 2; }
+flock_local() { dotnet "$out/Flock.dll" "$@"; }
+
+write_config() { # name dir slots silo gateway
+  cat > "$2/fleet.json" <<EOF
+{
+  "clusterId": "sandbox",
+  "redis": "127.0.0.1:$redis_port",
+  "tlsDir": "$2/tls",
+  "advertise": "127.0.0.1",
+  "name": "$1",
+  "slots": $3,
+  "siloPort": $4,
+  "gatewayPort": $5,
+  "clientPort": $client_port,
+  "flockHome": "$2/flock-home"
+}
+EOF
+}
+
+setup() {
+  echo "publishing flock to $out"
+  dotnet publish "$repo/src/Flock" -c Release -o "$out" -v quiet -nologo >/dev/null
+  echo "building image $image"
+  docker build -q -t "$image" "$here/node" >/dev/null
+  docker image inspect "$redis_image" >/dev/null 2>&1 || docker pull -q "$redis_image" >/dev/null
+
+  # Each agent has its own NuGet cache: NuGet's cross-process lock lives in /tmp, which containers do not share.
+  mkdir -p "$state"/{shared,results}
+  if [ ! -f "$state/ca/ca.crt" ]; then
+    flock_local fleet init --dir "$state/ca" --cluster-id sandbox >/dev/null
+    echo "created the sandbox fleet CA in $state/ca"
+  fi
+  for n in agent-1 agent-2 agent-3 client redis; do
+    mkdir -p "$state/$n/home"
+    [ -f "$state/$n/tls/node.crt" ] || flock_local fleet cert "$n" --dir "$state/ca" --out "$state/$n/tls" --san 127.0.0.1 >/dev/null
+    echo "$n" > "$state/$n/name"
+  done
+  for n in agent-1 agent-2 agent-3; do
+    read -r _ _ slots silo gw < <(agent_spec "$n")
+    write_config "$n" "$state/$n" "$slots" "$silo" "$gw"
+  done
+  write_config client "$state/client" 1 0 0
+  mkdir -p "$state/redis/data"
+
+  # The client's repositories: the SSH sandbox's sample (6 shards) and samples/aspire-env (warm environment).
+  for r in sample aspire-env; do
+    local src dst="$state/client/work/$r"
+    [ "$r" = sample ] && src="$repo/sandbox/sample" || src="$repo/samples/aspire-env"
+    mkdir -p "$dst"
+    rsync -a --delete --exclude bin/ --exclude obj/ --exclude .git/ --exclude .flock/ --exclude run.sh "$src/" "$dst/"
+    if [ ! -d "$dst/.git" ]; then
+      git -C "$dst" init -q -b main
+      git -C "$dst" add -A
+      git -C "$dst" -c user.name=sandbox -c user.email=sandbox@localhost commit -qm "$r" >/dev/null
+    fi
+  done
+  echo "ready: aspire run --project $here/AppHost   (or: fleet.sh start redis agent-1 agent-2 client)"
+}
+
+docker_args() { # node -> docker run arguments (without the command)
+  local n="$1" c
+  c="$(container "$n")"
+  local common=(--name "$c" --label flock.fleet=sandbox --network host --init)
+  case "$n" in
+    redis)
+      echo "${common[@]}" --user "$uid:$gid" -v "$state/redis/tls:/tls:ro" -v "$state/redis/data:/data" "$redis_image" \
+        redis-server --port 0 --tls-port "$redis_port" --bind 127.0.0.1 \
+        --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt --tls-auth-clients yes \
+        --appendonly yes --appendfsync everysec --dir /data
+      ;;
+    agent-*)
+      read -r cpus mem _ _ _ < <(agent_spec "$n") || die "unknown node $n"
+      local dir="$state/$n" sock_gid
+      sock_gid="$(stat -c %g /var/run/docker.sock)"
+      # Host PID namespace: PIDs stay unique across agents, which flock's warm-environment cleanup relies on
+      # (Aspire labels containers with the PID of the process that created them).
+      echo "${common[@]}" --pid host --cpus "$cpus" --memory "$mem" --memory-swap "$mem" \
+        --user "$uid:$gid" --group-add "$sock_gid" \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        -v "$dir:$dir" -v "$state/shared:/shared" -v "$dir/name:/etc/flock-sandbox-name:ro" \
+        -v "$out:/opt/flock:ro" \
+        -e "HOME=$dir/home" -e "NUGET_PACKAGES=$dir/nuget" -e "FLOCK_FLEET_FILE=$dir/fleet.json" \
+        -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" \
+        "$image" dotnet /opt/flock/Flock.dll agent
+      ;;
+    client)
+      local dir="$state/client"
+      echo "${common[@]}" --user "$uid:$gid" \
+        -v "$dir:$dir" -v "$out:/opt/flock:ro" -v "$state/shared:/shared" \
+        -e "HOME=$dir/home" -e "FLOCK_FLEET_FILE=$dir/fleet.json" -e "XDG_STATE_HOME=$dir/state" \
+        -w "$dir/work/sample" "$image" dotnet /opt/flock/Flock.dll ui --port "$ui_port" --lan
+      ;;
+    *) die "unknown node $n (redis, agent-1, agent-2, agent-3, client)" ;;
+  esac
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  setup) setup ;;
+  run)
+    n="${1:?node}"
+    docker rm -f "$(container "$n")" >/dev/null 2>&1 || true
+    # shellcheck disable=SC2046
+    exec docker run --rm $(docker_args "$n")
+    ;;
+  start)
+    for n in "$@"; do
+      docker rm -f "$(container "$n")" >/dev/null 2>&1 || true
+      # shellcheck disable=SC2046
+      docker run -d --rm $(docker_args "$n") >/dev/null
+      echo "$(date +%T) started $n"
+    done
+    ;;
+  stop)    for n in "$@"; do docker stop -t 60 "$(container "$n")" >/dev/null; echo "$(date +%T) stopped $n"; done ;;
+  kill)    for n in "$@"; do docker kill "$(container "$n")" >/dev/null; echo "$(date +%T) killed $n"; done ;;
+  pause)   for n in "$@"; do docker pause "$(container "$n")" >/dev/null; echo "$(date +%T) paused $n"; done ;;
+  unpause) for n in "$@"; do docker unpause "$(container "$n")" >/dev/null; echo "$(date +%T) unpaused $n"; done ;;
+  restart) for n in "$@"; do docker restart -t 60 "$(container "$n")" >/dev/null; echo "$(date +%T) restarted $n"; done ;;
+  load)
+    n="${1:?agent}"; k="${2:-$(agent_spec "$n" | cut -d' ' -f1)}"
+    docker exec -d "$(container "$n")" bash -c "echo \$\$ > /tmp/flock-load.pid; for i in \$(seq $k); do yes > /dev/null & done; wait"
+    echo "$(date +%T) loading $k CPU(s) on $n"
+    ;;
+  unload)
+    n="${1:?agent}"
+    docker exec "$(container "$n")" bash -c 'p=$(cat /tmp/flock-load.pid 2>/dev/null) && pkill -P "$p" yes; kill "$p" 2>/dev/null; rm -f /tmp/flock-load.pid' || true
+    echo "$(date +%T) unloaded $n"
+    ;;
+  status)
+    docker ps -a --filter label=flock.fleet=sandbox --format 'table {{.Names}}\t{{.Status}}'
+    docker exec "$(container client)" dotnet /opt/flock/Flock.dll fleet status 2>/dev/null || echo "(client not running)"
+    ;;
+  fl)
+    repo_dir="$state/client/work/${FLOCK_REPO:-sample}"
+    rm -f "$state/shared/planted-failure"
+    exec docker exec -i -w "$repo_dir" "$(container client)" dotnet /opt/flock/Flock.dll "$@"
+    ;;
+  logs) docker logs -f "$(container "${1:?node}")" ;;
+  down) docker ps -aq --filter label=flock.fleet=sandbox | xargs -r docker rm -f >/dev/null; echo "removed the sandbox containers" ;;
+  *) sed -n '2,17p' "$0"; exit 2 ;;
+esac

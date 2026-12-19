@@ -113,11 +113,20 @@ public static class FleetRun
                 break;
             if (page.MachinesInRun > 0 || page.Running > 0)
                 noAgentSince.Restart();
-            else if (!cancelSent && noAgentSince.Elapsed > TimeSpan.FromSeconds(o.AgentWaitSeconds))
+            else if (!cancelSent)
             {
-                cancelSent = true;
-                log($"flock: no agent has been in the run for {o.AgentWaitSeconds} s; giving up");
-                try { await grain.Cancel($"no agent joined within {o.AgentWaitSeconds} s"); } catch { /* reported below */ }
+                // Wait for agents, but not for long when every agent online has already been in the run and left
+                // it (all failed to prepare): nobody else is coming.
+                var wait = TimeSpan.FromSeconds(o.AgentWaitSeconds);
+                if (inRun.Count > 0 && noAgentSince.Elapsed > TimeSpan.FromSeconds(15) && await AllOnlineAlreadyLeftAsync(fleetGrain, inRun))
+                    wait = TimeSpan.FromSeconds(15);
+                if (noAgentSince.Elapsed > wait)
+                {
+                    cancelSent = true;
+                    var why = inRun.Count == 0 ? $"no agent joined within {wait.TotalSeconds:0} s" : $"no agent left in the run for {wait.TotalSeconds:0} s";
+                    log($"flock: {why}; giving up");
+                    try { await grain.Cancel(why); } catch { /* reported below */ }
+                }
             }
         }
 
@@ -130,13 +139,17 @@ public static class FleetRun
         var attempts = outcome.Attempts.Select(a => ToShardAttempt(a, shards, run.LocalRunDir)).ToList();
         var statuses = outcome.Machines.Select(m => new HostRunStatus(m.Name, m.Prepared, m.Error)).ToList();
         var notRun = outcome.NotRun.Where(shards.ContainsKey).Select(id => shards[id]).ToList();
-        if (outcome.Cancelled && outcome.CancelReason is { } reason && !ct.IsCancellationRequested)
-            log($"run cancelled: {reason}");
         var schedule = new ScheduleResult(attempts, statuses, notRun, outcome.Cancelled && ct.IsCancellationRequested);
         var hostSummaries = statuses.Select(h => new HostSummary(h.Name, !h.Prepared ? "dropped" : h.Error is null ? "ran" : "lost", h.Error)).ToList();
         if (outcome.Cancelled && !ct.IsCancellationRequested && notRun.Count == 0 && attempts.Count == 0)
             return new FleetRunResult(schedule, hostSummaries, ExitCodes.Failed);
         return new FleetRunResult(schedule, hostSummaries, null);
+    }
+
+    private static async Task<bool> AllOnlineAlreadyLeftAsync(IFleetGrain fleet, HashSet<string> inRun)
+    {
+        try { return (await fleet.GetMachines()).Where(m => m.Online).All(m => inRun.Contains(m.Status.Name)); }
+        catch (Exception) { return false; }
     }
 
     private static async Task<IHost?> ConnectAsync(FleetConfig cfg, FleetTls tls, Action<string> log, CancellationToken ct)
