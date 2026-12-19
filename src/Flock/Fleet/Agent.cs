@@ -197,6 +197,18 @@ public sealed class AgentWorker(
     private readonly HttpClient _http = CreateHttpClient(tls);
     private readonly ToolCheck _tools = new();
     private int _busy;
+    private readonly Queue<DateTimeOffset> _ended = new();
+
+    /// <summary>Attempts that ended in the last 4 s: their CPU is still in the smoothed load.</summary>
+    private int RecentlyEnded()
+    {
+        lock (_ended)
+        {
+            while (_ended.Count > 0 && DateTimeOffset.UtcNow - _ended.Peek() > TimeSpan.FromSeconds(4))
+                _ended.Dequeue();
+            return _ended.Count;
+        }
+    }
     private volatile bool _drain;
     private bool _docker;
     private string? _dotnet;
@@ -480,7 +492,12 @@ public sealed class AgentWorker(
                 deferredSince = null;
                 Interlocked.Increment(ref _busy);
                 try { await RunLeaseAsync(run, spec, executor, take.Lease, ct); }
-                finally { Interlocked.Decrement(ref _busy); }
+                finally
+                {
+                    Interlocked.Decrement(ref _busy);
+                    lock (_ended)
+                        _ended.Enqueue(DateTimeOffset.UtcNow);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -505,8 +522,9 @@ public sealed class AgentWorker(
     /// Otherwise a machine defers when the CPU left for one more shard is below half of one slot's share
     /// (share = CPUs ÷ slots) and another online machine in the same run has clearly more free CPU: that machine
     /// takes the shard when its slot frees up. What is left counts this machine's own running shards at their share,
-    /// so only CPU used by something else (another workload, a stuck process) makes it step aside, and it uses the
-    /// latest raw reading, so the shard that just finished on this slot does not linger in a smoothed average.
+    /// so only CPU used by something else (another workload, a stuck process) makes it step aside. The load is smoothed
+    /// (one dip in a busy machine's reading must not look like free capacity), so an attempt that ended in the last
+    /// few seconds still counts as running: its CPU lingers in the average.
     /// <see cref="SlotLoopAsync"/> caps the deferral, so a busy machine still helps on long runs; a machine alone in a
     /// run never defers.
     /// </summary>
@@ -519,7 +537,7 @@ public sealed class AgentWorker(
         if (me.MemoryAvailableMb > 0 && me.MemoryAvailableMb < options.MinFreeMemoryMb)
             return $"low memory: {me.MemoryAvailableMb} MB free";
         var share = me.Cpus / options.Slots;
-        var free = CpuLeftForAShard(me.Cpus, me.RawCpuLoad, Volatile.Read(ref _busy), options.Slots);
+        var free = CpuLeftForAShard(me.Cpus, me.CpuLoad, Volatile.Read(ref _busy) + RecentlyEnded(), options.Slots);
         if (free >= share / 2)
             return null;
         if (DateTimeOffset.UtcNow - _fleetViewAt > TimeSpan.FromSeconds(2))
@@ -529,7 +547,7 @@ public sealed class AgentWorker(
                 _fleetView = await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines().WaitAsync(TimeSpan.FromSeconds(5), ct);
                 _fleetViewAt = DateTimeOffset.UtcNow;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { /* keep deciding on the last view */ }
         }
         var better = _fleetView
             .Where(v => v.Online && v.Status.Name != Name && v.Status.Runs.Contains(runId))
@@ -538,11 +556,11 @@ public sealed class AgentWorker(
             .OrderByDescending(v => v.Free)
             .FirstOrDefault();
         if (better.Name is not null)
-            return $"CPU {me.RawCpuLoad:P0} busy, {free:0.0} of {me.Cpus:0.#} CPUs left for a shard; {better.Name} has {better.Free:0.0} free";
+            return $"CPU {me.CpuLoad:P0} busy, {free:0.0} of {me.Cpus:0.#} CPUs left for a shard; {better.Name} has {better.Free:0.0} free";
         // At the start of a run the other machines may not have said yet that they joined it: a busy machine waits a
         // few seconds to see them before it takes anything.
         return DateTimeOffset.UtcNow - runStarted < TimeSpan.FromSeconds(10)
-            ? $"CPU {me.RawCpuLoad:P0} busy; waiting to see which machines join the run"
+            ? $"CPU {me.CpuLoad:P0} busy; waiting to see which machines join the run"
             : null;
     }
 
