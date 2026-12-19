@@ -25,3 +25,5 @@ jobs:
         run: |
           dotnet build samples/aspire-env/AppHost -c Release
           dotnet build samples/aspire-env/Sample.Tests -c Release
+      - name: Build Aspire.Hosting.Testing sample
+        run: dotnet build samples/aspire-testing/Sample.Tests -c Release
