@@ -1,0 +1,243 @@
+using System.Collections.Concurrent;
+using Flock.Fleet;
+using Microsoft.Extensions.DependencyInjection;
+using Orleans.Configuration;
+using Orleans.Hosting;
+using Orleans.Runtime;
+using Orleans.Runtime.Hosting;
+using Orleans.Serialization;
+using Orleans.Storage;
+using Orleans.TestingHost;
+
+namespace Flock.Fleet.Tests;
+
+/// <summary>
+/// Grain storage shared by every silo of the in-process test cluster, as Redis is in a real fleet: it outlives any
+/// one silo, so a run grain that moves after its silo dies finds its state. Values are stored serialized, so no
+/// silo shares an object with another.
+/// </summary>
+public sealed class SharedStorage(Serializer serializer) : IGrainStorage
+{
+    private static readonly ConcurrentDictionary<string, byte[]> Store = new();
+
+    private static string Key(string state, GrainId id) => $"{state}/{id}";
+
+    public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+    {
+        if (Store.TryGetValue(Key(stateName, grainId), out var bytes))
+        {
+            grainState.State = serializer.Deserialize<T>(bytes);
+            grainState.RecordExists = true;
+            grainState.ETag = "1";
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+    {
+        Store[Key(stateName, grainId)] = serializer.SerializeToArray(grainState.State);
+        grainState.RecordExists = true;
+        grainState.ETag = "1";
+        return Task.CompletedTask;
+    }
+
+    public Task ClearStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+    {
+        Store.TryRemove(Key(stateName, grainId), out _);
+        grainState.RecordExists = false;
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class FleetClusterFixture : IAsyncLifetime
+{
+    public TestCluster Cluster { get; private set; } = null!;
+
+    private sealed class SiloConfig : ISiloConfigurator
+    {
+        public void Configure(ISiloBuilder silo)
+        {
+            silo.Services.AddGrainStorage(FleetStorage.Name, (sp, _) => ActivatorUtilities.CreateInstance<SharedStorage>(sp));
+            silo.Services.Configure<RunGrainOptions>(o =>
+            {
+                o.TickPeriod = TimeSpan.FromMilliseconds(200);
+                o.LeaseTimeout = TimeSpan.FromSeconds(30);
+                o.ClientTimeout = TimeSpan.FromSeconds(60);
+            });
+            silo.Configure<ClusterMembershipOptions>(o =>
+            {
+                o.ProbeTimeout = TimeSpan.FromSeconds(1);
+                o.NumMissedProbesLimit = 2;
+                o.NumVotesForDeathDeclaration = 1;
+            });
+        }
+    }
+
+    public async ValueTask InitializeAsync()
+    {
+        var builder = new TestClusterBuilder(3);
+        builder.AddSiloBuilderConfigurator<SiloConfig>();
+        Cluster = builder.Build();
+        await Cluster.DeployAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await Cluster.StopAllSilosAsync();
+        await Cluster.DisposeAsync();
+    }
+}
+
+[CollectionDefinition(nameof(FleetCluster))]
+public sealed class FleetCluster : ICollectionFixture<FleetClusterFixture>;
+
+[Collection(nameof(FleetCluster))]
+public sealed class RunGrainTests(FleetClusterFixture fixture)
+{
+    private IGrainFactory Grains => fixture.Cluster.Client;
+
+    private static string PlanJson(params (string Id, double Seconds)[] shards) =>
+        System.Text.Json.JsonSerializer.Serialize(new
+        {
+            repoName = "Repo",
+            shards = shards.Select(s => new { id = s.Id, project = "T/T.csproj", filter = $"F~{s.Id}", estimatedSeconds = s.Seconds }),
+        });
+
+    private static RunSpec Spec(string runId, string planJson) => new(runId, "Repo", "abc123abc123abc", planJson, null, null, null,
+        "https://c/git", "https://c/results", "test", FleetProtocol.Version, 900, 2, true, null);
+
+    private static string NewRunId() => "t-" + Guid.NewGuid().ToString("N")[..10];
+
+    private static async Task<List<FleetEvent>> DrainEvents(IRunGrain run)
+    {
+        var all = new List<FleetEvent>();
+        long since = 0;
+        while (true)
+        {
+            var page = await run.GetEvents(since, TimeSpan.Zero);
+            if (page.Events.Length == 0)
+                return all;
+            all.AddRange(page.Events);
+            since = page.Events[^1].Seq;
+        }
+    }
+
+    [Fact]
+    public async Task A_run_goes_from_start_to_collect_through_the_grains()
+    {
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 10), ("b", 20))));
+        Assert.Contains(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetActiveRuns(), r => r.RunId == runId);
+
+        Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version)).Accepted);
+        await run.Prepared("m1", "s1");
+        var first = (await run.Take("m1", "s1", 0)).Lease!;
+        Assert.Equal("b", first.Shard.Id);
+        Assert.True(await run.Renew(first.LeaseId));
+        Assert.True(await run.Complete(first.LeaseId, new AttemptReport(Outcomes.Passed, 2, 0, "b.trx", null, null)));
+        var second = (await run.Take("m1", "s1", 0)).Lease!;
+        await run.Complete(second.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, "a.trx", null, null));
+        Assert.True((await run.Take("m1", "s1", 0)).Done);
+
+        var page = await run.GetEvents(0, TimeSpan.Zero);
+        Assert.True(page.Done);
+        var outcome = await run.Collect();
+        Assert.Equal(2, outcome.Attempts.Length);
+        Assert.All(outcome.Attempts, a => Assert.Equal(Outcomes.Passed, a.Outcome));
+        Assert.DoesNotContain(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetActiveRuns(), r => r.RunId == runId);
+    }
+
+    [Fact]
+    public async Task The_long_poll_returns_as_soon_as_something_happens()
+    {
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 1))));
+        var since = (await DrainEvents(run))[^1].Seq;
+
+        var poll = run.GetEvents(since, TimeSpan.FromSeconds(20));
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        Assert.False(poll.IsCompleted);
+        // While the poll waits, other calls still get through (it interleaves).
+        Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version)).Accepted);
+        var page = await poll.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Contains(page.Events, e => e.Kind == FleetEventKind.Raw && e.Json!.Contains("hostJoined"));
+    }
+
+    [Fact]
+    public async Task The_attempts_of_a_silo_that_stops_go_to_another_machine()
+    {
+        // The "agent" m1 is the third silo: when it stops, Orleans marks it dead and the run grain (wherever it
+        // lives; if it was on that silo, it comes back elsewhere from storage) requeues its attempt.
+        var victim = fixture.Cluster.SecondarySilos[^1];
+        var deadSilo = victim.SiloAddress.ToParsableString();
+        var aliveSilo = fixture.Cluster.Primary!.SiloAddress.ToParsableString();
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 10))));
+        await run.Join("m1", deadSilo, 1, "test", FleetProtocol.Version);
+        await run.Prepared("m1", deadSilo);
+        await run.Join("m2", aliveSilo, 1, "test", FleetProtocol.Version);
+        await run.Prepared("m2", aliveSilo);
+        var lease = (await run.Take("m1", deadSilo, 0)).Lease!;
+        Assert.Null((await run.Take("m2", aliveSilo, 0)).Lease);
+
+        await fixture.Cluster.StopSiloAsync(victim, TestContext.Current.CancellationToken);
+
+        ShardLease? retry = null;
+        for (var i = 0; i < 100 && retry is null; i++)
+        {
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+            try { retry = (await run.Take("m2", aliveSilo, 0)).Lease; }
+            catch (Exception) { /* the grain may be moving */ }
+        }
+        Assert.NotNull(retry);
+        Assert.Equal("a", retry.Shard.Id);
+        Assert.Equal(2, retry.Attempt);
+        Assert.False(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+
+        var events = await DrainEvents(run);
+        var lost = Assert.Single(events, e => e.Kind == FleetEventKind.Finished);
+        Assert.Equal(Outcomes.HostLost, lost.Finished!.Outcome);
+        Assert.Equal(2, lost.RetryAttempt);
+        Assert.Contains(events, e => e.Kind == FleetEventKind.Raw && e.Json!.Contains("hostDropped") && e.Json!.Contains("m1"));
+
+        await fixture.Cluster.StartAdditionalSiloAsync();
+    }
+
+    [Fact]
+    public async Task Run_state_survives_the_grain_being_deactivated()
+    {
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 1), ("b", 2))));
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Prepared("m1", "s1");
+        var lease = (await run.Take("m1", "s1", 0)).Lease!;
+        var before = await DrainEvents(run);
+
+        await Grains.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.Zero).WaitAsync(TestContext.Current.CancellationToken);
+
+        var after = await DrainEvents(run);
+        Assert.Equal(before.Select(e => e.Seq), after.Select(e => e.Seq));
+        Assert.True(await run.Renew(lease.LeaseId));
+        Assert.True(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+    }
+
+    [Fact]
+    public async Task Machines_report_to_the_fleet_and_can_be_drained()
+    {
+        var machine = Grains.GetGrain<IMachineGrain>("m-status");
+        var status = new MachineStatus("m-status", fixture.Cluster.Primary!.SiloAddress.ToParsableString(), "test", FleetProtocol.Version,
+            4, 0.25, 8000, 6000, 2, 1, true, "10.0.100", [new WarmEnvInfo("Repo", "abcd", true, true, ":18888")], ["r1"], DateTimeOffset.UtcNow);
+        Assert.False(await machine.Report(status));
+        var view = Assert.Single(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines(), m => m.Status.Name == "m-status");
+        Assert.True(view.Online);
+        Assert.Equal(0.25, view.Status.CpuLoad);
+        Assert.Equal("abcd", view.Status.Environments[0].EnvKey);
+
+        await machine.SetDrain(true);
+        Assert.True(await machine.Report(status));
+    }
+}

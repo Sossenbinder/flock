@@ -1,0 +1,276 @@
+using System.Text.Json;
+using Flock.Fleet;
+
+namespace Flock.Fleet.Tests;
+
+public sealed class RunQueueTests
+{
+    private DateTimeOffset _now = new(2026, 12, 19, 12, 0, 0, TimeSpan.Zero);
+
+    private static RunSpec Spec(int maxAttempts = 2, bool partial = true, string[]? machines = null) => new(
+        "r1", "Repo", "abc", "{}", null, null, null, "https://c/git/r1", "https://c/runs/r1/results", "0.1.0", FleetProtocol.Version,
+        900, maxAttempts, partial, machines);
+
+    private static readonly Shard[] Shards =
+    [
+        new("short", "T.csproj", "F~Short", 5),
+        new("long", "T.csproj", "F~Long", 50),
+        new("unknown", "T.csproj", "F~Unknown", null),
+        new("mid", "T.csproj", "F~Mid", 20),
+    ];
+
+    private RunQueue NewQueue(RunSpec? spec = null, IReadOnlyList<Shard>? shards = null) =>
+        new(RunQueue.Create(spec ?? Spec(), shards ?? Shards, _now), () => _now);
+
+    private static void Ready(RunQueue q, string machine, string silo, int slots = 1)
+    {
+        Assert.True(q.Join(machine, silo, slots, "0.1.0", FleetProtocol.Version).Accepted);
+        q.Prepared(machine, silo);
+    }
+
+    private static ShardLease Take(RunQueue q, string machine, string silo, int slot = 0) =>
+        q.Take(machine, silo, slot).Lease ?? throw new Xunit.Sdk.XunitException($"{machine} got no lease");
+
+    private static AttemptReport Passed => new(Outcomes.Passed, 3, 0, "x.trx", null, null);
+
+    private static AttemptReport Failed(params string[] tests) => new(Outcomes.Failed, 3, 1, "x.trx", "boom", tests.Length == 0 ? null : tests);
+
+    private static List<RunEvent> RawEvents(RunQueue q) => q.State.Events.Where(e => e.Kind == FleetEventKind.Raw)
+        .Select(e => JsonSerializer.Deserialize<RunEvent>(e.Json!, EventJson.Options)!).ToList();
+
+    [Fact]
+    public void Queue_is_longest_estimate_first_with_unknown_estimates_last()
+    {
+        var q = NewQueue();
+        Assert.Equal(["long", "mid", "short", "unknown"], q.State.Pending.Select(w => w.Shard.Id));
+        Assert.All(q.State.Events, e => Assert.Equal(FleetEventKind.Queued, e.Kind));
+        Assert.Equal([1L, 2, 3, 4], q.State.Events.Select(e => e.Seq));
+    }
+
+    [Fact]
+    public void A_machine_gets_work_only_after_it_prepared()
+    {
+        var q = NewQueue();
+        Assert.True(q.Join("m1", "s1", 1, "0.1.0", FleetProtocol.Version).Accepted);
+        var before = q.Take("m1", "s1", 0);
+        Assert.Null(before.Lease);
+        Assert.False(before.Done);
+
+        q.Prepared("m1", "s1");
+        var lease = Take(q, "m1", "s1");
+        Assert.Equal("long", lease.Shard.Id);
+        Assert.Equal(1, lease.Attempt);
+        Assert.Null(lease.Tests);
+    }
+
+    [Fact]
+    public void An_unknown_machine_or_silo_is_told_to_stop()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        Assert.True(q.Take("m2", "s9", 0).Done);
+        Assert.True(q.Take("m1", "s-old", 0).Done);
+    }
+
+    [Fact]
+    public void A_failed_attempt_is_retried_once_on_another_machine_with_only_its_failed_tests()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        Ready(q, "m2", "s2");
+        var a = Take(q, "m1", "s1");
+        Assert.True(q.Complete(a.LeaseId, Failed("T.Long.Fails")));
+
+        // m1 does not get the retry while m2 is in the run.
+        var next = Take(q, "m1", "s1");
+        Assert.Equal("mid", next.Shard.Id);
+        var retry = Take(q, "m2", "s2");
+        Assert.Equal("long", retry.Shard.Id);
+        Assert.Equal(2, retry.Attempt);
+        Assert.Equal(["T.Long.Fails"], retry.Tests!);
+
+        // The second failure is final.
+        Assert.True(q.Complete(retry.LeaseId, Failed("T.Long.Fails")));
+        Assert.DoesNotContain(q.State.Pending, w => w.Shard.Id == "long");
+        var finished = q.State.Events.Where(e => e.Kind == FleetEventKind.Finished).ToList();
+        Assert.Equal(2, finished[0].RetryAttempt);
+        Assert.Null(finished[1].RetryAttempt);
+    }
+
+    [Fact]
+    public void A_retry_runs_the_whole_shard_when_the_failed_tests_are_unknown_or_partial_retries_are_off()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        q.Complete(Take(q, "m1", "s1").LeaseId, Failed());
+        Assert.Null(q.State.Pending[0].Tests);
+
+        var off = NewQueue(Spec(partial: false));
+        Ready(off, "m1", "s1");
+        off.Complete(Take(off, "m1", "s1").LeaseId, Failed("T.A"));
+        Assert.Null(off.State.Pending[0].Tests);
+    }
+
+    [Fact]
+    public void A_lone_machine_takes_its_own_retry()
+    {
+        var q = NewQueue(shards: [new Shard("only", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        q.Complete(Take(q, "m1", "s1").LeaseId, Failed("T.A"));
+        var retry = Take(q, "m1", "s1");
+        Assert.Equal(2, retry.Attempt);
+    }
+
+    [Fact]
+    public void Attempts_of_a_dead_silo_go_back_to_the_queue_without_using_the_retry()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        Ready(q, "m2", "s2");
+        Take(q, "m1", "s1");
+        _now += TimeSpan.FromSeconds(30);
+
+        Assert.Equal(1, q.SilosDead(["s1"]));
+        var lost = Assert.Single(q.State.Attempts);
+        Assert.Equal(Outcomes.HostLost, lost.Outcome);
+        Assert.Equal(30, lost.DurationSeconds);
+        Assert.Equal(MachineStates.Lost, q.State.Machines["m1"].State);
+        Assert.Contains(RawEvents(q), e => e.Type == EventTypes.HostDropped && e.Host == "m1");
+        Assert.True(q.Take("m1", "s1", 0).Done);
+
+        // The requeued attempt still has its retry: a failure on m2 is retried (alone, on m2).
+        var second = Take(q, "m2", "s2");
+        Assert.Equal(2, second.Attempt);
+        q.Complete(second.LeaseId, Failed("T.A"));
+        var third = Take(q, "m2", "s2");
+        Assert.Equal(3, third.Attempt);
+        q.Complete(third.LeaseId, Passed);
+        Assert.True(q.Done);
+    }
+
+    [Fact]
+    public void A_restarted_agent_new_silo_loses_the_old_silos_attempts_and_may_join_again()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        var old = Take(q, "m1", "s1");
+        var join = q.Join("m1", "s1b", 1, "0.1.0", FleetProtocol.Version);
+        Assert.True(join.Accepted);
+        Assert.Equal(Outcomes.HostLost, Assert.Single(q.State.Attempts).Outcome);
+        Assert.False(q.Complete(old.LeaseId, Passed)); // the old silo's late report is ignored
+        q.Prepared("m1", "s1b");
+        Assert.Equal("long", Take(q, "m1", "s1b").Shard.Id);
+    }
+
+    [Fact]
+    public void Leases_nobody_renews_expire()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        var a = Take(q, "m1", "s1");
+        _now += TimeSpan.FromSeconds(50);
+        Assert.True(q.Renew(a.LeaseId));
+        _now += TimeSpan.FromSeconds(50);
+        Assert.Equal(0, q.ExpireLeases(TimeSpan.FromSeconds(60)));
+        _now += TimeSpan.FromSeconds(20);
+        Assert.Equal(1, q.ExpireLeases(TimeSpan.FromSeconds(60)));
+        Assert.False(q.Renew(a.LeaseId));
+        Assert.Equal("long", q.State.Pending[0].Shard.Id);
+    }
+
+    [Fact]
+    public void An_attempt_without_a_verdict_is_requeued_unless_the_run_is_cancelled()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        var a = Take(q, "m1", "s1");
+        q.Complete(a.LeaseId, new AttemptReport(Outcomes.Cancelled, 1, null, null, "the agent is stopping", null));
+        Assert.Equal(Outcomes.HostLost, q.State.Attempts[^1].Outcome);
+        Assert.Equal("long", q.State.Pending[0].Shard.Id);
+
+        var b = Take(q, "m1", "s1");
+        q.Cancel("Ctrl-C");
+        Assert.False(q.Done);
+        Assert.False(q.Renew(b.LeaseId));
+        Assert.True(q.Take("m1", "s1", 0).Done);
+        q.Complete(b.LeaseId, new AttemptReport(Outcomes.Cancelled, 1, null, null, null, null));
+        Assert.Equal(Outcomes.Cancelled, q.State.Attempts[^1].Outcome);
+        Assert.True(q.Done);
+        var outcome = q.Outcome();
+        Assert.True(outcome.Cancelled);
+        Assert.Equal(["mid", "short", "unknown"], outcome.NotRun);
+    }
+
+    [Fact]
+    public void A_duplicate_completion_is_ignored()
+    {
+        var q = NewQueue();
+        Ready(q, "m1", "s1");
+        var a = Take(q, "m1", "s1");
+        Assert.True(q.Complete(a.LeaseId, Passed));
+        Assert.False(q.Complete(a.LeaseId, Failed()));
+        Assert.Single(q.State.Attempts);
+    }
+
+    [Fact]
+    public void An_agent_of_another_protocol_is_refused_and_the_run_says_why()
+    {
+        var q = NewQueue();
+        var r = q.Join("old", "s1", 1, "0.0.9", FleetProtocol.Version + 1);
+        Assert.False(r.Accepted);
+        var skipped = Assert.Single(RawEvents(q));
+        Assert.Equal(EventTypes.HostSkipped, skipped.Type);
+        Assert.Contains("protocol", skipped.Reason);
+    }
+
+    [Fact]
+    public void Only_selected_machines_may_join()
+    {
+        var q = NewQueue(Spec(machines: ["m2"]));
+        Assert.False(q.Join("m1", "s1", 1, "0.1.0", FleetProtocol.Version).Accepted);
+        Assert.True(q.Join("m2", "s2", 1, "0.1.0", FleetProtocol.Version).Accepted);
+    }
+
+    [Fact]
+    public void A_late_joiner_is_turned_away_when_nothing_is_queued_and_takes_part_otherwise()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1), new Shard("b", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1", slots: 2);
+        Take(q, "m1", "s1", 0);
+        Assert.True(q.Join("late", "s9", 1, "0.1.0", FleetProtocol.Version).Accepted);
+        q.Prepared("late", "s9");
+        Take(q, "late", "s9");
+        var refused = q.Join("later", "s10", 1, "0.1.0", FleetProtocol.Version);
+        Assert.False(refused.Accepted);
+        Assert.Equal("no shard left to run", refused.Reason);
+    }
+
+    [Fact]
+    public void A_failed_preparation_drops_the_machine_and_its_retry_rule_no_longer_waits_for_it()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        Assert.True(q.Join("m2", "s2", 1, "0.1.0", FleetProtocol.Version).Accepted);
+        q.Complete(Take(q, "m1", "s1").LeaseId, Failed("T.A"));
+        Assert.Null(q.Take("m1", "s1", 0).Lease); // waits: m2 is still preparing
+        q.PrepareFailed("m2", "s2", "build failed");
+        Assert.Equal(2, Take(q, "m1", "s1").Attempt);
+        Assert.Contains(RawEvents(q), e => e.Type == EventTypes.HostDropped && e.Reason == "build failed");
+    }
+
+    [Fact]
+    public void Events_page_from_a_sequence_number_and_report_done_at_the_end()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        var page = q.EventsSince(0);
+        Assert.False(page.Done);
+        Assert.Equal(1, page.Pending);
+        var last = page.Events[^1].Seq;
+        q.Complete(Take(q, "m1", "s1").LeaseId, Passed);
+        var rest = q.EventsSince(last);
+        Assert.Equal([FleetEventKind.Started, FleetEventKind.Finished], rest.Events.Select(e => e.Kind));
+        Assert.True(rest.Done);
+        Assert.Empty(q.EventsSince(rest.Events[^1].Seq).Events);
+    }
+}

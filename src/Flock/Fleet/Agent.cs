@@ -206,7 +206,7 @@ public sealed class AgentWorker(
     private string Name => options.Name;
     private string SiloId => silo.SiloAddress.ToParsableString();
 
-    internal static HttpClient CreateHttpClient(FleetTls tls) => new(new SocketsHttpHandler
+    public static HttpClient CreateHttpClient(FleetTls tls) => new(new SocketsHttpHandler
     {
         SslOptions = new SslClientAuthenticationOptions
         {
