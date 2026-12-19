@@ -1,0 +1,169 @@
+namespace Flock.Fleet;
+
+/// <summary>
+/// Wire and storage types of fleet mode (docs/fleet.md). Records with <c>[GenerateSerializer]</c> get Orleans' version
+/// tolerant serializer: their primary-constructor members carry implicit field ids in declaration order, so new
+/// members may only be appended. Bump <see cref="FleetProtocol.Version"/> for anything incompatible.
+/// </summary>
+public static class FleetProtocol
+{
+    /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
+    public const int Version = 1;
+
+    /// <summary>The flock build, as reported by agents and clients.</summary>
+    public static string FlockVersion { get; } =
+        typeof(FleetProtocol).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion.Split('+')[0]
+        ?? "?";
+}
+
+/// <summary>One warm environment on a machine, as its agent last saw it.</summary>
+[GenerateSerializer, Immutable]
+public sealed record WarmEnvInfo(string Repo, string EnvKey, bool Alive, bool Ready, string? DashboardUrl);
+
+/// <summary>What an agent publishes about its machine every few seconds.</summary>
+/// <param name="CpuLoad">CPU in use over the last seconds, 0..1 of the machine's (or container's) CPU quota.</param>
+[GenerateSerializer, Immutable]
+public sealed record MachineStatus(
+    string Name,
+    string Silo,
+    string Version,
+    int Protocol,
+    double Cpus,
+    double CpuLoad,
+    long MemoryTotalMb,
+    long MemoryAvailableMb,
+    int Slots,
+    int BusySlots,
+    bool Docker,
+    string? Dotnet,
+    WarmEnvInfo[] Environments,
+    string[] Runs,
+    DateTimeOffset At);
+
+/// <summary>A machine as the fleet sees it: its last status and whether its silo is still a cluster member.</summary>
+[GenerateSerializer, Immutable]
+public sealed record MachineView(MachineStatus Status, bool Online);
+
+/// <summary>One shard of the plan, as the run grain keeps it.</summary>
+[GenerateSerializer, Immutable]
+public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds)
+{
+    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds);
+
+    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds);
+}
+
+/// <summary>Everything an agent needs to take part in a run. Sent once by the client to <see cref="IRunGrain.Start"/>.</summary>
+/// <param name="PlanJson">The plan file as the client read it; agents parse it with <see cref="PlanParser"/>.</param>
+/// <param name="GitUrl">Smart-HTTP URL of the client's repository for this run (<c>https://host:port/git/&lt;runId&gt;</c>).</param>
+/// <param name="ResultsUrl">Where agents <c>PUT</c> result files (<c>https://host:port/runs/&lt;runId&gt;</c>).</param>
+/// <param name="Machines">Only these machines may join (<c>--host</c>); null: any.</param>
+[GenerateSerializer, Immutable]
+public sealed record RunSpec(
+    string RunId,
+    string RepoName,
+    string Commit,
+    string PlanJson,
+    string? BaseRunsettings,
+    string? EnvKey,
+    string? EnvKeyError,
+    string GitUrl,
+    string ResultsUrl,
+    string ClientVersion,
+    int Protocol,
+    double ShardTimeoutSeconds,
+    int MaxAttempts,
+    bool RetryFailedTestsOnly,
+    string[]? Machines);
+
+/// <summary>A shard attempt handed to an agent. <see cref="Tests"/>: a partial retry's tests; null runs the whole shard.</summary>
+[GenerateSerializer, Immutable]
+public sealed record ShardLease(string LeaseId, FleetShard Shard, int Attempt, string[]? Tests, int Slot);
+
+/// <summary>What an agent reports when an attempt ends.</summary>
+/// <param name="Outcome"><c>passed</c>, <c>failed</c>, <c>timedOut</c> or <c>cancelled</c>.</param>
+/// <param name="TrxFile">The TRX file name the agent uploaded to the client, or null.</param>
+/// <param name="FailedTests">The failed tests' fully qualified names when a partial retry is possible (<see cref="Retry.FailedTests"/>).</param>
+[GenerateSerializer, Immutable]
+public sealed record AttemptReport(string Outcome, double DurationSeconds, int? ExitCode, string? TrxFile, string? Output, string[]? FailedTests);
+
+/// <summary>One finished attempt, as recorded by the run.</summary>
+[GenerateSerializer, Immutable]
+public sealed record AttemptRecord(
+    string ShardId,
+    string Machine,
+    int Attempt,
+    string Outcome,
+    double DurationSeconds,
+    int? ExitCode,
+    string? TrxFile,
+    string? Output,
+    string[]? RetriedTests,
+    int Slot);
+
+public static class Outcomes
+{
+    public const string Passed = "passed";
+    public const string Failed = "failed";
+    public const string TimedOut = "timedOut";
+    public const string HostLost = "hostLost";
+    public const string Cancelled = "cancelled";
+
+    public static AttemptOutcome ToAttemptOutcome(string outcome) => outcome switch
+    {
+        Passed => AttemptOutcome.Passed,
+        Failed => AttemptOutcome.Failed,
+        TimedOut => AttemptOutcome.TimedOut,
+        HostLost => AttemptOutcome.HostLost,
+        _ => AttemptOutcome.Cancelled,
+    };
+}
+
+public enum FleetEventKind
+{
+    /// <summary>A <see cref="RunEvent"/> as JSON (host, build and environment events from agents, and the run's own).</summary>
+    Raw,
+    Queued,
+    Started,
+    Finished,
+}
+
+/// <summary>
+/// One entry of a run's event stream. The client turns <see cref="FleetEventKind.Queued"/>, <c>Started</c> and
+/// <c>Finished</c> into the same <see cref="RunRecorder"/> calls the SSH scheduler makes, so events.jsonl looks the
+/// same in both modes; <c>Raw</c> entries are written as they are.
+/// </summary>
+[GenerateSerializer, Immutable]
+public sealed record FleetEvent(
+    long Seq,
+    FleetEventKind Kind,
+    string? Json = null,
+    string? ShardId = null,
+    int Attempt = 0,
+    string? Machine = null,
+    int Slot = 0,
+    AttemptRecord? Finished = null,
+    int? RetryAttempt = null,
+    string[]? RetryTests = null);
+
+/// <summary>A page of a run's events plus where the run stands.</summary>
+[GenerateSerializer, Immutable]
+public sealed record EventPage(FleetEvent[] Events, bool Done, int Pending, int Running, int MachinesInRun);
+
+[GenerateSerializer, Immutable]
+public sealed record JoinResult(bool Accepted, string? Reason);
+
+/// <summary>Answer to <see cref="IRunGrain.Take"/>: a lease, or nothing now (<see cref="Done"/> false: ask again later).</summary>
+[GenerateSerializer, Immutable]
+public sealed record TakeResult(ShardLease? Lease, bool Done);
+
+[GenerateSerializer, Immutable]
+public sealed record MachineRunStatus(string Name, bool Prepared, string? Error);
+
+/// <summary>The end state of a run, for the client's summary.</summary>
+[GenerateSerializer, Immutable]
+public sealed record RunOutcome(AttemptRecord[] Attempts, MachineRunStatus[] Machines, string[] NotRun, bool Cancelled, string? CancelReason);
+
+[GenerateSerializer, Immutable]
+public sealed record ActiveRun(string RunId, string RepoName, DateTimeOffset StartedAt);

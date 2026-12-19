@@ -7,3 +7,7 @@ obj/
 .env
 artifacts/
 sandbox/.out/
+# Fleet mode: certificates, keys and sandbox state never go into git.
+*.key
+*.pfx
+sandbox/fleet/.state/

@@ -29,6 +29,13 @@ public static class EventTypes
     public const string EnvPurged = "envPurged";
     public const string EnvReady = "envReady";
     public const string EnvFailed = "envFailed";
+
+    // Fleet mode (docs/fleet.md).
+    /// <summary>A machine's live resources, as its agent reported them to the fleet.</summary>
+    public const string MachineStatus = "machineStatus";
+    /// <summary>An agent fetched the run's snapshot from the client: <c>bytes</c> is what git sent.</summary>
+    public const string CodeTransferred = "codeTransferred";
+    public const string RunCancelled = "runCancelled";
 }
 
 public sealed record RunHostInfo(string Name, string? Ssh, int Slots);
@@ -88,6 +95,17 @@ public sealed record RunEvent
     public IReadOnlyList<string>? PreviousEnvKeys { get; init; }
     public IReadOnlyList<string>? Containers { get; init; }
     public IReadOnlyList<string>? Volumes { get; init; }
+
+    // fleet: machineStatus, codeTransferred, runStarted
+    public string? Mode { get; init; }
+    public double? Cpus { get; init; }
+    public double? CpuLoad { get; init; }
+    public long? MemoryTotalMb { get; init; }
+    public long? MemoryAvailableMb { get; init; }
+    public int? BusySlots { get; init; }
+    public string? Version { get; init; }
+    public bool? Online { get; init; }
+    public long? Bytes { get; init; }
 }
 
 /// <summary>meta.json next to events.jsonl: what the run list needs without reading every event.</summary>
@@ -154,7 +172,13 @@ public static class EventJson
 /// <c>write</c> of a complete line, flushed at once, so readers only ever see whole lines plus at most one partial
 /// last line. Writing never throws: the run must not fail because the state directory is unwritable.
 /// </summary>
-public sealed class RunEventLog : IDisposable
+/// <summary>Where run events go: events.jsonl (<see cref="RunEventLog"/>) or, on a fleet agent, the run grain.</summary>
+public interface IRunEventSink
+{
+    void Append(RunEvent e);
+}
+
+public sealed class RunEventLog : IRunEventSink, IDisposable
 {
     private readonly object _gate = new();
     private readonly FileStream? _events;

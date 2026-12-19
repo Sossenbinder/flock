@@ -10,7 +10,10 @@ public sealed record TestRunOptions(
     bool IncludeBusy,
     string? HostsConfigPath = null,
     string? LocalFlockHome = null,
-    string? StateDir = null);
+    string? StateDir = null,
+    bool Fleet = false,
+    string? FleetFile = null,
+    int AgentWaitSeconds = 120);
 
 /// <summary>Everything a host needs to know about the current run.</summary>
 public sealed record RunContext(
@@ -32,7 +35,13 @@ public static class ExitCodes
 }
 
 /// <summary>Host-side work for one run: worktree lock, push, checkout, build, and shard attempts.</summary>
-public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<string> log, RunEventLog? events = null)
+/// <param name="transfer">
+/// Gets <c>run.Commit</c> into the host's mirror as <c>refs/flock/&lt;runId&gt;</c>. Default: <c>git push</c> from the
+/// client's repository (SSH mode); a fleet agent fetches from the client instead.
+/// </param>
+/// <param name="extraEnvironment">Exported to every shard and to the warm environment's AppHost (fleet: <c>FLOCK_AGENT</c>).</param>
+public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<string> log, IRunEventSink? events = null,
+    Func<CancellationToken, Task<ScriptResult>>? transfer = null, IReadOnlyDictionary<string, string>? extraEnvironment = null)
     : IHostExecutor, IAsyncDisposable
 {
     public const int WorktreePoolSize = 2;
@@ -61,9 +70,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         log($"[{Name}] locked wt-{_lease.Index}");
 
         _refPushed = true; // set first: a push that dies halfway may still have created the ref
-        var push = await remote.PushAsync(run.RepoRoot, Repo, run.Commit, run.RunId, ct);
+        var push = transfer is not null ? await transfer(ct) : await remote.PushAsync(run.RepoRoot, Repo, run.Commit, run.RunId, ct);
         if (!push.Ok)
-            throw new InvalidOperationException($"git push failed: {push.ErrorText}");
+            throw new InvalidOperationException($"{(transfer is null ? "git push" : "code transfer")} failed: {push.ErrorText}");
 
         var checkout = await remote.CheckoutAsync(Repo, _lease.Index, run.Commit, ct);
         if (!checkout.Ok)
@@ -96,7 +105,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             events?.Append(new RunEvent { Type = EventTypes.EnvFailed, Host = Name, Error = run.EnvKeyError, Reason = "envKey" });
             return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
         }
-        var host = new RemoteEnvHost(remote, Repo, run.RunId, spec.AppHost, () => WorkDir);
+        var host = new RemoteEnvHost(remote, Repo, run.RunId, spec.AppHost, () => WorkDir) { ExtraEnvironment = extraEnvironment };
         return Task.Run(() => new WarmEnvironment(host, Name, run.EnvKey, spec, events, log).PrepareAsync(ct), ct);
     }
 
@@ -149,7 +158,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         var job = $"{Name}.{shard.Id}.a{attempt}";
         var trx = attempt == 1 ? $"{shard.Id}.trx" : $"{shard.Id}.attempt{attempt}.trx";
         var (command, files) = ShardCommand(shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings);
-        var environment = ShardEnvironment(_envVariables, run.RunId, _shardIndex[shard.Id], attempt);
+        var environment = ShardEnvironment(_envVariables, run.RunId, _shardIndex[shard.Id], attempt, extraEnvironment);
 
         var result = await remote.RunJobAsync(run.RunId, job, WorkDir, command, files, ct, environment);
         if (result.HostLost)
@@ -165,12 +174,12 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// <c>FLOCK_SHARD_ID</c>, which every attempt gets.
     /// </summary>
     public static IReadOnlyDictionary<string, string> ShardEnvironment(IReadOnlyDictionary<string, string>? envVariables,
-        string runId, int shardIndex, int attempt)
+        string runId, int shardIndex, int attempt, IReadOnlyDictionary<string, string>? extra = null)
     {
-        var env = new Dictionary<string, string>(envVariables ?? new Dictionary<string, string>(), StringComparer.Ordinal)
-        {
-            [ShardIds.Variable] = ShardIds.For(runId, shardIndex, attempt),
-        };
+        var env = new Dictionary<string, string>(envVariables ?? new Dictionary<string, string>(), StringComparer.Ordinal);
+        foreach (var (k, v) in extra ?? new Dictionary<string, string>())
+            env.TryAdd(k, v);
+        env[ShardIds.Variable] = ShardIds.For(runId, shardIndex, attempt);
         return env;
     }
 
@@ -228,7 +237,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 }
 
 /// <summary>Turns scheduler callbacks into events.jsonl lines. Never throws into the scheduler.</summary>
-public sealed class RunRecorder(RunEventLog events) : ISchedulerObserver
+public sealed class RunRecorder(IRunEventSink events) : ISchedulerObserver
 {
     private const int MaxErrorChars = 4000;
     private readonly Dictionary<string, List<ShardAttempt>> _history = new(StringComparer.Ordinal);
@@ -309,13 +318,23 @@ public static class TestCommand
         void Log(string m) => log.WriteLine($"{DateTime.Now:HH:mm:ss} {m}");
 
         TestPlan plan;
-        IReadOnlyList<HostConfig> hosts;
+        IReadOnlyList<HostConfig> hosts = [];
+        Fleet.FleetConfig? fleet = null;
+        Fleet.FleetTls? fleetTls = null;
         try
         {
             plan = PlanParser.Load(o.PlanPath);
-            hosts = Hosts.Select(Hosts.Load(o.HostsConfigPath), o.Hosts);
+            if (o.Fleet)
+            {
+                fleet = Fleet.FleetConfig.Load(o.FleetFile);
+                fleetTls = Fleet.FleetTls.Load(fleet.TlsDir);
+            }
+            else
+            {
+                hosts = Hosts.Select(Hosts.Load(o.HostsConfigPath), o.Hosts);
+            }
         }
-        catch (Exception ex) when (ex is PlanException or HostsConfigException)
+        catch (Exception ex) when (ex is PlanException or HostsConfigException or Fleet.FleetConfigException or Fleet.FleetCertException)
         {
             log.WriteLine($"flock: {ex.Message}");
             return ExitCodes.Usage;
@@ -399,6 +418,7 @@ public static class TestCommand
             Hosts = hosts.Select(h => new RunHostInfo(h.Name, h.Ssh, h.Slots)).ToList(),
             Shards = plan.Shards.Select(s => new RunShardInfo(s.Id, s.Project, s.EstimatedSeconds)).ToList(),
             EnvKey = envKey,
+            Mode = fleet is null ? null : "fleet",
         });
         Log($"live view: {UiCommand.RunUrl(runId)} (while `flock ui` runs)");
 
@@ -432,6 +452,14 @@ public static class TestCommand
 
         async Task<int> RunScheduledAsync()
         {
+            if (fleet is not null)
+            {
+                var r = await Fleet.FleetRun.ExecuteAsync(run, File.ReadAllText(o.PlanPath), events, fleet, fleetTls!, o, Log, ct);
+                if (r.Schedule is null)
+                    return r.ErrorExit ?? ExitCodes.Failed;
+                return await SummarizeAsync(r.Schedule, r.Hosts);
+            }
+
             // Probe: reachable and not busy. The local host always joins.
             var hostSummaries = new List<HostSummary>();
             var probes = await Task.WhenAll(hosts.Select(async h =>
@@ -483,6 +511,11 @@ public static class TestCommand
 
             foreach (var h in schedule.Hosts)
                 hostSummaries.Add(new HostSummary(h.Name, !h.Prepared ? "dropped" : h.Error is null ? "ran" : "lost", h.Error));
+            return await SummarizeAsync(schedule, hostSummaries);
+        }
+
+        async Task<int> SummarizeAsync(ScheduleResult schedule, List<HostSummary> hostSummaries)
+        {
             if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
                 Log("every host failed to prepare");
 

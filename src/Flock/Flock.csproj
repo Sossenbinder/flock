@@ -23,5 +23,11 @@
   <ItemGroup>
     <PackageReference Include="CliWrap" Version="3.10.5" />
     <PackageReference Include="System.CommandLine" Version="3.0.1" />
+    <!-- Fleet mode (docs/fleet.md): flock agent is an Orleans silo, flock test in fleet mode an Orleans client. -->
+    <PackageReference Include="Microsoft.Orleans.Server" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Client" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Clustering.Redis" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Persistence.Redis" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Connections.Security" Version="10.4.2" />
   </ItemGroup>
 </Project>

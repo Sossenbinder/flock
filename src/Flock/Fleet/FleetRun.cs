@@ -1,0 +1,268 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace Flock.Fleet;
+
+public sealed record FleetRunResult(ScheduleResult? Schedule, List<HostSummary> Hosts, int? ErrorExit);
+
+/// <summary>
+/// The client half of <c>flock test --fleet</c>: serves the snapshot and receives results on its HTTPS endpoint,
+/// connects to the fleet as an Orleans client, starts the run grain and turns its event stream into the same
+/// events.jsonl lines and log lines as SSH mode. Agents do the rest.
+/// </summary>
+public static class FleetRun
+{
+    public static async Task<FleetRunResult> ExecuteAsync(RunContext run, string planJson, RunEventLog events, FleetConfig cfg,
+        FleetTls tls, TestRunOptions o, Action<string> log, CancellationToken ct)
+    {
+        var gitDir = await Git.RunAsync(run.RepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
+        await using var server = await FleetServer.StartAsync(tls, cfg.ClientPort, log, ct);
+        var transfers = new Dictionary<string, (long Bytes, double Seconds)>(StringComparer.Ordinal);
+        server.Serve(new ServedRun(run.RunId, gitDir, run.LocalRunDir, (machine, bytes, seconds) =>
+        {
+            if (machine.EndsWith(":error", StringComparison.Ordinal))
+                return;
+            lock (transfers)
+                transfers[machine] = (bytes, seconds);
+            log($"[{machine}] git fetch: sent {FormatBytes(bytes)} in {seconds:0.0} s");
+            events.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = machine, Bytes = bytes, DurationSeconds = Math.Round(seconds, 2) });
+        }));
+        var baseUrl = $"https://{cfg.Advertise}:{cfg.ClientPort}";
+        log($"serving the snapshot and receiving results at {baseUrl} (mutual TLS)");
+
+        using var host = await ConnectAsync(cfg, tls, log, ct);
+        if (host is null)
+            return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
+        var grains = host.Services.GetRequiredService<IClusterClient>();
+        var grain = grains.GetGrain<IRunGrain>(run.RunId);
+        var fleetGrain = grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
+
+        var timeout = new SchedulerOptions();
+        var spec = new RunSpec(run.RunId, run.Plan.RepoName, run.Commit, planJson, run.BaseRunsettings, run.EnvKey, run.EnvKeyError,
+            $"{baseUrl}/git/{run.RunId}", $"{baseUrl}/runs/{run.RunId}/results", FleetProtocol.FlockVersion, FleetProtocol.Version,
+            timeout.ShardTimeout.TotalSeconds, timeout.MaxAttempts, timeout.RetryFailedTestsOnly,
+            o.Hosts is { Count: > 0 } only ? only.ToArray() : null);
+        await grain.Start(spec);
+
+        try
+        {
+            var machines = await fleetGrain.GetMachines();
+            log($"fleet {cfg.OrleansClusterId}: {machines.Count(m => m.Online)} agent(s) online"
+                + (machines.Length > 0 ? ": " + string.Join(", ", machines.Where(m => m.Online).Select(Describe)) : ""));
+        }
+        catch (Exception ex) { log($"warning: cannot list the fleet's machines: {ex.Message}"); }
+
+        var shards = run.Plan.Shards.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var recorder = new RunRecorder(events);
+        var inRun = new HashSet<string>(StringComparer.Ordinal);
+        long since = 0;
+        var noAgentSince = Stopwatch.StartNew();
+        var lastMachines = Stopwatch.StartNew();
+        var cancelSent = false;
+        string? lastError = null;
+        var errorSince = (Stopwatch?)null;
+        while (true)
+        {
+            if (ct.IsCancellationRequested && !cancelSent)
+            {
+                cancelSent = true;
+                log("cancelling the run; agents kill their attempts");
+                try { await grain.Cancel("cancelled by the client"); } catch (Exception ex) { log($"warning: could not cancel: {ex.Message}"); }
+            }
+
+            EventPage page;
+            try
+            {
+                page = await grain.GetEvents(since, TimeSpan.FromSeconds(5));
+                lastError = null;
+                errorSince = null;
+            }
+            catch (Exception ex)
+            {
+                // The coordinator may be moving to another silo after its machine died; keep asking.
+                var error = AgentCommand.FirstLine(ex);
+                if (error != lastError)
+                    log($"warning: run coordinator unreachable, retrying: {error}");
+                lastError = error;
+                errorSince ??= Stopwatch.StartNew();
+                if (errorSince.Elapsed > TimeSpan.FromMinutes(5))
+                {
+                    log("flock: lost the fleet for 5 minutes; giving up");
+                    return new FleetRunResult(null, [], ExitCodes.Failed);
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None);
+                continue;
+            }
+
+            foreach (var e in page.Events)
+            {
+                since = e.Seq;
+                Apply(e, shards, recorder, events, inRun, run.LocalRunDir, log);
+            }
+
+            if (lastMachines.Elapsed > TimeSpan.FromSeconds(5) || page.Events.Any(e => e.Kind == FleetEventKind.Raw))
+            {
+                lastMachines.Restart();
+                await RecordMachinesAsync(fleetGrain, inRun, events);
+            }
+
+            if (page.Done)
+                break;
+            if (page.MachinesInRun > 0 || page.Running > 0)
+                noAgentSince.Restart();
+            else if (!cancelSent && noAgentSince.Elapsed > TimeSpan.FromSeconds(o.AgentWaitSeconds))
+            {
+                cancelSent = true;
+                log($"flock: no agent has been in the run for {o.AgentWaitSeconds} s; giving up");
+                try { await grain.Cancel($"no agent joined within {o.AgentWaitSeconds} s"); } catch { /* reported below */ }
+            }
+        }
+
+        var outcome = await grain.Collect();
+        server.Stop(run.RunId);
+        lock (transfers)
+            if (transfers.Count > 0)
+                log("code transfer: " + string.Join(", ", transfers.Select(t => $"{t.Key} {FormatBytes(t.Value.Bytes)}")));
+
+        var attempts = outcome.Attempts.Select(a => ToShardAttempt(a, shards, run.LocalRunDir)).ToList();
+        var statuses = outcome.Machines.Select(m => new HostRunStatus(m.Name, m.Prepared, m.Error)).ToList();
+        var notRun = outcome.NotRun.Where(shards.ContainsKey).Select(id => shards[id]).ToList();
+        if (outcome.Cancelled && outcome.CancelReason is { } reason && !ct.IsCancellationRequested)
+            log($"run cancelled: {reason}");
+        var schedule = new ScheduleResult(attempts, statuses, notRun, outcome.Cancelled && ct.IsCancellationRequested);
+        var hostSummaries = statuses.Select(h => new HostSummary(h.Name, !h.Prepared ? "dropped" : h.Error is null ? "ran" : "lost", h.Error)).ToList();
+        if (outcome.Cancelled && !ct.IsCancellationRequested && notRun.Count == 0 && attempts.Count == 0)
+            return new FleetRunResult(schedule, hostSummaries, ExitCodes.Failed);
+        return new FleetRunResult(schedule, hostSummaries, null);
+    }
+
+    private static async Task<IHost?> ConnectAsync(FleetConfig cfg, FleetTls tls, Action<string> log, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+            FleetLogging.Configure(builder.Logging);
+            builder.Logging.AddFilter("Orleans", Microsoft.Extensions.Logging.LogLevel.Error);
+            builder.UseOrleansClient(c => cfg.ConfigureClient(c, tls));
+            var host = builder.Build();
+            try
+            {
+                await host.StartAsync(ct);
+                log($"connected to fleet {cfg.OrleansClusterId} (store {cfg.Redis})");
+                return host;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                host.Dispose();
+                if (sw.Elapsed > TimeSpan.FromSeconds(60))
+                {
+                    log($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {AgentCommand.FirstLine(ex)}");
+                    return null;
+                }
+                log($"waiting for fleet {cfg.OrleansClusterId}: {AgentCommand.FirstLine(ex)}");
+                await Task.Delay(TimeSpan.FromSeconds(3), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                host.Dispose();
+                return null;
+            }
+        }
+    }
+
+    private static void Apply(FleetEvent e, Dictionary<string, Shard> shards, RunRecorder recorder, RunEventLog events,
+        HashSet<string> inRun, string localRunDir, Action<string> log)
+    {
+        switch (e.Kind)
+        {
+            case FleetEventKind.Raw when e.Json is not null:
+                RunEvent? raw;
+                try { raw = JsonSerializer.Deserialize<RunEvent>(e.Json, EventJson.Options); }
+                catch (JsonException) { return; }
+                if (raw is null)
+                    return;
+                events.Append(raw);
+                if (raw.Type == EventTypes.HostJoined && raw.Host is not null)
+                {
+                    inRun.Add(raw.Host);
+                    log($"[{raw.Host}] joins ({raw.Slots} slot(s); {raw.Reason})");
+                }
+                else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
+                    log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
+                else if (raw.Type is EventTypes.BuildFinished)
+                    log($"[{raw.Host}] built {raw.Project} ({raw.DurationSeconds:0} s)");
+                else if (raw.Type is EventTypes.BuildFailed)
+                    log($"[{raw.Host}] build of {raw.Project} failed");
+                else if (raw.Type is EventTypes.EnvReused or EventTypes.EnvReady or EventTypes.EnvFailed or EventTypes.EnvStarting)
+                    log($"[{raw.Host}] environment {raw.EnvKey}: {raw.Type switch { EventTypes.EnvReused => $"warm, reused (AppHost up {WarmEnvironment.FormatUptime(raw.UptimeSeconds)})", EventTypes.EnvReady => $"started ({raw.DurationSeconds:0} s)", EventTypes.EnvStarting => "starting", _ => $"failed: {raw.Error?.Split('\n')[0]}" }}");
+                else if (raw.Type == EventTypes.RunCancelled)
+                    log($"run cancelled: {raw.Reason}");
+                break;
+            case FleetEventKind.Queued when e.ShardId is not null && shards.TryGetValue(e.ShardId, out var q):
+                recorder.ShardQueued(q, e.Attempt);
+                break;
+            case FleetEventKind.Started when e.ShardId is not null && shards.TryGetValue(e.ShardId, out var s):
+                recorder.ShardStarted(s, e.Attempt, e.Machine ?? "?", e.Slot);
+                log($"[{e.Machine}] {s.Id} started{(e.Attempt > 1 ? $" (attempt {e.Attempt})" : "")}");
+                break;
+            case FleetEventKind.Finished when e.Finished is { } f && shards.ContainsKey(f.ShardId):
+                var attempt = ToShardAttempt(f, shards, localRunDir);
+                var retry = e.RetryAttempt is { } n ? new RetryPlan(n, e.RetryTests) : null;
+                recorder.ShardFinished(attempt, f.Slot, retry);
+                log($"[{f.Machine}] {f.ShardId} {Describe(attempt)}"
+                    + (retry is null ? "" : f.Outcome == Outcomes.HostLost ? "; queued again" : retry.Tests is null ? "; retrying the whole shard" : $"; retrying {Scheduler.Plural(retry.Tests.Count, "failed test")}"));
+                break;
+        }
+    }
+
+    private static async Task RecordMachinesAsync(IFleetGrain fleet, HashSet<string> inRun, RunEventLog events)
+    {
+        if (inRun.Count == 0)
+            return;
+        try
+        {
+            foreach (var m in await fleet.GetMachines())
+            {
+                if (!inRun.Contains(m.Status.Name))
+                    continue;
+                var s = m.Status;
+                events.Append(new RunEvent
+                {
+                    Type = EventTypes.MachineStatus, Host = s.Name, Cpus = s.Cpus, CpuLoad = s.CpuLoad, MemoryTotalMb = s.MemoryTotalMb,
+                    MemoryAvailableMb = s.MemoryAvailableMb, Slots = s.Slots, BusySlots = s.BusySlots, Version = s.Version, Online = m.Online,
+                });
+            }
+        }
+        catch (Exception) { /* status is best effort */ }
+    }
+
+    internal static ShardAttempt ToShardAttempt(AttemptRecord a, IReadOnlyDictionary<string, Shard> shards, string localRunDir)
+    {
+        var trx = a.TrxFile is null ? null : Path.Combine(localRunDir, a.Machine, a.TrxFile);
+        return new ShardAttempt(shards[a.ShardId], a.Machine, a.Attempt, Outcomes.ToAttemptOutcome(a.Outcome), TimeSpan.FromSeconds(a.DurationSeconds),
+            a.ExitCode, trx is not null && File.Exists(trx) ? trx : null, a.Output, a.RetriedTests);
+    }
+
+    private static string Describe(ShardAttempt a) => a.Outcome switch
+    {
+        AttemptOutcome.Passed => $"passed ({a.Duration.TotalSeconds:0} s)",
+        AttemptOutcome.Failed => $"failed ({a.Duration.TotalSeconds:0} s{(a.ExitCode is { } c ? $", exit {c}" : "")})",
+        AttemptOutcome.TimedOut => $"timed out ({a.Duration.TotalSeconds:0} s)",
+        AttemptOutcome.HostLost => $"lost its machine after {a.Duration.TotalSeconds:0} s ({a.Output?.Split('\n')[0]})",
+        _ => "cancelled",
+    };
+
+    internal static string Describe(MachineView m) =>
+        $"{m.Status.Name} ({m.Status.Slots} slot(s), {m.Status.Cpus:0.#} CPUs at {m.Status.CpuLoad:P0}, {m.Status.MemoryAvailableMb} MB free)";
+
+    public static string FormatBytes(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => $"{bytes / 1024.0:0.0} KiB",
+        _ => $"{bytes / (1024.0 * 1024):0.0} MiB",
+    };
+}

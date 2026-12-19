@@ -333,7 +333,7 @@ public interface IEnvHost
 /// an <c>envFailed</c> event and a null result, and the host runs its shards without the variables.
 /// </summary>
 public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKey, EnvironmentSpec spec,
-    RunEventLog? events, Action<string> log)
+    IRunEventSink? events, Action<string> log)
 {
     /// <summary>How often the ready wait looks at env.json.</summary>
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(1);
@@ -445,6 +445,9 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
 /// </summary>
 public sealed class RemoteEnvHost(Remote remote, string repo, string runId, string appHost, Func<string> workDir) : IEnvHost
 {
+    /// <summary>Exported to the AppHost besides <c>FLOCK_ENV_FILE</c> (a fleet agent sets <c>FLOCK_AGENT</c>).</summary>
+    public IReadOnlyDictionary<string, string>? ExtraEnvironment { get; init; }
+
     /// <summary>Exit code of the start script when another environment took one of the chosen ports meanwhile.</summary>
     private const int PortsTakenExit = 75;
 
@@ -611,7 +614,14 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
     private async Task<ScriptResult> StartWithPortsAsync(string envKey, EnvPorts ports, CancellationToken ct)
     {
         var stem = Path.GetFileNameWithoutExtension(appHost.Split('/')[^1]);
-        return await remote.RunScriptAsync(Script(envKey).Var("STEM", stem)
+        var script = Script(envKey);
+        foreach (var (name, value) in ExtraEnvironment ?? new Dictionary<string, string>())
+        {
+            if (!EnvFile.IsValidVariableName(name))
+                throw new EnvStartException($"invalid environment variable name '{name}'");
+            script.Line("export " + name + "=\"$(__flock_d '" + BashScript.B64(value) + "')\"");
+        }
+        return await remote.RunScriptAsync(script.Var("STEM", stem)
             .Var("DASH_PORT", ports.Dashboard.ToString(CultureInfo.InvariantCulture))
             .Var("OTLP_PORT", ports.Otlp.ToString(CultureInfo.InvariantCulture))
             .Var("RES_PORT", ports.ResourceService.ToString(CultureInfo.InvariantCulture))

@@ -1,0 +1,322 @@
+using System.Text.Json;
+
+namespace Flock.Fleet;
+
+/// <summary>A queued attempt. <see cref="Failures"/>: failed or timed-out attempts so far (lost ones do not count).</summary>
+[GenerateSerializer, Immutable]
+public sealed record WorkItem(FleetShard Shard, int Attempt, string? AvoidMachine, int Failures, string[]? Tests);
+
+/// <summary>An attempt an agent holds. <see cref="Silo"/> is the agent's silo; when Orleans declares it dead, the lease is lost.</summary>
+[GenerateSerializer, Immutable]
+public sealed record LeaseState(ShardLease Lease, WorkItem Item, string Machine, string Silo, DateTimeOffset StartedAt, DateTimeOffset RenewedAt);
+
+public static class MachineStates
+{
+    public const string Preparing = "preparing";
+    public const string Ready = "ready";
+
+    /// <summary>Preparation failed or the agent refused the run; it does not come back in this run on that silo.</summary>
+    public const string Dropped = "dropped";
+
+    /// <summary>Its silo was declared dead (or replaced by a new one). A restarted agent may join again.</summary>
+    public const string Lost = "lost";
+
+    public static bool InRun(string state) => state is Preparing or Ready;
+}
+
+[GenerateSerializer]
+public sealed class RunMachine
+{
+    [Id(0)] public string Name { get; set; } = "";
+    [Id(1)] public string Silo { get; set; } = "";
+    [Id(2)] public string State { get; set; } = MachineStates.Preparing;
+    [Id(3)] public string? Error { get; set; }
+    [Id(4)] public int Slots { get; set; }
+    [Id(5)] public bool WasPrepared { get; set; }
+}
+
+/// <summary>The persistent state of a run (grain storage). All changes go through <see cref="RunQueue"/>.</summary>
+[GenerateSerializer]
+public sealed class RunState
+{
+    [Id(0)] public RunSpec? Spec { get; set; }
+    [Id(1)] public List<FleetShard> Shards { get; set; } = [];
+    [Id(2)] public List<WorkItem> Pending { get; set; } = [];
+    [Id(3)] public Dictionary<string, LeaseState> Leases { get; set; } = new(StringComparer.Ordinal);
+    [Id(4)] public Dictionary<string, RunMachine> Machines { get; set; } = new(StringComparer.Ordinal);
+    [Id(5)] public List<AttemptRecord> Attempts { get; set; } = [];
+    [Id(6)] public List<FleetEvent> Events { get; set; } = [];
+    [Id(7)] public long NextSeq { get; set; }
+    [Id(8)] public bool Cancelled { get; set; }
+    [Id(9)] public string? CancelReason { get; set; }
+    [Id(10)] public DateTimeOffset StartedAt { get; set; }
+    [Id(11)] public DateTimeOffset ClientSeenAt { get; set; }
+    [Id(12)] public int LeaseCounter { get; set; }
+
+    /// <summary>Set once the client has read the outcome; the grain then leaves the active-run list.</summary>
+    [Id(13)] public bool Collected { get; set; }
+}
+
+/// <summary>
+/// The run's queue and its rules, without Orleans: <see cref="RunGrain"/> persists <see cref="RunState"/> and calls
+/// these methods; the tests call them directly. The rules are the SSH <see cref="Scheduler"/>'s: longest estimate
+/// first; a failed or timed-out attempt is retried at the front of the queue, avoiding the machine it failed on while
+/// another machine is in the run, up to <see cref="RunSpec.MaxAttempts"/> attempts; a retry runs only the failed tests
+/// when the agent could name them; an attempt lost with its machine goes back as it was and costs no retry.
+/// </summary>
+public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
+{
+    private readonly Func<DateTimeOffset> _now = clock ?? (() => DateTimeOffset.UtcNow);
+
+    public RunState State => state;
+
+    private RunSpec Spec => state.Spec ?? throw new InvalidOperationException("the run has not started");
+
+    public static RunState Create(RunSpec spec, IReadOnlyList<Shard> shards, DateTimeOffset now)
+    {
+        var s = new RunState { Spec = spec, StartedAt = now, ClientSeenAt = now };
+        var q = new RunQueue(s, () => now);
+        foreach (var shard in Scheduler.Order(shards))
+        {
+            var fs = FleetShard.From(shard);
+            s.Shards.Add(fs);
+            s.Pending.Add(new WorkItem(fs, 1, null, 0, null));
+            q.Emit(new FleetEvent(0, FleetEventKind.Queued, ShardId: fs.Id, Attempt: 1));
+        }
+        return s;
+    }
+
+    public bool Started => state.Spec is not null;
+
+    /// <summary>Every shard has its final attempt (or the run was cancelled) and no attempt is in flight.</summary>
+    public bool Done => state.Leases.Count == 0 && (state.Cancelled || state.Pending.Count == 0);
+
+    public int Running => state.Leases.Count;
+
+    public int MachinesInRun => state.Machines.Values.Count(m => MachineStates.InRun(m.State));
+
+    // ------------------------------------------------------------------ machines
+
+    /// <summary>
+    /// A machine asks to take part. A new silo for a machine already in the run means its agent restarted: the old
+    /// silo's attempts are lost and go back to the queue.
+    /// </summary>
+    public JoinResult Join(string machine, string silo, int slots, string version, int protocol)
+    {
+        if (protocol != Spec.Protocol)
+            return Refuse(machine, $"agent speaks fleet protocol {protocol}, the client {Spec.Protocol} (agent {version}, client {Spec.ClientVersion})");
+        if (Spec.Machines is { Length: > 0 } only && !only.Contains(machine, StringComparer.Ordinal))
+            return new JoinResult(false, "not selected for this run (--host)");
+        if (state.Cancelled)
+            return new JoinResult(false, "the run was cancelled");
+        if (Done)
+            return new JoinResult(false, "the run is finished");
+
+        if (state.Machines.TryGetValue(machine, out var m))
+        {
+            if (m.Silo == silo)
+                return MachineStates.InRun(m.State) ? new JoinResult(true, null) : new JoinResult(false, m.Error ?? m.State);
+            // Same machine, new silo: the agent restarted. Whatever the old silo held is gone.
+            LoseSilo(m.Silo, "the agent restarted");
+        }
+        if (state.Pending.Count == 0)
+            return new JoinResult(false, "no shard left to run");
+
+        state.Machines[machine] = new RunMachine { Name = machine, Silo = silo, Slots = slots, State = MachineStates.Preparing };
+        Raw(new RunEvent { Type = EventTypes.HostJoined, Host = machine, Slots = slots, Reason = $"agent {version}, silo {silo}" });
+        return new JoinResult(true, null);
+    }
+
+    private JoinResult Refuse(string machine, string reason)
+    {
+        Raw(new RunEvent { Type = EventTypes.HostSkipped, Host = machine, Reason = reason });
+        return new JoinResult(false, reason);
+    }
+
+    public void Prepared(string machine, string silo)
+    {
+        if (state.Machines.TryGetValue(machine, out var m) && m.Silo == silo && m.State == MachineStates.Preparing)
+        {
+            m.State = MachineStates.Ready;
+            m.WasPrepared = true;
+        }
+    }
+
+    public void PrepareFailed(string machine, string silo, string error)
+    {
+        if (!state.Machines.TryGetValue(machine, out var m) || m.Silo != silo || !MachineStates.InRun(m.State))
+            return;
+        m.State = MachineStates.Dropped;
+        m.Error = error;
+        Raw(new RunEvent { Type = EventTypes.HostDropped, Host = machine, Reason = error });
+    }
+
+    // ------------------------------------------------------------------ shards
+
+    /// <summary>
+    /// The next attempt for a free slot of <paramref name="machine"/>, or none. <see cref="TakeResult.Done"/> tells
+    /// the agent to stop asking: the run is over for it.
+    /// </summary>
+    public TakeResult Take(string machine, string silo, int slot)
+    {
+        if (state.Cancelled || Done)
+            return new TakeResult(null, true);
+        if (!state.Machines.TryGetValue(machine, out var m) || m.Silo != silo)
+            return new TakeResult(null, true);
+        if (m.State != MachineStates.Ready)
+            return new TakeResult(null, m.State != MachineStates.Preparing);
+
+        var othersInRun = state.Machines.Values.Any(x => x.Name != machine && MachineStates.InRun(x.State));
+        for (var i = 0; i < state.Pending.Count; i++)
+        {
+            var w = state.Pending[i];
+            if (w.AvoidMachine == machine && othersInRun)
+                continue;
+            state.Pending.RemoveAt(i);
+            var now = _now();
+            var lease = new ShardLease($"{machine}.{w.Shard.Id}.a{w.Attempt}.{++state.LeaseCounter}", w.Shard, w.Attempt, w.Tests, slot);
+            state.Leases[lease.LeaseId] = new LeaseState(lease, w, machine, silo, now, now);
+            Emit(new FleetEvent(0, FleetEventKind.Started, ShardId: w.Shard.Id, Attempt: w.Attempt, Machine: machine, Slot: slot));
+            return new TakeResult(lease, false);
+        }
+        return new TakeResult(null, false);
+    }
+
+    /// <summary>True while the agent should go on with the attempt; false: stop and kill it (cancelled or lost).</summary>
+    public bool Renew(string leaseId)
+    {
+        if (state.Cancelled || !state.Leases.TryGetValue(leaseId, out var l))
+            return false;
+        state.Leases[leaseId] = l with { RenewedAt = _now() };
+        return true;
+    }
+
+    /// <summary>Records an attempt's end. Returns false when the lease is no longer valid (lost or a duplicate report).</summary>
+    public bool Complete(string leaseId, AttemptReport report)
+    {
+        if (!state.Leases.Remove(leaseId, out var l))
+            return false;
+        // An attempt that ended without a verdict (the agent stopped, or the attempt was withdrawn) says nothing about
+        // the tests: it goes back to the queue like a lost one, unless the run itself is cancelled.
+        var outcome = report.Outcome is Outcomes.Passed or Outcomes.Failed or Outcomes.TimedOut ? report.Outcome
+            : state.Cancelled ? Outcomes.Cancelled
+            : Outcomes.HostLost;
+        Finish(l, outcome, report.DurationSeconds, report.ExitCode, report.TrxFile, report.Output, report.FailedTests);
+        return true;
+    }
+
+    private void Finish(LeaseState l, string outcome, double seconds, int? exitCode, string? trx, string? output, string[]? failedTests)
+    {
+        var item = l.Item;
+        var hostLost = outcome == Outcomes.HostLost;
+        var failed = outcome is Outcomes.Failed or Outcomes.TimedOut;
+        var retry = !state.Cancelled && (hostLost || (failed && item.Failures + 1 < Spec.MaxAttempts));
+        // A lost attempt says nothing about the tests, so it goes back as it was; a failed one narrows to its failed tests.
+        var nextTests = hostLost ? item.Tests
+            : retry && Spec.RetryFailedTestsOnly ? failedTests is { Length: > 0 } ? failedTests : null
+            : null;
+        var next = new WorkItem(item.Shard, item.Attempt + 1, l.Machine, item.Failures + (failed ? 1 : 0), nextTests);
+
+        var record = new AttemptRecord(item.Shard.Id, l.Machine, item.Attempt, outcome, Math.Round(seconds, 1), exitCode, trx, output,
+            item.Tests, l.Lease.Slot);
+        state.Attempts.Add(record);
+        Emit(new FleetEvent(0, FleetEventKind.Finished, ShardId: item.Shard.Id, Attempt: item.Attempt, Machine: l.Machine,
+            Slot: l.Lease.Slot, Finished: record, RetryAttempt: retry ? next.Attempt : null, RetryTests: retry ? next.Tests : null));
+        if (retry)
+        {
+            state.Pending.Insert(0, next);
+            Emit(new FleetEvent(0, FleetEventKind.Queued, ShardId: item.Shard.Id, Attempt: next.Attempt));
+        }
+    }
+
+    /// <summary>
+    /// Orleans declared these silos dead: their machines leave the run and their attempts go back to the queue
+    /// (outcome <c>hostLost</c>, no retry used). Returns the number of attempts requeued.
+    /// </summary>
+    public int SilosDead(IEnumerable<string> deadSilos, string reason = "its silo was declared dead")
+    {
+        var n = 0;
+        foreach (var silo in deadSilos.Distinct(StringComparer.Ordinal))
+            n += LoseSilo(silo, reason);
+        return n;
+    }
+
+    private int LoseSilo(string silo, string reason)
+    {
+        var lost = state.Leases.Values.Where(l => l.Silo == silo).OrderBy(l => l.StartedAt).ToList();
+        var now = _now();
+        foreach (var l in lost)
+        {
+            state.Leases.Remove(l.Lease.LeaseId);
+            Finish(l, Outcomes.HostLost, (now - l.StartedAt).TotalSeconds, null, null, $"lost {l.Machine}: {reason}", null);
+        }
+        foreach (var m in state.Machines.Values.Where(m => m.Silo == silo && MachineStates.InRun(m.State)))
+        {
+            m.State = MachineStates.Lost;
+            m.Error = reason;
+            Raw(new RunEvent { Type = EventTypes.HostDropped, Host = m.Name, Reason = reason });
+        }
+        return lost.Count;
+    }
+
+    /// <summary>Attempts whose agent stopped renewing them (a wedged agent) go back to the queue like lost ones.</summary>
+    public int ExpireLeases(TimeSpan timeout)
+    {
+        var now = _now();
+        var expired = state.Leases.Values.Where(l => now - l.RenewedAt > timeout).ToList();
+        foreach (var l in expired)
+        {
+            state.Leases.Remove(l.Lease.LeaseId);
+            Finish(l, Outcomes.HostLost, (now - l.StartedAt).TotalSeconds, null, null,
+                $"{l.Machine} stopped renewing the attempt for {timeout.TotalSeconds:0} s", null);
+        }
+        return expired.Count;
+    }
+
+    /// <summary>Cancels the run: queued shards stay unrun, agents stop their attempts at the next renewal.</summary>
+    public void Cancel(string reason)
+    {
+        if (state.Cancelled)
+            return;
+        state.Cancelled = true;
+        state.CancelReason = reason;
+        Raw(new RunEvent { Type = EventTypes.RunCancelled, Reason = reason });
+    }
+
+    /// <summary>
+    /// Leases still held when the run is cancelled and their agents are gone: records them as cancelled, so the run
+    /// can finish.
+    /// </summary>
+    public void AbandonLeases(string reason)
+    {
+        foreach (var l in state.Leases.Values.ToList())
+        {
+            state.Leases.Remove(l.Lease.LeaseId);
+            Finish(l, Outcomes.Cancelled, (_now() - l.StartedAt).TotalSeconds, null, null, reason, null);
+        }
+    }
+
+    public RunOutcome Outcome() => new(
+        state.Attempts.ToArray(),
+        state.Machines.Values.Select(m => new MachineRunStatus(m.Name, m.WasPrepared, m.Error)).ToArray(),
+        state.Pending.Select(w => w.Shard.Id).Distinct(StringComparer.Ordinal).ToArray(),
+        state.Cancelled,
+        state.CancelReason);
+
+    // ------------------------------------------------------------------ events
+
+    /// <summary>An event an agent recorded (build, environment); <paramref name="json"/> is a serialized <see cref="RunEvent"/>.</summary>
+    public void AppendRaw(string json) => Emit(new FleetEvent(0, FleetEventKind.Raw, Json: json));
+
+    public void Raw(RunEvent e) => AppendRaw(JsonSerializer.Serialize(e, EventJson.Options));
+
+    private void Emit(FleetEvent e) => state.Events.Add(e with { Seq = ++state.NextSeq });
+
+    public EventPage EventsSince(long seq, int max = 500)
+    {
+        // Seq is 1-based and dense, so the page starts at index seq.
+        var start = (int)Math.Clamp(seq, 0, state.Events.Count);
+        var page = state.Events.Skip(start).Take(max).ToArray();
+        return new EventPage(page, Done && start + page.Length >= state.Events.Count, state.Pending.Count, state.Leases.Count, MachinesInRun);
+    }
+}
