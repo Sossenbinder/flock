@@ -120,8 +120,10 @@ connection is mutual TLS with a CA that `flock fleet init` creates. Design, deci
 [docs/fleet.md](docs/fleet.md). SSH mode (`hosts.json`) is unchanged.
 
 ```sh
-flock fleet init                                  # the fleet's CA, in ~/.config/flock/fleet-ca (once)
-flock fleet cert desktop --san 192.168.178.71     # a machine's certificate; copy the directory to it
+flock fleet init --advertise 192.168.178.91 --store-ssh stefan@server   # CA, this machine's cert + fleet.json, Redis on the server
+flock fleet add-machine desktop --ssh stefan@192.168.178.71 --transient  # a machine over SSH: cert, flock, .NET, agent unit (no root)
+flock fleet init                                  # (manual way) the fleet's CA only, in ~/.config/flock/fleet-ca
+flock fleet cert desktop --san 192.168.178.71     # (manual way) a machine's certificate; copy the directory to it
 flock agent                                       # on each machine (~/.config/flock/fleet.json, samples/fleet.json)
 flock fleet install-agent --start                 # or: run it as a systemd user unit (no root; samples/flock-agent.service)
 flock fleet status                                # machines, resources, warm environments, active runs

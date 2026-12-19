@@ -13,7 +13,9 @@ public sealed record TestRunOptions(
     string? StateDir = null,
     bool Fleet = false,
     string? FleetFile = null,
-    int AgentWaitSeconds = 120);
+    int AgentWaitSeconds = 120,
+    string? ClientAdvertise = null,
+    int? ClientPort = null);
 
 /// <summary>Everything a host needs to know about the current run.</summary>
 public sealed record RunContext(

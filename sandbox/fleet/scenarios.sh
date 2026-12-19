@@ -367,6 +367,36 @@ scenario_diagnostics() {
   "$F" start agent-1 agent-2 agent-3 >/dev/null
 }
 
+scenario_bootstrap() {
+  begin bootstrap
+  # A fresh "laptop" (its own HOME in the client container) sets up a fleet of its own with two commands: init puts the
+  # CA, its certificate and fleet.json in place and starts Redis on the SSH target; add-machine makes the target an agent.
+  ensure client
+  docker rm -f flock-fleet-ssh-target flock-redis >/dev/null 2>&1 || true
+  "$F" start ssh-target | tee -a "$log"
+  sleep 3
+  docker exec flock-fleet-client bash -c 'ssh-keyscan -p 2222 127.0.0.1 > "$HOME/.ssh/known_hosts" 2>/dev/null'
+  local b="$state/client/boot-home"
+  rm -rf "$b" && mkdir -p "$b"
+  local as=(docker exec -e "HOME=$b" -e "FLOCK_FLEET_FILE=$b/.config/flock/fleet.json" flock-fleet-client dotnet /opt/flock/Flock.dll)
+  local t0=$SECONDS
+  say "1. flock fleet init --advertise --store-ssh"
+  "${as[@]}" fleet init --dir "$b/ca" --cluster-id boot --advertise 127.0.0.1 --name laptop --store-ssh ssh://dev@127.0.0.1:2222 --store-port 6391 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  t0=$SECONDS
+  say "2. flock fleet add-machine"
+  "${as[@]}" fleet add-machine target --ssh ssh://dev@127.0.0.1:2222 --advertise 127.0.0.1 --silo-port 11141 --gateway-port 30041 --dir "$b/ca" 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  "${as[@]}" fleet status 2>&1 | tee -a "$log" || true
+  say "init again (nothing changes)"
+  "${as[@]}" fleet init --dir "$b/ca" --cluster-id boot --advertise 127.0.0.1 --name laptop --store-ssh ssh://dev@127.0.0.1:2222 --store-port 6391 2>&1 | tee -a "$log" || true
+  say "a run on the new fleet"
+  rm -f "$state/shared/planted-failure"
+  docker exec -e "HOME=$b" -e "FLOCK_FLEET_FILE=$b/.config/flock/fleet.json" -w "$state/client/work/sample" flock-fleet-client \
+    dotnet /opt/flock/Flock.dll test --plan plan.json --fleet 2>&1 | grep -E "fleet boot|joins|git fetch|PASSED|FAILED" | tee -a "$log" || true
+  docker rm -f flock-fleet-ssh-target flock-redis >/dev/null 2>&1 || true
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -390,7 +420,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

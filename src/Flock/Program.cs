@@ -27,7 +27,15 @@ var agentWaitOption = new Option<int>("--agent-wait")
     Description = "Fleet: give up when no agent has been in the run for this many seconds",
     DefaultValueFactory = _ => 120,
 };
-var test = new Command("test", "Run a shard plan across the configured hosts") { planOption, jsonOption, hostOption, busyOption, fleetOption, agentWaitOption };
+var clientAdvertiseOption = new Option<string?>("--advertise")
+{
+    Description = "Fleet: the address agents reach this machine at for the snapshot and results (default: fleet.json advertise)",
+};
+var clientPortOption = new Option<int?>("--client-port") { Description = "Fleet: the port for the snapshot and results (default: fleet.json clientPort, 7480)" };
+var test = new Command("test", "Run a shard plan across the configured hosts")
+{
+    planOption, jsonOption, hostOption, busyOption, fleetOption, agentWaitOption, clientAdvertiseOption, clientPortOption,
+};
 test.SetAction((parse, ct) =>
 {
     var hostNames = HostNames(parse.GetValue(hostOption));
@@ -39,7 +47,9 @@ test.SetAction((parse, ct) =>
         parse.GetValue(hostsOption),
         Fleet: parse.GetValue(fleetOption) || parse.GetValue(fleetFileOption) is not null,
         FleetFile: parse.GetValue(fleetFileOption),
-        AgentWaitSeconds: parse.GetValue(agentWaitOption));
+        AgentWaitSeconds: parse.GetValue(agentWaitOption),
+        ClientAdvertise: parse.GetValue(clientAdvertiseOption),
+        ClientPort: parse.GetValue(clientPortOption));
     return TestCommand.RunAsync(options, Console.Out, Console.Error, ct);
 });
 
@@ -90,8 +100,23 @@ agent.SetAction((parse, ct) => Flock.Fleet.AgentCommand.RunAsync(new Flock.Fleet
 
 var caDirOption = new Option<string?>("--dir") { Description = $"CA directory (default: {Flock.Fleet.FleetCommand.DefaultCaDir})" };
 var clusterIdOption = new Option<string>("--cluster-id") { Description = "Fleet name, recorded in the CA", DefaultValueFactory = _ => "home" };
-var fleetInit = new Command("init", "Create the fleet's certificate authority") { caDirOption, clusterIdOption };
-fleetInit.SetAction(parse => Flock.Fleet.FleetCommand.Init(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption)!, Console.Out, Console.Error));
+var initAdvertiseOption = new Option<string?>("--advertise") { Description = "This machine's LAN address: also give it a certificate and fleet.json" };
+var initNameOption = new Option<string?>("--name") { Description = "This machine's name in the fleet (default: its host name)" };
+var initStoreSshOption = new Option<string?>("--store-ssh") { Description = "The always-on machine for Redis (user@host): start it there in Docker over SSH" };
+var initStoreHostOption = new Option<string?>("--store-host") { Description = "The store's address as the fleet reaches it (default: the --store-ssh host)" };
+var initStorePortOption = new Option<int>("--store-port") { DefaultValueFactory = _ => 6390 };
+var fleetInit = new Command("init",
+    "Create the fleet's certificate authority; with --advertise and --store-ssh also this machine's certificate and " +
+    "fleet.json, and Redis on the always-on machine (safe to run again)")
+{
+    caDirOption, clusterIdOption, initAdvertiseOption, initNameOption, initStoreSshOption, initStoreHostOption, initStorePortOption,
+};
+fleetInit.SetAction((parse, ct) =>
+    parse.GetValue(initAdvertiseOption) is null && parse.GetValue(initStoreSshOption) is null
+        ? Task.FromResult(Flock.Fleet.FleetCommand.Init(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption)!, Console.Out, Console.Error))
+        : Flock.Fleet.Bootstrap.RunAsync(new Flock.Fleet.InitOptions(parse.GetValue(caDirOption), parse.GetValue(clusterIdOption)!,
+            parse.GetValue(initAdvertiseOption), parse.GetValue(initNameOption), parse.GetValue(initStoreSshOption),
+            parse.GetValue(initStoreHostOption), parse.GetValue(initStorePortOption), parse.GetValue(fleetFileOption)), Console.Out, Console.Error, ct));
 var certNameArg = new Argument<string>("name") { Description = "Machine (or client, or redis) the certificate is for" };
 var certOutOption = new Option<string?>("--out") { Description = "Output directory (default: ./<name>)" };
 var certSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP address (repeatable); git checks it when agents fetch from a client", AllowMultipleArgumentsPerToken = true };

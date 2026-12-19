@@ -8,6 +8,24 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
+Round 3 (latest):
+- A fleet takes two commands from the laptop:
+  - `flock fleet init --advertise <laptop ip> --store-ssh <user@server>`: the CA, the laptop's certificate and
+    `fleet.json`, and Redis on the always-on server.
+  - `flock fleet add-machine <name> --ssh <user@host>` per machine: certificate, `fleet.json`, flock, .NET and a
+    systemd user unit.
+
+  Both run over SSH without root, print exactly what needs root, check that the result works, and are safe to run
+  again. Tested end to end in the sandbox: init 5 s, add-machine 6 s, then a run.
+- Machines marked transient (the evening desktop) never get the run coordinator while another machine is there. In
+  the sandbox: 0 of 4 coordinators on the idle transient agent, against 2 of 4 without the flag. Killing it mid-run
+  caused no failover.
+- With no usable agent, flock says why: agents of other protocols online (named), store unreachable, or
+  certificate rejected. `fleet status` lists incompatible agents.
+- A Fable review of round 2 found twelve problems; all fixed with tests (see "Review of round 2").
+
+Rounds 1 and 2:
+
 - `flock agent` runs one Orleans silo per machine. It publishes the machine's live resources to a `MachineGrain`
   and pulls shards from the run's `RunGrain` while it has free slots and enough free CPU and memory.
 - `flock test --fleet` is an Orleans client. It serves the snapshot to the agents over git's smart HTTP, so only
@@ -202,6 +220,17 @@ Each decision with its reason. "Verified" means checked in this session against 
 16. **`FLOCK_AGENT` is the one new contract for repositories.** Agents export it to the warm AppHost and to shards.
     An AppHost with fixed container names adds it when agents share a Docker daemon (docs/warm-env.md). Nothing
     project-specific went into flock.
+
+17. **Onboarding runs from the CA machine over SSH, never as root** (`fleet init`, `fleet add-machine`). Root steps
+    (linger, firewall, docker) differ per distribution and are the owner's call, so they are printed, not run.
+    flock copies itself (a tar of the running build) instead of depending on a package feed. Without a systemd user
+    manager the agent starts detached and says it will not survive a reboot.
+18. **Coordinators avoid transient machines** through an Orleans placement filter on silo metadata
+    (`StablePlacement.cs`), not by excluding them: with nothing else online, the run still gets a coordinator.
+19. **Diagnostics read Redis membership directly**, because a client of one protocol cannot join another protocol's
+    cluster to ask it.
+20. **The client's inbound port stays**; it can be chosen per run (`--advertise`, `--client-port`), see "The
+    client's inbound port".
 
 ## Scenario results
 
@@ -400,6 +429,51 @@ A member counts as live when Orleans says active and it wrote its I-am-alive wit
 alone is never declared dead by anyone. The Orleans client otherwise searches for a gateway for minutes before
 failing; flock bounds each attempt to 20 s and diagnoses before and between attempts.
 
+## Setting up the CA machine and the store: `flock fleet init`
+
+```sh
+flock fleet init --advertise 192.168.178.91 --store-ssh stefan@<always-on host> [--cluster-id home] [--store-port 6390]
+```
+
+On the machine that keeps the CA (the laptop) it:
+1. creates the CA, or keeps an existing one;
+2. over SSH on the always-on host, issues Redis a certificate, writes it to `~/.config/flock/redis/`, and runs
+   `redis:8.0.2-alpine` in Docker with mutual TLS, AOF on `~/.config/flock/redis/data` and `--restart unless-stopped`,
+   bound to the host's address;
+3. gives this machine its certificate and `~/.config/flock/fleet.json`, keeping settings already tuned there;
+4. checks that the store answers with this machine's certificate, and fails if not.
+
+Docker missing or not usable by the user, and the firewall ports, are printed as root steps. Running it again keeps
+the CA and both certificates and recreates the Redis container; the data stays. Plain `flock fleet init` without these
+options still only creates the CA.
+
+Sandbox (`scenarios.sh bootstrap`), a fresh "laptop" with its own HOME and an SSH machine with Docker:
+- `init` took 5 s: CA, Redis on the target at 6391, the laptop's certificate and fleet.json, and "store: answers".
+- `add-machine target` took 6 s, and the target joined.
+- `fleet status` showed it online.
+- `init` again kept everything.
+- A run on the new fleet fetched 1.2 MiB and ran all six shards.
+
+One sandbox detail: the target uses the host's Docker socket, so the bind mounts it asks for resolve on the host; its
+user's home is therefore a host directory mounted at the same path. On a real server Docker is local.
+
+## The client's inbound port
+
+Agents fetch the snapshot from the machine that runs `flock test` and send their TRX files back to it, on port 7480
+(TLS, client certificates required). So that machine needs the port open while a run is in flight; `add-machine` and
+`init` print the firewall command for it. `flock test --fleet --advertise <address> --client-port <port>` chooses
+both per run without editing `fleet.json` (tested: served on 7481, agents fetched from it, 16 tests passed). That
+covers, for example, another free port or an SSH tunnel whose far end the agents can reach.
+
+Not built: a client with no inbound port at all. That would take:
+- a relay agent that accepts the client's `git push` (receive-pack behind the same certificate check, instead of
+  upload-pack on the client), and that the other agents fetch from;
+- results stored on the relay, or sent through the run grain, and downloaded by the client, instead of uploaded to it;
+- a way to choose the relay and to clean up its refs.
+
+That is a new transfer path with its own failure cases (the relay dies mid-run), not a small change, and the laptop and
+desktop sit on one LAN where a single port is enough.
+
 ## One command per machine: `flock fleet add-machine`
 
 Run on the machine that holds the fleet CA (and its own `fleet.json`):
@@ -560,56 +634,37 @@ What protects what, and what does not.
 
 ## What's left before the real laptop and desktop
 
-1. Decide where Redis lives: the always-on server, not the laptop. Run it with the compose snippet below and a
-   certificate whose SAN is that machine's LAN address.
-2. `flock fleet init` on the laptop. Then `flock fleet cert desktop --san 192.168.178.71`, the same for the laptop
-   and the server, plus one for Redis. Copy each directory to its machine as `~/.config/flock/fleet/` (0700).
-3. On each machine: `dotnet tool update` to this branch's build, `~/.config/flock/fleet.json` from
-   `samples/fleet.json`, a systemd user unit for `flock agent` (`Restart=always`, `loginctl enable-linger` so it
-   runs without a login), and open 11111/30000 in the firewall (root, once).
-4. On the laptop: open 7480 inbound while running the client, or run the client from the always-on machine.
-5. Run the sample plan, then a NEXT plan, and compare with SSH mode on the same commit.
-   - For NEXT, every agent needs the .NET 11 SDK, ffmpeg, Playwright's Chromium and at least 8 to 12 GB for a
-     Cloud.Tests shard.
+The exact steps, all from the laptop (it keeps the CA and runs `flock test`). `<server>` is the always-on machine that
+gets Redis; it can be one of the agents too.
+
+1. Install this branch's flock on the laptop:
+   `dotnet pack src/Flock -c Release && dotnet tool update --global --add-source artifacts/nupkg Flock.Cli`.
+   SSH keys to the desktop and the server must work without prompts, as for SSH mode.
+2. The CA, the laptop's own certificate and `fleet.json`, and Redis on the server:
+   `flock fleet init --advertise 192.168.178.91 --store-ssh stefan@<server>`.
+3. Each machine:
+   - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --san 192.168.178.71`;
+   - `flock fleet add-machine server --ssh stefan@<server> --slots 2`;
+   - optionally the laptop itself: `flock fleet install-agent --start`.
+4. Run the root commands they print, once per machine:
+   - `sudo loginctl enable-linger stefan`;
+   - open 11111/30000 on each agent, 6390 on the server, and 7480 on the laptop (firewalld or ufw, whichever is
+     active);
+   - docker group membership where Docker is not usable yet.
+5. `flock fleet status` lists every machine online; then
+   `flock test --plan samples/plan.json --fleet`, and a NEXT plan compared with SSH mode on the same commit.
+   - For NEXT, every agent needs the .NET 11 SDK (`add-machine` installs the one flock needs; NEXT's comes with
+     `flock hosts setup --plan <plan>`), ffmpeg, Playwright's Chromium, and 8 to 12 GB for a Cloud.Tests shard.
+     Declare those tools in the plan (`requires`) so machines without them are skipped.
    - Generate the plan with class timings and `--shard-project Cloud.Tests=N`.
-   - No AppHost change is needed on separate machines; `FLOCK_AGENT` only matters when agents share a Docker daemon.
-6. Watch a desktop evening cycle: it joins mid-run when it boots and drops when it shuts down (graceful `systemctl
-   stop` hands back its attempts at once).
+6. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
+   it never holds the run's coordinator.
 
-Redis on the always-on machine (the key must be readable by the Redis user, uid 999 in the official image; or
-run it with `user:` as below):
-
-```yaml
-services:
-  flock-redis:
-    image: redis:8.0.2-alpine
-    user: "1000:1000"
-    network_mode: host
-    restart: unless-stopped
-    volumes: [ "./tls:/tls:ro", "./data:/data" ]
-    command: >
-      redis-server --port 0 --tls-port 6390 --bind 192.168.178.91
-      --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt
-      --tls-auth-clients yes --appendonly yes --appendfsync everysec --dir /data
-```
-
-The agent as a systemd user unit:
-
-```ini
-# ~/.config/systemd/user/flock-agent.service
-[Unit]
-Description=flock fleet agent
-After=network-online.target docker.service
-
-[Service]
-ExecStart=%h/.dotnet/tools/flock agent
-Restart=always
-RestartSec=5
-Environment=DOTNET_ROOT=%h/.dotnet
-
-[Install]
-WantedBy=default.target
-```
+Open points, none blocking:
+- Updating flock on every machine is running `add-machine` again (it copies the new build and restarts the agent);
+  there is no rolling update command.
+- Machines without systemd run the agent detached; it does not survive a reboot there.
+- The client's inbound port (see above).
 
 ## Kubernetes later
 

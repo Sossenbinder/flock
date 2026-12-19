@@ -18,6 +18,8 @@ public static class FleetRun
     public static async Task<FleetRunResult> ExecuteAsync(RunContext run, string planJson, RunEventLog events, FleetConfig cfg,
         FleetTls tls, TestRunOptions o, Action<string> log, CancellationToken ct)
     {
+        // Per run, without editing fleet.json: which address and port agents fetch from and send results to.
+        cfg = cfg with { Advertise = o.ClientAdvertise ?? cfg.Advertise, ClientPort = o.ClientPort ?? cfg.ClientPort };
         var gitDir = await Git.RunAsync(run.RepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
         await using var server = await FleetServer.StartAsync(tls, cfg.ClientPort, log, ct);
         var transfers = new Dictionary<string, (long Bytes, double Seconds)>(StringComparer.Ordinal);

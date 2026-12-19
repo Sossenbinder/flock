@@ -1,7 +1,11 @@
 # One image for every sandbox machine. FLOCK_SANDBOX_ROLE picks the part it plays:
 #   host   - an SSH machine flock runs shards on (sshd, git, .NET SDK, util-linux flock/setsid)
 #   client - the machine you type on: runs flock from /opt/flock against the sample repo
+FROM docker:cli AS docker-cli
+
 FROM mcr.microsoft.com/dotnet/sdk:10.0
+# The Docker CLI, for the fleet sandbox's SSH target (flock fleet init --store-ssh runs Redis through it).
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-server openssh-client procps psmisc \

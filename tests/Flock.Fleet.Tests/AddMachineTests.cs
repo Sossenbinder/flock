@@ -41,6 +41,14 @@ public sealed class AddMachineTests : IDisposable
     }
 
     [Fact]
+    public void The_client_port_is_opened_on_this_machine_when_a_firewall_is_active()
+    {
+        Assert.Equal("sudo ufw allow 7480/tcp", Assert.Single(AddMachine.ClientRootSteps("ufw", 7480)).Command);
+        Assert.Contains("--add-port=7480/tcp", Assert.Single(AddMachine.ClientRootSteps("firewalld", 7480)).Command);
+        Assert.Empty(AddMachine.ClientRootSteps(null, 7480));
+    }
+
+    [Fact]
     public void A_certificate_is_kept_only_when_it_is_from_this_ca_for_this_name_and_has_every_address()
     {
         FleetCerts.CreateCa(_dir.Combine("ca"), "t");

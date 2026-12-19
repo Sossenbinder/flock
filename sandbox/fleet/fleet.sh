@@ -82,6 +82,7 @@ setup() {
 
   # Each agent has its own NuGet cache: NuGet's cross-process lock lives in /tmp, which containers do not share.
   mkdir -p "$state"/{shared,results}
+  chmod 777 "$state/shared"   # the SSH target's user is not the invoking uid
   if [ ! -f "$state/ca/ca.crt" ]; then
     flock_local fleet init --dir "$state/ca" --cluster-id sandbox >/dev/null
     echo "created the sandbox fleet CA in $state/ca"
@@ -115,14 +116,27 @@ setup() {
 
   # add-machine: an SSH key for the client, the target trusts it, and a copy of the CA on the client (sandbox only).
   docker build -q -t flock-ssh-node "$repo/sandbox/node" >/dev/null
-  mkdir -p "$state/client/home/.ssh" "$state/ssh-target/keys"
+  mkdir -p "$state/client/home/.ssh" "$state/ssh-target/keys" "$state/ssh-target/home"
   [ -f "$state/client/home/.ssh/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C flock-fleet-sandbox -f "$state/client/home/.ssh/id_ed25519"
   cp "$state/client/home/.ssh/id_ed25519.pub" "$state/ssh-target/keys/id_ed25519.pub"
   rm -rf "$state/client/fleet-ca" && cp -r "$state/ca" "$state/client/fleet-ca"
   cat > "$state/ssh-target/start.sh" <<'SH'
 ssh-keygen -A >/dev/null
+# dev's home lives at the same path on the host: containers started through the host's Docker (Redis) bind-mount
+# paths under it, and the host's daemon resolves them.
+H="$(readlink -f "$TARGET_HOME")"
+mkdir -p "$H" && chown dev:dev "$H" && usermod -d "$H" dev
+install -d -m 700 -o dev -g dev "$H/.ssh"
+install -m 600 -o dev -g dev /keys/id_ed25519.pub "$H/.ssh/authorized_keys"
 install -d -m 700 -o dev -g dev /home/dev/.ssh
 install -m 600 -o dev -g dev /keys/id_ed25519.pub /home/dev/.ssh/authorized_keys
+# Let dev use the host's Docker (flock fleet init --store-ssh starts Redis through it).
+if [ -S /var/run/docker.sock ]; then
+  gid="$(stat -c %g /var/run/docker.sock)"
+  g="$(getent group "$gid" | cut -d: -f1)"
+  [ -n "$g" ] || { groupadd -g "$gid" dockerhost && g=dockerhost; }
+  usermod -aG "$g" dev
+fi
 echo "sshd on :2222"
 exec /usr/sbin/sshd -D -e -p 2222
 SH
@@ -187,7 +201,8 @@ docker_args() { # node -> docker run arguments (without the command)
         -w "$dir/work/sample" "$image" dotnet /opt/flock/Flock.dll ui --port "$ui_port" --lan
       ;;
     ssh-target)
-      echo "${common[@]}" -v "$state/ssh-target/keys:/keys:ro" -v "$state/ssh-target:/target:ro" -v "$state/shared:/shared" --entrypoint bash flock-ssh-node /target/start.sh
+      echo "${common[@]}" -v "$state/ssh-target/keys:/keys:ro" -v "$state/ssh-target:/target:ro" -v "$state/shared:/shared" -v /var/run/docker.sock:/var/run/docker.sock \
+        -v "$state/ssh-target/home:$state/ssh-target/home" -e "TARGET_HOME=$state/ssh-target/home" --entrypoint bash flock-ssh-node /target/start.sh
       ;;
     *) die "unknown node $n (redis, agent-1, agent-2, agent-3, client, rogue, agent-p2, ssh-target)" ;;
   esac

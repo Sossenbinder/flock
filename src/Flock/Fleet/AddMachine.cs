@@ -177,8 +177,9 @@ public static class AddMachine
             ? "agent: systemd user unit flock-agent.service installed, enabled and (re)started"
             : "agent: no systemd user manager here, so it was started detached (~/.local/state/flock/agent.log); it does not come back after a reboot");
 
-        // 7. Root steps, printed.
+        // 7. Root steps, printed: the machine's, and this one's (it runs flock test, agents fetch from it).
         rootSteps.AddRange(RootStepsFor(probe, o));
+        rootSteps.AddRange(ClientRootSteps(await LocalFirewallAsync(ct), local.ClientPort));
 
         // 8. Did it join?
         var joined = await WaitForJoinAsync(local, o.Name, TimeSpan.FromSeconds(o.JoinWaitSeconds), ct);
@@ -331,6 +332,34 @@ public static class AddMachine
             """);
     }
 
+    /// <summary>On the machine that runs <c>flock test</c>: agents fetch the snapshot from it and send results to its client port.</summary>
+    public static IReadOnlyList<RootStep> ClientRootSteps(string? firewall, int clientPort)
+    {
+        const string where = "on this machine (it runs flock test; agents fetch from it)";
+        const string reason = "let agents fetch the snapshot and send results while a run is in flight";
+        return firewall switch
+        {
+            "firewalld" => [new RootStep(reason, $"sudo firewall-cmd --permanent --add-port={clientPort}/tcp && sudo firewall-cmd --reload", where)],
+            "ufw" => [new RootStep(reason, $"sudo ufw allow {clientPort}/tcp", where)],
+            _ => [],
+        };
+    }
+
+    public static async Task<string?> LocalFirewallAsync(CancellationToken ct)
+    {
+        try
+        {
+            var r = await new Remote(new HostConfig("local", null, 1)).RunScriptAsync(new BashScript().Line("""
+                if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewalld
+                elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo ufw
+                fi
+                exit 0
+                """), ct);
+            return r.StdOut.Trim() is { Length: > 0 } f ? f : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+    }
+
     public static IReadOnlyList<RootStep> RootStepsFor(MachineProbe p, AddMachineOptions o)
     {
         var steps = new List<RootStep>();
@@ -389,6 +418,7 @@ public static class AddMachine
                 var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
                 FleetLogging.Configure(builder.Logging);
                 builder.Logging.AddFilter("Orleans", LogLevel.Critical);
+                builder.Logging.AddFilter("Microsoft.Extensions.Hosting", LogLevel.None);
                 builder.UseOrleansClient(c => cfg.ConfigureClient(c, tls));
                 using var host = builder.Build();
                 try
