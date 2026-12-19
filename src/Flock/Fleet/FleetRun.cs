@@ -15,13 +15,30 @@ public sealed record FleetRunResult(ScheduleResult? Schedule, List<HostSummary> 
 /// </summary>
 public static class FleetRun
 {
+    /// <summary>What flock says when the port agents fetch from and send results to is taken.</summary>
+    public static string ClientPortInUse(int port) =>
+        $"flock: port {port} (agents fetch the snapshot and send results there) is in use, by another flock test perhaps; " +
+        $"wait for it, or pass --client-port <free port> (and open it in the firewall)";
+
+    /// <summary>True for Kestrel's "address already in use" failure.</summary>
+    public static bool IsAddressInUse(Exception ex) =>
+        ex is IOException && (ex.InnerException is Microsoft.AspNetCore.Connections.AddressInUseException
+                              || ex.Message.Contains("address already in use", StringComparison.OrdinalIgnoreCase));
+
     public static async Task<FleetRunResult> ExecuteAsync(RunContext run, string planJson, RunEventLog events, FleetConfig cfg,
         FleetTls tls, TestRunOptions o, Action<string> log, CancellationToken ct)
     {
         // Per run, without editing fleet.json: which address and port agents fetch from and send results to.
         cfg = cfg with { Advertise = o.ClientAdvertise ?? cfg.Advertise, ClientPort = o.ClientPort ?? cfg.ClientPort };
         var gitDir = await Git.RunAsync(run.RepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
-        await using var server = await FleetServer.StartAsync(tls, cfg.ClientPort, log, ct);
+        FleetServer started;
+        try { started = await FleetServer.StartAsync(tls, cfg.ClientPort, log, ct); }
+        catch (IOException ex) when (IsAddressInUse(ex))
+        {
+            log(ClientPortInUse(cfg.ClientPort));
+            return new FleetRunResult(null, [], ExitCodes.Usage);
+        }
+        await using var server = started;
         var transfers = new Dictionary<string, (long Bytes, double Seconds)>(StringComparer.Ordinal);
         server.Serve(new ServedRun(run.RunId, gitDir, run.LocalRunDir, (machine, bytes, seconds) =>
         {

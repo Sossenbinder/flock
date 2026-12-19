@@ -359,4 +359,14 @@ public sealed class CodeTransferTests : IAsyncLifetime
     [InlineData("4", 4)]
     public void The_orphan_timeout_can_be_lowered_for_tests_only_by_a_positive_number(string? env, int seconds) =>
         Assert.Equal(TimeSpan.FromSeconds(seconds), AgentOptions.OrphanTimeoutFrom(env));
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_client_port_already_taken_is_recognized_for_a_plain_message()
+    {
+        // _server holds _port: a second flock test on the same machine gets Kestrel's "address already in use".
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => FleetServer.StartAsync(_client, _port, _ => { }, TestContext.Current.CancellationToken));
+        Assert.True(FleetRun.IsAddressInUse(ex), ex.ToString());
+        Assert.Contains("--client-port", FleetRun.ClientPortInUse(_port));
+        Assert.False(FleetRun.IsAddressInUse(new IOException("disk full")));
+    }
 }

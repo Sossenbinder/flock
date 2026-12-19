@@ -8,7 +8,16 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 5 (latest, 2 hours):
+Round 6 (latest, 1 hour):
+- The Aspire.Hosting.Testing retries have a proven cause, the sandbox's: Aspire's DCP deletes session networks whose
+  creator PID it cannot see, and the simulated machines had separate PID namespaces on one Docker daemon. Reproduced
+  without flock, read in DCP's logs, fixed with `--pid host` (see "Aspire.Hosting.Testing on the fleet").
+- The coordinator's silo was killed mid-run five times; every run finished (32 or 7 tests, 29 to 124 s). Agents never
+  had to leave and rejoin, because the run grain came back within about 10 s; the leave-and-rejoin path stays
+  unit-tested. The agent's outage clock now counts from the first failed call, not its 10 s timeout.
+- Not done: a NEXT run with the laptop as a native agent.
+
+Round 5 (2 hours):
 - The owner's steps, followed literally from bare Ubuntu machines (no .NET, no ICU) in the sandbox: init 4 s,
   add-machine 6 s (97 s with the SDK download), then the sandbox sample, `samples/aspire-env` and **NEXT on that
   fleet: 5,862 passed, 0 failed in 305 s** (warm; 413 s cold). Six gaps found and fixed (see "Rehearsal from bare
@@ -742,17 +751,28 @@ Runs on the bare fleet (desktop and server, 2 slots each, Docker of the host):
 | 3 and 4 (both machines again) | 202 s and 229 s; 6 passed each, 4 flaky each: desktop's shards waited out the fixture's 3 minutes for Postgres, then passed on server |
 | 5 (desktop's stale aspire-env AppHost killed first) | 231 s; 6 passed, 2 flaky: this time a server shard waited 3 minutes and passed on desktop |
 
-Every test passed in every run, but runs 1 and 3 to 5 needed retries, and I did not find the cause. What the runs show:
-the failures happen only while both simulated machines start Aspire resources at the same time, and either machine can
-be the one that fails (desktop in runs 1, 3 and 4, server in run 5). Two shards at once on one machine never failed
-(run 2). In run 3 I looked while it hung: DCP was running on the failing machine, no Postgres container of its own had been
-created, and the fixture timed out.
-The simulated machines share one Docker daemon and one network namespace, but not their home and temp directories,
-so two AppHosts or DCPs that each think they own the machine may collide over a fixed port, as aspire-env's two
-AppHosts demonstrably did over the dashboard's 18890 (see the rehearsal). For Aspire.Hosting.Testing that is a guess:
-the test output did not include the AppHost's log, and I did not confirm it in Aspire's or DCP's source. Separate real machines do not share a daemon, so I expect this not to happen
-there, but that is untested. flock did what it should: each failed shard was retried on the other machine and
-passed.
+Every test passed in every run, but runs 1 and 3 to 5 needed retries. Round 6 found the cause; it is the sandbox's,
+not flock's or the fleet's:
+- **Reproduced without flock.** Two containers on the host network and the host's Docker socket, each with its own
+  HOME, ran `dotnet test` on this sample at the same time. One passed in 4 s; the other failed 2 of 6 tests after
+  2 min 51 s, the same error as on the fleet.
+- **DCP's own logs** (`DCP_DIAGNOSTICS_LOG_LEVEL=debug`, `DCP_DIAGNOSTICS_LOG_FOLDER`) show it:
+  - DCP labels each session network with its creator's PID and start time
+    (`docker network create --label com.microsoft.developer.usvc-dev.creatorProcessId=466 … aspire-session-network-pxchrxcr-AspireTesting`).
+  - On start, every DCP runs a "resource harvester" that removes non-persistent networks whose creator process it
+    cannot find. Container a's DCP logged `"Removed networks":["d893eaee…"]`, which was container b's session network.
+  - b's Postgres container then failed: `failed to set up container networking: network d893eaee… not found`, and
+    the fixture waited out its 3 minutes.
+- **Why only here.** The two simulated machines had separate PID namespaces but one Docker daemon, so each DCP saw
+  the other's networks but not its processes. The flock agents (`agent-1` to `agent-3`) already run with
+  `--pid host` for the same kind of PID check by flock (see "Warm environment"); the bare machines did not.
+- **Fixed in the sandbox.** The bare machines now run with `--pid host`. The same two-container test with
+  `--pid host`: both passed, twice in a row, with no network removed.
+
+Real machines each have their own Docker daemon, so this cannot happen between them. It can happen anywhere several
+PID namespaces share one Docker daemon: agents in containers that mount the host's Docker socket (the Kubernetes
+note below), or Aspire tests in a dev container next to tests on the host. Run such agents in the host's PID
+namespace.
 
 Per-shard resources (this sample) or a warm environment (`samples/aspire-env`, plan `environment`):
 
@@ -775,10 +795,40 @@ pulled per machine, once; give the first run time for that (the fixture here wai
 | --- | --- |
 | A cancel the run grain did not take (coordinator moving) was never sent again: Ctrl+C ignored, and the "no agent" give-up could loop forever | `PendingCancel` sends it on every turn until taken and fails the run after 2 minutes (`PendingCancelTests`) |
 | `add-machine --plan` for a .NET 8 repository could leave `~/.dotnet` without runtime 10, and the agent runs from there | The plan's requirements always include flock's runtime (`A_plan_install_always_carries_the_runtime_flock_runs_on`) |
-| After a coordinator outage of 3 to 5 minutes, agents left the run for good while the client still waited; a `Prepared` that could not be reported left the machine "preparing" | An agent that left for an unreachable coordinator looks at the run again after 10 s and rejoins; an unreported `Prepared` leaves the run the same way (`A_run_left_for_an_unreachable_coordinator_is_joined_again_and_a_finished_one_never`; the rejoin itself is unit-tested only. Live, Redis stopped for 210 s mid-run (sandbox, plan-12): the run passed, 32 tests in 323 s; the agents killed their three attempts after 180 s and the coordinator requeued them 60 s after Redis was back. The slots were busy during the outage, so no agent reached the leave-and-rejoin path) |
+| After a coordinator outage of 3 to 5 minutes, agents left the run for good while the client still waited; a `Prepared` that could not be reported left the machine "preparing" | An agent that left for an unreachable coordinator looks at the run again after 10 s and rejoins; an unreported `Prepared` leaves the run the same way (`A_run_left_for_an_unreachable_coordinator_is_joined_again_and_a_finished_one_never`; the rejoin itself is unit-tested only (round 6 below). Live, Redis stopped for 210 s mid-run (sandbox, plan-12): the run passed, 32 tests in 323 s; the agents killed their three attempts after 180 s and the coordinator requeued them 60 s after Redis was back. The slots were busy during the outage, so no agent reached the leave-and-rejoin path) |
 | `flock ui` leaked an Orleans client (and its Redis connection) when a fleet request was aborted while connecting; the TLS material of each attempt was never disposed | The client host and TLS are disposed on every failed or cancelled connect, and the UI connects with its own lifetime, not the request's (no test: reading only) |
 | Browser Back from `/fleet` to `/` kept the fleet view | `/` sets the run view again |
 | (note) A fleet.json without ports moves to the new default ports on upgrade | `fleet init` now writes both ports into a new fleet.json (`A_fleet_json_init_creates_names_its_ports`); `add-machine` always did |
+
+## Round 6: coordinator killed mid-run, and when agents leave a run
+
+The coordinator's silo was killed mid-run in the sandbox (`scenarios.sh kill-coordinator`, and by hand with a
+2-shard plan so that idle slots keep asking for work):
+
+| Run | Orphan timeout | Result |
+| --- | --- | --- |
+| plan-12, coordinator agent-3 killed at 5.8 s | 3 min (default) | Run grain back on agent-1 at 12.3 s from its saved state; agent-3's attempt requeued; **passed in 54.1 s, 32 tests** |
+| plan-12, coordinator agent-1 killed at 6.8 s | 4 s (`FLOCK_AGENT_ORPHAN_SECONDS=4`) | Back on agent-2 at 11.5 s; the survivors' two running attempts were killed at 4 s and requeued; passed in 90.4 s, 32 tests |
+| plan-12, coordinator killed with 9 of 12 shards done | 4 s | passed in 54 s, 32 tests |
+| plan-2 (idle slots), coordinator killed after both shards started | 4 s | passed in 29 s, and again in 48 s after the fix below, 7 tests each |
+| plan-2, Redis stopped for 40 s instead | 4 s | passed in 124 s, 7 tests |
+
+**Agents rejoin, but here they never had to leave.** In no run did an agent leave the run. A dead coordinator silo is
+declared dead and the run grain reactivated within about 10 s, and the agents' calls simply reached the new
+activation. While Redis was down, idle slots kept getting answers: `Take` with nothing to give writes nothing. So the
+leave-and-rejoin path (round 5's fix) needs a coordinator that stays a member but cannot be reached for minutes, such
+as a network partition between one agent and the coordinator's silo. The sandbox's machines share one network, so I
+could not make one; that path is still tested only by unit tests.
+
+Fixed on the way (tests: `The_orphan_timeout_counts_from_the_start_of_the_first_failed_call`,
+`The_orphan_timeout_can_be_lowered_for_tests_only_by_a_positive_number`):
+- The outage clock started when the first failed call *returned*. A call to a dead silo fails only after Orleans'
+  10 s response timeout, so 10 s of every outage went uncounted. It now starts when that call was made.
+- `FLOCK_AGENT_ORPHAN_SECONDS` lowers the orphan timeout (3 min) for tests; `fleet.sh` passes it to the agents.
+
+Also seen, not changed: with a 4 s orphan timeout, an attempt that passed during the Redis outage could not report
+its result, and the coordinator requeued it 60 s after Redis was back (the renewal timeout). With the default
+3 minutes this needs an outage over 3 minutes.
 
 ## Security
 
@@ -896,6 +946,10 @@ Open points, none blocking:
   restarts the agent, waits for the join); there is no rolling update command.
 - Machines without systemd run the agent detached; it does not survive a reboot there.
 - The client's inbound port (see above).
+- Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
+  (round 6: the sandbox cannot partition one machine from another).
+- No NEXT run yet on a fleet with the laptop as a native agent next to other machines (round 2 ran one with the
+  laptop agent and sandbox containers; rounds 5 and 6 did not get to it).
 - The Fleet page is read-only: no drain buttons, and it shows shards only for this machine's own runs.
 - An existing fleet.json without `siloPort`/`gatewayPort` (written by hand, or by `fleet init` before round 5) moves to
   11311/30311 when its agent is updated; open those ports, or write the old ones into the file.
@@ -910,7 +964,8 @@ Nothing here blocks it:
 - **Packaging.** The agent is `flock agent` in an image like `sandbox/fleet/node/Dockerfile`. A StatefulSet would
   give agents stable names (`FLOCK_AGENT`/`--name`) and a volume for the flock home (mirrors, worktrees, NuGet
   cache). Advertise the pod IP (`--advertise $(POD_IP)`) and expose silo and gateway ports in-cluster.
-- **Docker.** Agents need a Docker daemon for Testcontainers and the warm environment. Options: a
+- **Docker.** Agents need a Docker daemon for Testcontainers and the warm environment. Agents sharing one daemon
+  need one PID namespace (`hostPID`), or Aspire's DCP deletes the other agents' session networks (round 6). Options: a
   Docker-in-Docker sidecar (privileged), the node's socket (as the sandbox does), or Testcontainers' Kubernetes
   alternatives. This is the real work.
 - **Code transfer.** The client must be reachable from pods (an Ingress or a port-forward to 7480), or the
