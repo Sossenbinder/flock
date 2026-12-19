@@ -154,23 +154,36 @@ public sealed class RunGrain(
 {
     private readonly RunGrainOptions _options = options.Value;
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>The last event sequence number known to be in storage: clients only ever see persisted events.</summary>
+    private long _persistedSeq;
+
     private RunQueue Queue => new(store.State);
 
     public override async Task OnActivateAsync(CancellationToken ct)
     {
-        // After a reactivation (the previous silo died) give every agent a full lease period to renew.
-        var now = DateTimeOffset.UtcNow;
-        foreach (var (id, l) in store.State.Leases.ToList())
-            store.State.Leases[id] = l with { RenewedAt = now };
-        store.State.ClientSeenAt = now;
+        _persistedSeq = store.State.NextSeq;
+        GraceLeases();
+        store.State.ClientSeenAt = DateTimeOffset.UtcNow;
         this.RegisterGrainTimer(TickAsync, _options.TickPeriod, _options.TickPeriod);
         if (store.State.Spec is not null && !store.State.Collected)
         {
             logger.LogInformation("run {RunId}: coordinator active on {Silo} with {Pending} queued and {Running} running",
                 this.GetPrimaryKeyString(), silo.Name, store.State.Pending.Count, store.State.Leases.Count);
-            Queue.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "reactivated with its saved state" });
-            await SaveAsync();
+            await MutateAsync(q =>
+            {
+                q.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "reactivated with its saved state" });
+                return true;
+            });
         }
+    }
+
+    /// <summary>After loading state (a reactivation or a reload), give every agent a full lease period to renew.</summary>
+    private void GraceLeases()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (id, l) in store.State.Leases.ToList())
+            store.State.Leases[id] = l with { RenewedAt = now };
     }
 
     public async Task Start(RunSpec spec)
@@ -187,62 +200,43 @@ public sealed class RunGrain(
 
     public Task<RunSpec?> GetSpec() => Task.FromResult(store.State.Spec);
 
-    public async Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol)
-    {
-        if (!Queue.Started)
-            return new JoinResult(false, "unknown run");
-        var r = Queue.Join(machine, silo, slots, version, protocol);
-        await SaveAsync();
-        return r;
-    }
+    public Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol) =>
+        !Queue.Started
+            ? Task.FromResult(new JoinResult(false, "unknown run"))
+            : MutateAsync(q => q.Join(machine, silo, slots, version, protocol));
 
-    public async Task Prepared(string machine, string silo)
+    public Task Prepared(string machine, string silo) => MutateAsync(q =>
     {
-        Queue.Prepared(machine, silo);
-        await SaveAsync();
-    }
+        q.Prepared(machine, silo);
+        return true;
+    });
 
-    public async Task PrepareFailed(string machine, string silo, string error)
+    public Task PrepareFailed(string machine, string silo, string error) => MutateAsync(q =>
     {
-        Queue.PrepareFailed(machine, silo, error);
-        await SaveAsync();
-    }
+        q.PrepareFailed(machine, silo, error);
+        return true;
+    });
 
-    public async Task AppendEvents(string[] events)
+    public Task AppendEvents(string[] events) => MutateAsync(q =>
     {
         foreach (var e in events)
-            Queue.AppendRaw(e);
-        await SaveAsync();
-    }
+            q.AppendRaw(e);
+        return true;
+    });
 
-    public async Task<TakeResult> Take(string machine, string silo, int slot)
-    {
-        if (!Queue.Started)
-            return new TakeResult(null, true);
-        var r = Queue.Take(machine, silo, slot);
-        if (r.Lease is not null)
-            await SaveAsync();
-        return r;
-    }
+    public Task<TakeResult> Take(string machine, string silo, int slot) =>
+        !Queue.Started ? Task.FromResult(new TakeResult(null, true)) : MutateAsync(q => q.Take(machine, silo, slot), r => r.Lease is not null);
 
-    // Not persisted: after a reactivation every lease gets a fresh renewal time anyway.
+    // Not persisted: after a reactivation or reload every lease gets a fresh renewal time anyway.
     public Task<bool> Renew(string leaseId) => Task.FromResult(Queue.Renew(leaseId));
 
-    public async Task<bool> Complete(string leaseId, AttemptReport report)
-    {
-        var ok = Queue.Complete(leaseId, report);
-        if (ok)
-            await SaveAsync();
-        return ok;
-    }
+    public Task<bool> Complete(string leaseId, AttemptReport report) => MutateAsync(q => q.Complete(leaseId, report), ok => ok);
 
-    public async Task Cancel(string reason)
+    public Task Cancel(string reason) => !Queue.Started ? Task.CompletedTask : MutateAsync(q =>
     {
-        if (!Queue.Started)
-            return;
-        Queue.Cancel(reason);
-        await SaveAsync();
-    }
+        q.Cancel(reason);
+        return true;
+    });
 
     public async Task<EventPage> GetEvents(long since, TimeSpan wait)
     {
@@ -254,57 +248,99 @@ public sealed class RunGrain(
             var changed = _changed.Task;
             await Task.WhenAny(changed, Task.Delay(wait));
         }
-        return Queue.EventsSince(since);
+        return Queue.EventsSince(since, upTo: _persistedSeq);
     }
 
     public async Task<RunOutcome> Collect()
     {
-        var outcome = Queue.Outcome();
-        if (Queue.Done && !store.State.Collected)
+        var collectNow = await MutateAsync(q =>
         {
-            store.State.Collected = true;
-            await SaveAsync();
+            if (!q.Done || q.State.Collected)
+                return false;
+            q.State.Collected = true;
+            return true;
+        }, changed => changed);
+        if (collectNow)
             await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).UnregisterRun(this.GetPrimaryKeyString());
-        }
-        return outcome;
+        return Queue.Outcome();
     }
 
     private async Task TickAsync(CancellationToken ct)
     {
         if (!Queue.Started || store.State.Collected)
             return;
-        var before = store.State.NextSeq;
         var members = membership.CurrentSnapshot.Members;
-        var dead = store.State.Leases.Values.Select(l => l.Silo)
-            .Concat(store.State.Machines.Values.Where(m => MachineStates.InRun(m.State)).Select(m => m.Silo))
-            .Distinct(StringComparer.Ordinal)
-            .Where(s => members.Values.Any(m => m.Status == SiloStatus.Dead && m.SiloAddress.ToParsableString() == s))
-            .ToList();
-        var lost = Queue.SilosDead(dead);
-        if (lost > 0)
-            logger.LogWarning("run {RunId}: {Count} attempt(s) of dead silo(s) {Silos} went back to the queue",
-                this.GetPrimaryKeyString(), lost, string.Join(", ", dead));
-        Queue.ExpireLeases(_options.LeaseTimeout);
-
+        var deadSilos = members.Values.Where(m => m.Status == SiloStatus.Dead).Select(m => m.SiloAddress.ToParsableString())
+            .ToHashSet(StringComparer.Ordinal);
         var now = DateTimeOffset.UtcNow;
-        if (!store.State.Cancelled && now - store.State.ClientSeenAt > _options.ClientTimeout)
-            Queue.Cancel($"the client has not been seen for {_options.ClientTimeout.TotalSeconds:0} s");
-
-        if (store.State.NextSeq != before)
-            await SaveAsync();
-
-        // Nobody will collect a run whose client is gone.
-        if (Queue.Done && store.State.Cancelled && now - store.State.ClientSeenAt > _options.ClientTimeout && !store.State.Collected)
+        var unregister = await MutateAsync(q =>
         {
-            store.State.Collected = true;
-            await SaveAsync();
+            var before = q.State.NextSeq;
+            var dead = q.State.Leases.Values.Select(l => l.Silo)
+                .Concat(q.State.Machines.Values.Where(m => MachineStates.InRun(m.State)).Select(m => m.Silo))
+                .Where(deadSilos.Contains)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            var lost = q.SilosDead(dead);
+            if (lost > 0)
+                logger.LogWarning("run {RunId}: {Count} attempt(s) of dead silo(s) {Silos} went back to the queue",
+                    this.GetPrimaryKeyString(), lost, string.Join(", ", dead));
+            q.ExpireLeases(_options.LeaseTimeout);
+            if (!q.State.Cancelled && now - q.State.ClientSeenAt > _options.ClientTimeout)
+                q.Cancel($"the client has not been seen for {_options.ClientTimeout.TotalSeconds:0} s");
+            // Nobody will collect a run whose client is gone.
+            var abandon = q.Done && q.State.Cancelled && now - q.State.ClientSeenAt > _options.ClientTimeout && !q.State.Collected;
+            if (abandon)
+                q.State.Collected = true;
+            return (Changed: q.State.NextSeq != before || abandon, Abandon: abandon);
+        }, r => r.Changed);
+        if (unregister.Abandon)
             await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).UnregisterRun(this.GetPrimaryKeyString());
+    }
+
+    /// <summary>
+    /// Applies <paramref name="op"/> to the state and saves it (when <paramref name="save"/> says so). If another
+    /// activation of this run wrote in between, the write fails on its ETag: a silo that was paused and declared dead
+    /// can still process the calls queued for it before it learns that it is dead, while the run already lives on
+    /// elsewhere. Then the stored state wins: reload it and apply the operation again, so it lands exactly once.
+    /// </summary>
+    private async Task<T> MutateAsync<T>(Func<RunQueue, T> op, Func<T, bool>? save = null)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var clientSeen = store.State.ClientSeenAt;
+            var result = op(Queue);
+            if (save is not null && !save(result))
+                return result;
+            try
+            {
+                await SaveAsync();
+                return result;
+            }
+            catch (Exception ex) when (attempt < 5 && IsConflict(ex))
+            {
+                logger.LogWarning("run {RunId}: another activation wrote the run state; reloading it (attempt {Attempt})",
+                    this.GetPrimaryKeyString(), attempt);
+                await store.ReadStateAsync();
+                _persistedSeq = store.State.NextSeq;
+                GraceLeases();
+                store.State.ClientSeenAt = clientSeen > store.State.ClientSeenAt ? clientSeen : store.State.ClientSeenAt;
+            }
         }
+    }
+
+    private static bool IsConflict(Exception ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+            if (e is Orleans.Storage.InconsistentStateException)
+                return true;
+        return false;
     }
 
     private async Task SaveAsync()
     {
         await store.WriteStateAsync();
+        _persistedSeq = store.State.NextSeq;
         var old = _changed;
         _changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         old.TrySetResult();

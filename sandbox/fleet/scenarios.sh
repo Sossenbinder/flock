@@ -34,6 +34,8 @@ mark() { marks+=(--mark "$1=$(now)"); say "action: $1"; }
 
 start_run() { # plan [repo]
   marks=()
+  # One run at a time: a client left over from an interrupted scenario would share the agents.
+  docker exec flock-fleet-client pkill -f "Flock.dll test" >/dev/null 2>&1 || true
   : > "$log.client"
   FLOCK_REPO="${2:-sample}" "$F" fl test --plan "$1" --fleet >> "$log.client" 2>&1 &
   run_pid=$!

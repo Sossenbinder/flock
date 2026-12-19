@@ -18,26 +18,35 @@ namespace Flock.Fleet.Tests;
 /// </summary>
 public sealed class SharedStorage(Serializer serializer) : IGrainStorage
 {
-    private static readonly ConcurrentDictionary<string, byte[]> Store = new();
+    private static readonly ConcurrentDictionary<string, (byte[] Data, int ETag)> Store = new();
 
     private static string Key(string state, GrainId id) => $"{state}/{id}";
 
     public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
     {
-        if (Store.TryGetValue(Key(stateName, grainId), out var bytes))
+        if (Store.TryGetValue(Key(stateName, grainId), out var stored))
         {
-            grainState.State = serializer.Deserialize<T>(bytes);
+            grainState.State = serializer.Deserialize<T>(stored.Data);
             grainState.RecordExists = true;
-            grainState.ETag = "1";
+            grainState.ETag = stored.ETag.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         return Task.CompletedTask;
     }
 
     public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
     {
-        Store[Key(stateName, grainId)] = serializer.SerializeToArray(grainState.State);
-        grainState.RecordExists = true;
-        grainState.ETag = "1";
+        var key = Key(stateName, grainId);
+        lock (Store)
+        {
+            // ETag check, as the Redis provider does it.
+            var current = Store.TryGetValue(key, out var stored) ? stored.ETag.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+            if (current != grainState.ETag)
+                throw new InconsistentStateException($"ETag conflict: stored {current}, grain has {grainState.ETag}");
+            var next = (stored.Data is null ? 0 : stored.ETag) + 1;
+            Store[key] = (serializer.SerializeToArray(grainState.State), next);
+            grainState.RecordExists = true;
+            grainState.ETag = next.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         return Task.CompletedTask;
     }
 
@@ -45,7 +54,19 @@ public sealed class SharedStorage(Serializer serializer) : IGrainStorage
     {
         Store.TryRemove(Key(stateName, grainId), out _);
         grainState.RecordExists = false;
+        grainState.ETag = null;
         return Task.CompletedTask;
+    }
+
+    /// <summary>Plays another activation of the grain: changes the stored state behind the active one's back.</summary>
+    public static void WriteBehind<T>(Serializer serializer, string stateName, string grainKeySuffix, Func<T, T> change)
+    {
+        lock (Store)
+        {
+            var key = Store.Keys.Single(k => k.StartsWith(stateName + "/", StringComparison.Ordinal) && k.EndsWith(grainKeySuffix, StringComparison.Ordinal));
+            var stored = Store[key];
+            Store[key] = (serializer.SerializeToArray(change(serializer.Deserialize<T>(stored.Data)!)), stored.ETag + 1);
+        }
     }
 }
 
@@ -225,6 +246,32 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.Contains(EventTypes.CoordinatorActivated, reactivated.Json);
         Assert.True(await run.Renew(lease.LeaseId));
         Assert.True(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+    }
+
+    [Fact]
+    public async Task A_write_by_another_activation_is_reloaded_and_the_operation_applied_once()
+    {
+        var runId = NewRunId();
+        var run = Grains.GetGrain<IRunGrain>(runId);
+        await run.Start(Spec(runId, PlanJson(("a", 1), ("b", 2))));
+        await run.Join("m1", "s1", 1, "test", FleetProtocol.Version);
+        await run.Prepared("m1", "s1");
+        var lease = (await run.Take("m1", "s1", 0)).Lease!;
+
+        // A zombie activation (a paused silo coming back) records an event the live activation has not seen.
+        var serializer = fixture.Cluster.Client.ServiceProvider.GetRequiredService<Serializer>();
+        SharedStorage.WriteBehind<RunState>(serializer, "run", runId, state =>
+        {
+            new RunQueue(state).Raw(new RunEvent { Type = "zombieWasHere" });
+            return state;
+        });
+
+        Assert.True(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+        var events = await DrainEvents(run);
+        Assert.Single(events, e => e.Json?.Contains("zombieWasHere") == true);
+        Assert.Single(events, e => e.Kind == FleetEventKind.Finished);
+        Assert.False(await run.Complete(lease.LeaseId, new AttemptReport(Outcomes.Passed, 1, 0, null, null, null)));
+        Assert.Equal("a", (await run.Take("m1", "s1", 0)).Lease!.Shard.Id);
     }
 
     [Fact]

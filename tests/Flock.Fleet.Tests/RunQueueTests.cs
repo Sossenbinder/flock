@@ -273,4 +273,17 @@ public sealed class RunQueueTests
         Assert.True(rest.Done);
         Assert.Empty(q.EventsSince(rest.Events[^1].Seq).Events);
     }
+
+    [Fact]
+    public void Events_beyond_the_persisted_watermark_are_not_shown_and_the_run_is_not_done_before_they_are()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        var persisted = q.State.NextSeq;
+        q.Complete(Take(q, "m1", "s1").LeaseId, Passed);
+        var page = q.EventsSince(0, upTo: persisted);
+        Assert.Equal(persisted, page.Events[^1].Seq);
+        Assert.False(page.Done);
+        Assert.True(q.EventsSince(0, upTo: q.State.NextSeq).Done);
+    }
 }

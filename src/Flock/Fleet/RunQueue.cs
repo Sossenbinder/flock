@@ -312,11 +312,14 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
 
     private void Emit(FleetEvent e) => state.Events.Add(e with { Seq = ++state.NextSeq });
 
-    public EventPage EventsSince(long seq, int max = 500)
+    /// <param name="upTo">Only events up to this sequence number (the ones already persisted); null: all.</param>
+    public EventPage EventsSince(long seq, int max = 500, long? upTo = null)
     {
         // Seq is 1-based and dense, so the page starts at index seq.
-        var start = (int)Math.Clamp(seq, 0, state.Events.Count);
-        var page = state.Events.Skip(start).Take(max).ToArray();
-        return new EventPage(page, Done && start + page.Length >= state.Events.Count, state.Pending.Count, state.Leases.Count, MachinesInRun);
+        var visible = (int)Math.Min(state.Events.Count, upTo ?? long.MaxValue);
+        var start = (int)Math.Clamp(seq, 0, visible);
+        var page = state.Events.Skip(start).Take(Math.Min(max, visible - start)).ToArray();
+        return new EventPage(page, Done && visible == state.Events.Count && start + page.Length >= visible,
+            state.Pending.Count, state.Leases.Count, MachinesInRun);
     }
 }
