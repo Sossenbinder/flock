@@ -1,14 +1,58 @@
 # flock fleet mode: Orleans
 
 Status: a working prototype on branch `fleet-orleans`, proven on a simulated cluster (`sandbox/fleet/`), not yet tried on
-the real laptop and desktop. SSH mode (`hosts.json`) is unchanged and remains the default.
+the real laptop and desktop. SSH mode (`hosts.json`) is unchanged; `flock test` picks the fleet only when an agent is
+online.
 
 The upfront plan, Fable's review of it, and which review points were adopted or rejected (and why) are in
 [fleet-plan.md](fleet-plan.md).
 
 ## Summary
 
-Round 6 (latest, 1 hour):
+Round 7 (latest, 4 hours): **`flock test`, with nothing else, in a .NET repository.**
+- It plans by itself (no plan file, no `--shard-project`). It finds the test projects and splits long ones by test
+  class from earlier runs' timings, with a remainder shard so new classes still run. A repository keeps its defaults in
+  a checked-in `.flock.json`.
+  On NEXT in the sandbox, `flock test` and a `.flock.json` of nine lines gave **5,862 passed, 0 failed**, the same
+  count as NEXT's own planner. The next run split Cloud.Tests into 6 shards from the first run's timings (5,862 passed again; shards 191 to 245 s, one 440 s).
+- It picks the mode by itself: the fleet when an agent is online, else hosts.json's SSH hosts, else this machine. The
+  first line says which and why.
+- Agents follow the client's build. After `./install.sh`, the next `flock test` updates every agent on another build
+  or protocol: in parallel, 6 to 8 s, then the run. `flock fleet update` does the same on demand and skips machines
+  already current.
+- `./install.sh` replaces the versioned pack and install commands and the PATH fix. `fleet init` finds the laptop's
+  address itself. `add-machine --repo` installs what a repository's tests need and names the required tools a machine
+  lacks. Each machine's root steps also come as one `ssh -t` line.
+- A failed run writes `rerun.json` with only the failed tests and prints the command for it. After 60 s of silence
+  the terminal says where the run stands. A second concurrent run from the same laptop takes the next client port.
+- The first run, from bare machines to the last result, is now 8 commands and one file, down from about 19 commands, a
+  plan file and the laptop's IP address (counted for two machines, below). A daily run is one command
+  (`flock test`), down from two, and a flock update is two (`./install.sh`, `flock test`), down from three plus one
+  per machine. Timed in the sandbox from deleting the machines to the last result (`scenarios.sh firstrun`):
+  124 s on the final head, with every run passing (earlier runs 148 to 183 s). The time per step did not change; the gain is in commands and in what the owner has to
+  know.
+- Fable ranked the friction; the table below says what happened to each item. Fable's review of the round's code
+  found 12 problems, a second pass 10 more; 21 are fixed (with tests where there is logic), 1 is left as a nit (see
+  "Review of round 7"). The sandbox runs found 3 mistakes of mine, all fixed.
+
+| # | Friction (Fable's ranking, by cost to the owner) | Done |
+| --- | --- | --- |
+| 1 | The plan file is mandatory and comes from NEXT's own script | **Removed.** flock plans by itself; `.flock.json` holds the repository's defaults; `flock plan` shows the plan |
+| 2 | Timings never flow back to the planner | **Removed.** `.flock/timings.json` is updated after every run and drives the next plan |
+| 3 | `--fleet` must be typed | **Removed.** flock picks the mode from what answers; `--fleet/--ssh/--local` force one |
+| 4 | Updating agents means retyping add-machine per machine | **Removed.** `machines.json` registry; `flock test` updates stale agents; `flock fleet update` |
+| 5 | A different build within one protocol goes unnoticed | **Removed.** Agents report a build hash; stale ones are updated; the Fleet page marks them |
+| 6 | Install needs a version stamp and a PATH fix | **Removed.** `./install.sh` |
+| 7 | Root steps are printed, never run | **Shrunk.** One `ssh -t` line per machine; still the owner's to run (decision 28) |
+| 8 | Missing tools show up only at run time | **Shrunk.** `add-machine --repo` names the required tools a machine lacks |
+| 9 | Client port 7480 is fixed (a second concurrent run fails) | **Removed.** A run whose port is taken uses the next of 7480 to 7483; the firewall step opens all four |
+| 10 | No client off the LAN (relay) | Not done (L); see "The client's inbound port" |
+| 11 | No progress in the terminal; the summary does not say what next | **Removed.** After 60 s without a line: "progress: 3 of 10 shards done, 2 running (Cloud.Tests-4 on server, …)"; a failed run prints the rerun command |
+| 12 | `flock doctor` covers SSH hosts only | Not done as a separate command: `flock fleet update --force` re-checks every machine and prints its fixes |
+| 13 | add-machine flags (`--plan` inside the checkout, `--san` repeating the host) | **Shrunk.** `--repo <checkout>`; `--san` is not needed when the SSH host is the address |
+| - | `fleet init --advertise` needs the laptop's IP | **Removed.** Found from the route to the store |
+
+Round 6 (1 hour):
 - The Aspire.Hosting.Testing retries have a proven cause, the sandbox's: Aspire's DCP deletes session networks whose
   creator PID it cannot see, and the simulated machines had separate PID namespaces on one Docker daemon. Reproduced
   without flock, read in DCP's logs, fixed with `--pid host` (see "Aspire.Hosting.Testing on the fleet").
@@ -270,6 +314,44 @@ Each decision with its reason. "Verified" means checked in this session against 
 22. **Fleet protocol 3.** Run and fleet grains now carry a placement filter that reads silo metadata; a round-2 silo has
     neither, and how Orleans places such grains across mixed silos was not verified. A protocol bump puts old and new
     agents in separate clusters, and the diagnostics name the old ones.
+23. **flock plans by itself; a repository keeps its defaults in a checked-in `.flock.json`** (round 7). Fable's ranking
+    suggested a `planCommand` hook that runs the repository's own planner. Rejected: every repository would then need a
+    planner, and NEXT's needs a restored, Release-built solution to list its tests. flock's planner needs neither. It
+    finds test projects by evaluating `IsTestProject` (cached per project-file change), splits by test class from the
+    TRX timings flock already collects, and covers new classes with a remainder shard. Nothing NEXT-specific is in
+    flock; NEXT's base filter, runsettings, AppHost and required tools are four lines of its `.flock.json`.
+24. **Shards split by class with `FullyQualifiedName~Ns.Class.`, plus one `!~` remainder shard** (round 7), not
+    method lists. Method lists need test discovery on the client (a build). They also miss tests added after the
+    timings were taken. Each class filter carries the trailing dot, and classes whose names contain one another are
+    kept in one shard (compared without case, as VSTest's `~` does). So the listed shards and the remainder partition
+    a project exactly. Proven on the sample (a class added later ran in the remainder shard) and on NEXT (below).
+25. **Shard size from a fitted wall-time model, not class sums** (round 7). xUnit runs a project's classes in parallel,
+    so NEXT's Cloud.Tests sums 6,196 s of class time but runs in about 430 s. Each run records, per shard, its wall
+    time against the class time it held. The plan fits start-up plus rate to those samples (least squares, falling back
+    to a plain ratio). It splits a project into `ceil(rate x class time / max(shardSeconds - start-up, start-up))` shards
+    (default 240 s). Start-up counts inside the target, and a shard always gets at least as much work as start-up.
+    The count uses the work alone, so it does not creep upward run after run. For NEXT's Cloud.Tests (49 s start-up,
+    about 1,130 s of work, fitted from run 1 below) that is 6 shards, what round 5 chose by hand. The first default,
+    120 s, gave 10. Only runs of flock's own
+    plans replace the samples; a `--plan` run or a rerun only merges classes in.
+26. **`flock test` picks the mode from what answers, not from a flag** (round 7). `flock test` reads the store's membership (one Redis round
+    trip, up to 20 s when the store is down). It takes the fleet when an agent of its protocol is live, else
+    hosts.json, else this machine. The first line names the choice and why the fleet was passed over. A silo killed
+    without leaving still counts as live for up to 2 minutes (its last heartbeat). In that window `flock test` picks
+    the fleet and then waits `--agent-wait` for it, as before. `--fleet`, `--ssh` and `--local` force a mode.
+27. **The client updates agents to its build. Agents never pull an update themselves** (round 7).
+    The machine holding the CA already has the SSH access and the code to set a machine up (`add-machine`). It now
+    records each machine in `machines.json` and repeats `add-machine` for agents that report another build (a hash of
+    `Flock.dll`, new in `MachineStatus`) or another protocol, in parallel, before the run. Agent-side pulling would
+    need a distribution channel and a trust decision about code that arrives that way; this needs neither. An agent
+    busy with a run (another client's, on another build) is left alone, so two clients on different builds never
+    restart each other's agents.
+28. **The root steps are still printed, not run** (round 7), but also as one `ssh -t <machine> '<step> && <step>'`
+    line per machine, so sudo asks once. Running sudo from flock would need a password in flock's hands or a TTY in the
+    middle of a parallel setup.
+29. **Four client ports, 7480 to 7483, tried in order** (round 7), not a random free port. Agents behind the laptop's
+    firewall can only reach ports the owner opened. A fixed, small range can be opened once, and covers the several
+    agents (Orca workers) that may run `flock test` on one laptop at the same time. `--client-port` still pins one.
 
 ## Scenario results
 
@@ -511,7 +593,8 @@ user's home is therefore a host directory mounted at the same path. On a real se
 
 Agents fetch the snapshot from the machine that runs `flock test` and send their TRX files back to it, on port 7480
 (TLS, client certificates required). So that machine needs the port open while a run is in flight; `add-machine` and
-`init` print the firewall command for it. `flock test --fleet --advertise <address> --client-port <port>` chooses
+`init` print the firewall command for it. Since round 7 a run whose port is taken tries the next three (7481 to
+7483), so up to four runs from one machine go at once, and the firewall command opens all four. `flock test --fleet --advertise <address> --client-port <port>` chooses
 both per run without editing `fleet.json` (tested: served on 7481, agents fetched from it, 16 tests passed). That
 covers, for example, another free port or an SSH tunnel whose far end the agents can reach.
 
@@ -889,7 +972,7 @@ What protects what, and what does not.
     the grains or the queue rules.
   - Orleans itself must match: 10.4.x on all machines, which one flock build guarantees.
   - .NET SDKs per machine are as in SSH mode (`flock hosts setup`).
-- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Client: 7480 while a run is in flight. Redis: 6390.
+- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Client: 7480 (to 7483 for concurrent runs) while a run is in flight. Redis: 6390.
   - Every machine must reach every agent's silo port, the client must reach some gateway, the agents must reach the
     client's 7480, and everyone must reach Redis.
   - Firewalls need those ports open on the LAN. On Linux with firewalld or ufw, opening a port needs root once
@@ -921,53 +1004,56 @@ What protects what, and what does not.
 ## What's left before the real laptop and desktop
 
 The exact steps, all from the laptop (it keeps the CA and runs `flock test`). `<server>` is the always-on machine that
-gets Redis; it can be one of the agents too.
+gets Redis; it can be one of the agents too. `~/NEXT` stands for the laptop's NEXT checkout.
 
-1. Install this branch's flock on the laptop, with a version of its own (the same version again is "already
-   installed" and keeps the old build):
-   `V=0.1.0-dev.$(date +%Y%m%d%H%M%S); dotnet pack src/Flock -c Release -p:Version=$V && dotnet tool update --global --add-source artifacts/nupkg --version $V --allow-downgrade Flock.Cli`.
-   Then `command -v flock` must print `~/.dotnet/tools/flock`, not `/usr/bin/flock` (util-linux; on this laptop
-   `/usr/bin` comes first). In fish: `fish_add_path -m ~/.dotnet/tools`.
-   SSH keys to the desktop and the server must work without prompts, as for SSH mode. The laptop's round-2 agent
-   speaks fleet protocol 2: stop it (`systemctl --user stop flock-agent`) or, to keep one there, run
-   `flock fleet install-agent --start` again after step 2.
-2. The CA, the laptop's own certificate and `fleet.json`, and Redis on the server:
-   `flock fleet init --advertise 192.168.178.91 --store-ssh stefan@<server>`.
-3. Each machine:
-   - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --san 192.168.178.71 --plan <NEXT plan>`;
-   - `flock fleet add-machine server --ssh stefan@<server> --slots 2 --plan <NEXT plan>`;
-   - `--plan` also installs the SDK and runtimes that plan's repository needs (NEXT: .NET 11) into `~/.dotnet`; the
-     plan file must lie inside the repository's checkout (flock reads its global.json and test projects);
-   - optionally the laptop itself: `flock fleet install-agent --start`.
-4. Run the root commands they print, once per machine (`add-machine` prints them before it waits for the join):
-   - on a bare Ubuntu, ICU (`sudo apt-get install -y libicu-dev`): .NET does not start without it, and add-machine
-     stops there and prints it; run add-machine again afterwards;
-   - `sudo loginctl enable-linger stefan`, best before `add-machine` (without it the user's services, the agent
-     among them, stop once nobody is logged in there; `add-machine` warns);
-   - open 11311/30311 on each agent, 6390 on the server, and 7480 on the laptop (firewalld or ufw, whichever is
-     active);
-   - docker group membership where Docker is not usable yet.
-5. `flock fleet status` lists every machine online (or `flock ui`, Fleet); then, in the repository a plan is for,
-   `flock test --plan <plan> --fleet`. `samples/plan.json` is a NEXT plan: run it from a NEXT checkout, and compare
-   with SSH mode on the same commit.
-   - For NEXT, every agent needs the .NET 11 SDK (`add-machine --plan`), and the machines for Cloud.Tests need
-     ffmpeg, Playwright's Chromium with its libraries (root: `apt-get install ffmpeg` and the libraries Playwright
-     lists, or `playwright install --with-deps chromium`), and 8 to 12 GB per Cloud.Tests shard. Declare the tools in
-     the plan (`requires`) so machines without them are skipped, and name the exact browser build NEXT's Playwright
-     wants (`~/.cache/ms-playwright/chromium_headless_shell-1248`): a `-*` glob also matches another build, which
-     then fails the video tests.
-   - Generate the plan with class timings and `--shard-project Cloud.Tests=N`.
-6. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
-   it never holds the run's coordinator.
+1. In this branch's checkout: `./install.sh`, then open a new shell (it builds, installs the tool with a version of its
+   own, and puts `~/.dotnet/tools` before util-linux's `flock` in fish). SSH keys to the desktop and the server must
+   work without prompts, as for SSH mode. The laptop's round-2 agent speaks fleet protocol 2: stop it
+   (`systemctl --user stop flock-agent`), or run `flock fleet install-agent --start` again after step 2 to keep one.
+2. `flock fleet init --store-ssh stefan@<server>`: the CA, the laptop's certificate and `fleet.json` (its address is
+   found from the route to the server; `--advertise` overrides it), and Redis on the server.
+3. In NEXT, add this `.flock.json` (NEXT's own defaults; committing it is your call):
+   ```json
+   {
+     "repoName": "NEXT",
+     "runsettings": "src/tests.runsettings",
+     "filter": "Category!=FlakyIntegrationTest",
+     "environment": { "appHost": "src/tests/Leagues.Tests.AppHost/Leagues.Tests.AppHost.csproj" },
+     "projects": {
+       "Cloud.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"] }
+     }
+   }
+   ```
+   Name the exact browser build NEXT's Playwright wants: a `-*` glob also matches another build, which then fails the
+   video tests.
+4. Each machine (`--repo` installs the SDK and runtimes NEXT needs, .NET 11, and names the tools it lacks):
+   - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --repo ~/NEXT`;
+   - `flock fleet add-machine server --ssh stefan@<server> --slots 2 --repo ~/NEXT`.
+5. Paste the `ssh -t …` line each add-machine prints (sudo asks once per machine), and the laptop's own line (port
+   7480 to 7483). What it can contain: ICU on a bare Ubuntu (add-machine stops there; run it again afterwards), linger, the
+   firewall ports (11311/30311 on agents, 6390 on the server), docker group membership. For machines that should run
+   Cloud.Tests, also ffmpeg and Playwright's Chromium with its libraries (`apt-get install ffmpeg` and
+   `playwright install --with-deps chromium`, or the libraries Playwright lists); those machines need 8 to 12 GB per
+   Cloud.Tests shard. A machine without them never gets a Cloud.Tests shard.
+6. In `~/NEXT`: `flock test`. The first line says "mode: fleet (desktop, server online)". Cloud.Tests is split by
+   class from the first run when the checkout has runs from earlier flock versions (their TRX files give the timings);
+   otherwise the first run takes it whole and the second splits it. `flock plan` shows what a run would do.
+7. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
+   it never holds the run's coordinator. If it was off while flock was updated, the first `flock test` after it boots
+   updates it.
+
+After a change to flock: `./install.sh`, then `flock test` (it updates the agents first).
 
 Rehearsal: round 4 ran step 1 literally (two fixes); round 5 ran all of it from bare machines (above, and
-`scenarios.sh bare` repeats it). What the sandbox cannot show: real separate machines (it shares one network and one
+`scenarios.sh bare` repeats it); round 7's flow is `scenarios.sh firstrun` (see "Round 7: flock test with nothing
+else"), and `install.sh` was run twice with a fresh HOME (the first run fixed PATH, the second found the tool first). What the sandbox cannot show: real separate machines (it shares one network and one
 Docker daemon), systemd user units and linger (no systemd in the containers), firewalls, and the desktop booting and
 shutting down during a run.
 
 Open points, none blocking:
-- Updating flock on every machine is running `add-machine` again (6 s per machine in round 5: copies the new build,
-  restarts the agent, waits for the join); there is no rolling update command.
+- An update restarts an agent; one busy with a run is skipped until it is idle, so after `./install.sh` a machine
+  stays on its old build while it is in another client's run (its own protocol still decides whether it can take part).
+- In a repository without earlier flock runs, the first `flock test` runs each project as one shard (no timings yet).
 - Machines without systemd run the agent detached; it does not survive a reboot there.
 - The client's inbound port (see above).
 - Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
@@ -977,6 +1063,105 @@ Open points, none blocking:
 - The Fleet page is read-only: no drain buttons, and it shows shards only for this machine's own runs.
 - An existing fleet.json without `siloPort`/`gatewayPort` (written by hand, or by `fleet init` before round 5) moves to
   11311/30311 when its agent is updated; open those ports, or write the old ones into the file.
+
+## Round 7: flock test with nothing else
+
+Measured from bare machines, the same sandbox as round 5 (two Ubuntu machines without .NET or ICU, a fresh laptop
+HOME).
+
+| | Before (round 6 docs) | After (round 7) |
+| --- | --- | --- |
+| Install | pack with a timestamped version, `dotnet tool update` with 4 flags, fix PATH by hand, check `command -v flock` | `./install.sh` |
+| Fleet | `init --advertise <laptop IP> --store-ssh …`, then per machine `add-machine` with up to 6 flags including `--san` and `--plan <plan file>` | `init --store-ssh …`, then per machine `add-machine … --repo <checkout>` |
+| Root | SSH to each machine and type the printed commands | paste one `ssh -t` line per machine |
+| Plan | run NEXT's `test-projects.py --plan-only --environment … --shard-project Cloud.Tests=N`, add `requires` by hand, again whenever tests change | one `.flock.json` in the repository, once |
+| First run | `flock test --plan <plan> --fleet` | `flock test` |
+| Count, 2 machines | 3 to install, 1 init, 2 for the plan, 2 add-machine, about 9 root commands typed on 3 machines, 1 run: about 19, a plan file, the laptop's IP | 1 install, 1 init, 2 add-machine, 3 pasted `ssh -t`/firewall lines, 1 run: 8, and one `.flock.json` |
+| Daily run | regenerate the plan, then `flock test --plan … --fleet` | `flock test` |
+| After a flock change | pack and install (3 commands), then `add-machine` again per machine | `./install.sh`, `flock test` |
+
+`scenarios.sh firstrun` (round 7's steps, from deleting the machines): init 5 s (address found: "advertise: 127.0.0.1
+(this machine's address toward 127.0.0.1)"); add-machine desktop without ICU stopped after 18 s and printed `ssh -t
+ssh://dev@127.0.0.1:2224 'sudo apt-get update && sudo apt-get install -y libicu-dev'`; after it, add-machine desktop 9 s
+and server 27 s; then `flock test` in the sample, "mode: fleet (desktop, server online)", 16 passed in 36 s. In total
+148 s. The runs caught three of my own mistakes:
+- The samples had no `.flock.json`, so aspire-env ran without its warm environment and failed. They have one now.
+- A root "step" that is only advice (`# e.g. sudo loginctl enable-linger dev`) went into the `ssh -t` line, where it
+  would have commented out the steps after it. Advice lines are left out now.
+- aspire-env then failed in three firstruns (183 s, 179 s), with "duplicate key value violates unique constraint
+  pg_database_datname_index". I first put that down to the sandbox: one AppHost per machine fails to start there,
+  because both share one host network. That part is real, and a shard on the machine without an environment fails
+  and is retried elsewhere. But the retry also failed. The sample's fixture made one database per shard, and flock's
+  own plan puts both test classes in one shard, so their fixtures raced on `CREATE DATABASE`. The sample now makes one
+  per fixture, and docs/warm-env.md says why. After that, aspire-env passed twice on the same machines (14 s and 7 s).
+  The last firstrun, on the final head: init 5 s, add-machine desktop stopped at ICU after 16 s, then desktop 7 s and
+  server 21 s, the sample 28 s (16 passed) and aspire-env 22 s (4 passed, 2 of them on retry because one machine's
+  environment does not start in the shared sandbox): 124 s in all.
+  A repository whose class fixtures assume one class per shard has the same problem: NEXT's fixtures are per process,
+  and both NEXT runs passed.
+
+`scenarios.sh update` (after `bare`): a new build on the laptop, then `flock test` with no flags:
+"updating desktop, server to this flock build (0.1.0-dev.20261220114408, d0c66287ac3d)", both updated in 6 s in
+parallel, 16 passed in 32 s. The next `flock test` updated nothing (29 s). `flock fleet update` then answered "online on
+this build already" for both in 2 s. The first version of it restarted both agents, 6 s each, and would have cost any
+running shards. Fixed before the commit.
+
+`scenarios.sh auto` (sandbox agents, the sample in a fresh repository with `"shardSeconds": 10`):
+- run 1, "mode: fleet (agent-1, agent-2 online)": one shard (no timings yet), 16 passed, 45 s;
+- run 2: 4 shards by class, 32 s;
+- run 3, with every agent stopped: "fleet: no agent online; the last one seen was agent-2 at 10:33; running on this
+  machine only", 6 shards on the client, 31 s.
+
+Locally, with no fleet.json and no hosts.json, a class added after the timings were taken
+(`AddedLaterTests`) ran in the remainder shard: 17 tests over 6 shards. A failed run's `rerun.json` ran exactly the 1
+failed test.
+
+**NEXT with flock's own plan.** The sandbox's NEXT clone (`next-plan-only` at `1e78a2921`, with round 1's
+uncommitted AppHost change) got a `.flock.json`: repoName `NEXTtrial`, NEXT's runsettings and base filter, the test
+AppHost, and Cloud.Tests' required ffmpeg and Chromium build. `flock test` ran with no flags on agent-1 alone (4 CPUs,
+12 GB, 2 slots, .NET 11, moved off port 11111). The laptop's load was about 50 from other sessions (a compiler server
+and ReSharper tools), so the times are not comparable with earlier rounds; the counts are the point.
+
+| Run | Plan | Result |
+| --- | --- | --- |
+| 1 | `flock plan` found NEXT's 5 test projects (the same 5 as `test-projects.py`, 9.7 s the first time, then cached). Cloud.Tests was split into 4 by `"shards": 4` and the class timings of earlier runs; the remainder shard's filter was 54 KB | **5,862 passed, 0 failed, 12 skipped, 779 s.** Cloud.Tests shards: 1,277 + 1,124 + 1,165 + 1,511 tests (the remainder), 241 to 393 s each. The run recorded per-shard samples: 49 s start-up, 0.276 s of wall time per class second |
+| 2 | No shard count given. From run 1's timings: Cloud.Tests in 6 (`flock plan` before the formula fix said 10, see decision 25) | **5,862 passed, 0 failed, 12 skipped, 898 s.** Cloud.Tests shards 191, 218, 229, 242, 245 and 440 s, 747 to 957 tests each. Slower than run 1 on this one 2-slot agent, because each extra shard pays start-up again; the split pays off with more slots. Progress lines appeared during the long shards |
+
+## Review of round 7 (Fable, on `023dc14..53369af`, code only, then on `023dc14..09dd628`)
+
+First pass, twelve findings; 11 fixed with tests in `f14ddf8`, 1 left:
+1. Test projects under non-ASCII paths were dropped (`git ls-tree` quotes them). Fixed: `-z`.
+2. The project cache stored answers that a restore can change. An unrestored project whose test SDK comes from a
+   props file evaluates to an empty `IsTestProject`. Fixed: an empty answer counts as "no" only when the project's
+   `project.assets.json` exists, and answers read from a file are never cached.
+3. `rerun.json` narrowed a shard to its failed tests even after the testhost crashed, which drops the tests that never
+   ran. Fixed: the same rule as a partial retry.
+4. Updating restarted agents busy with another client's run. Fixed: busy agents are skipped and named.
+5. An exception during an update could fail the run. Fixed: caught per machine.
+6. A registered repository that is gone blocked updates for good. Fixed: the update goes on without it.
+7. A rerun shrank class timings to the rerun tests' share. Fixed: merges never shrink a class.
+8. A shard that passed without a TRX (all its classes deleted) kept the class list from ever being replaced. Fixed.
+9. A partial run replaced the wall-time samples with a subset. Fixed: only complete runs replace them.
+10. Not fixed (nit): two test projects with the same file name share one timings entry. The plan is still correct,
+    thanks to the remainder shard, only less balanced.
+11. Class grouping compared with case, VSTest's `~` without. Fixed.
+12. Agents without a reported build were never auto-updated, and concurrent writers shared one tmp file name. Fixed.
+
+Second pass, on everything up to `09dd628` with weight on what came after the first: ten findings, all fixed in
+`802cd56`, with tests where there is logic:
+1. A timed-out shard stayed in the progress line's running list.
+2. TRX seeding from a narrowly filtered run gave an absurd rate (40 s wall for 0.5 s of tests). Now only runs that
+   covered at least half of a project's known class time count.
+3. A fallback client port may not be open in an older setup's firewall. The line now says to open it.
+4. One project that could only be read from its file switched the project cache off for every run. Now only that
+   project is asked again.
+5. An exception in the progress loop could skip the run's final bookkeeping.
+6. Unreadable or vanishing run directories could crash planning, and a project whose assembly name differs from its
+   csproj walked every run ever kept. Now guarded, and only the newest 10 runs are read.
+7. `flock plan` and `flock hosts setup` created `.flock/` without its self-ignore.
+8. A client server whose port was taken was not disposed.
+9. Before the first shard, the progress line read like a stall. It now says "preparing".
+10. A doc comment was attached to the wrong class.
 
 ## Kubernetes later
 

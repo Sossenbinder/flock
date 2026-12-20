@@ -26,6 +26,12 @@ sandbox/fleet/scenarios.sh all                    # every scenario, logs and num
 container with flock installed as a .NET tool. It runs `fleet init`, `add-machine` (once without ICU, to see the root
 step), the ICU install as root, `add-machine` again, `fleet status` and the sample repositories.
 
+`scenarios.sh firstrun` is round 7's flow on the same bare machines: `fleet init --store-ssh` without `--advertise`,
+`add-machine --repo`, the root step as one `ssh -t` line, and `flock test` with no flags and no plan file.
+`scenarios.sh update` (after `bare` or `firstrun`) installs a new build on the laptop and checks that `flock test`
+updates both agents first. `scenarios.sh auto` runs `flock test` with no flags on the sandbox agents, twice, then
+with every agent stopped (it falls back to the client alone).
+
 `fleet.sh start|stop|kill|pause|unpause|restart <node>`, `load|unload <agent>` (busy loops on its CPUs), `status`,
 `logs <node>` and `down` drive the nodes by hand; the scenarios use the same commands. `.state/` holds the CA, the
 certificates, each agent's flock home and NuGet cache, the client's repositories and every run's events; it is

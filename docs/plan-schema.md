@@ -1,7 +1,8 @@
 # Shard plan schema
 
-`flock test --plan <file>` reads a JSON shard plan. NEXT produces it with
-`.github/scripts/test-projects.py --plan-only [--out plan.json]`; flock owns the format.
+`flock test` makes this plan itself from the repository's test projects, its `.flock.json` and earlier runs' timings
+(README, "`flock test` with nothing else"; `flock plan` prints it). `flock test --plan <file>` runs one made elsewhere,
+e.g. by NEXT's `.github/scripts/test-projects.py --plan-only [--out plan.json]`; flock owns the format.
 Example: [`samples/plan.json`](../samples/plan.json).
 
 ```json

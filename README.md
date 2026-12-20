@@ -1,8 +1,10 @@
 # Flock
 
-Run a .NET test shard plan across your own machines over SSH. `flock test` snapshots your working tree (uncommitted
-changes included), pushes it with git to every host, builds there, hands shards out from one queue, longest first, and
-brings back one result table, the TRX files and per-class timings for the next plan. `flock ui` shows the run live.
+Run a repository's .NET tests across your own machines. In the repository, `flock test` snapshots your working tree
+(uncommitted changes included), plans shards from its test projects and the timings of earlier runs, sends the code to
+every machine with git, builds there, hands shards out from one queue, longest first, and brings back one result table
+and the TRX files. It runs on the fleet when agents are online, else on the SSH hosts of hosts.json, else on this
+machine alone. `flock ui` shows the run live.
 
 - Design: [docs/outline.md](docs/outline.md)
 - Plan format: [docs/plan-schema.md](docs/plan-schema.md)
@@ -13,13 +15,53 @@ brings back one result table, the TRX files and per-class timings for the next p
 Needs the .NET 10 SDK (or runtime plus ASP.NET Core runtime 10 for the installed tool).
 
 ```sh
-V=0.1.0-dev.$(date +%Y%m%d%H%M%S)   # a new version per build: the same version again would keep the old build
-dotnet pack src/Flock -c Release -p:Version=$V
-dotnet tool update --global --add-source artifacts/nupkg --version $V --allow-downgrade Flock.Cli   # installs or updates; command: flock
+./install.sh    # build, install as a global .NET tool (command: flock), put ~/.dotnet/tools first on PATH
 ```
 
-`dotnet tool update` without a new version reports "already installed" and keeps the build it has (and NuGet's
-cache holds the old package under the same version), so every build gets its own.
+Run it again after every change. Each build gets its own version (`0.1.0-dev.<timestamp>`), because `dotnet tool
+update` keeps an installed build when the version is the same. util-linux also has a `flock` (`/usr/bin/flock`), so the
+script puts `~/.dotnet/tools` first in your shell's startup file (fish: `fish_add_path -m`; zsh/bash: `~/.zshrc`,
+`~/.bashrc`) when a new shell would find the other one; `--no-path` only prints the line. Fleet agents pick the new
+build up on your next `flock test`.
+
+## `flock test` with nothing else
+
+In a repository, `flock test` makes its own plan:
+
+- **Test projects**: every `.csproj` in the snapshot whose MSBuild evaluation says `IsTestProject` (read from the
+  project file when evaluation says nothing, e.g. before a restore). The answer is cached in `.flock/` until a project,
+  props or targets file changes.
+- **Shards**: one per test project on the first run (unless the TRX files of earlier flock runs give timings). After that, a project whose tests take longer than `shardSeconds`
+  (default 240, start-up included) is split by test class, sized from the class timings and shard wall times of earlier runs
+  (`.flock/timings.json`, updated after every run). The last shard of a split project runs every class the others do
+  not list, so a class added since still runs.
+- **Where**: the fleet when `~/.config/flock/fleet.json` exists and an agent of this flock's protocol is online; else
+  the SSH hosts of `~/.config/flock/hosts.json`; else this machine alone (a slot per 8 CPUs, at most 4). The first line
+  says which and why. `--fleet`, `--ssh` or `--local` force one.
+
+After 60 s without a line, the terminal says where the run stands ("progress: 3 of 10 shards done, 2 running
+(Cloud.Tests-4 on server, …)"). The plan of each run is in `.flock/runs/<runId>/plan.json`. When a run fails, it also writes `rerun.json` with only the
+failed tests (and shards that did not finish) and prints `next: flock test --plan .flock/runs/<runId>/rerun.json`.
+
+A repository can check in `.flock.json` with its defaults (every field optional):
+
+```jsonc
+{
+  "repoName": "NEXT",                            // ~/.flock/<repoName>/ on each machine (default: the directory name)
+  "runsettings": "src/tests.runsettings",       // base runsettings for every shard
+  "filter": "Category!=FlakyIntegrationTest",   // ANDed with every shard's filter
+  "environment": { "appHost": "src/tests/Leagues.Tests.AppHost/Leagues.Tests.AppHost.csproj" },  // docs/warm-env.md
+  "requires": [],                                // tools every shard needs (docs/plan-schema.md)
+  "shardSeconds": 240,                           // aim for shards this long (start-up included)
+  "projects": {                                  // per test project (csproj name without extension)
+    "Cloud.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"], "shards": 6 }
+  },
+  "exclude": ["Some.Slow.Tests"],                // test projects to leave out
+  "testProjects": null                           // or a list of .csproj paths instead of finding them
+}
+```
+
+`--plan <file>` still runs a plan made elsewhere ([docs/plan-schema.md](docs/plan-schema.md)).
 
 ## Hosts
 
@@ -51,7 +93,7 @@ cache holds the old package under the same version), so every build gets its own
 ### Setting up a host
 
 ```sh
-flock hosts setup --plan plan.json [--host desktop]   # run inside the repository
+flock hosts setup [--host desktop]   # run inside the repository; --plan p.json to read another plan's projects
 ```
 
 For each host, over SSH and without sudo:
@@ -77,9 +119,11 @@ when every selected host is ready, 1 otherwise.
 
 ```sh
 flock doctor                      # SSH, git, dotnet SDKs, docker per host; exit 1 on any FAIL
-flock hosts setup [--plan p.json] # install .NET into ~/.dotnet on each host, print what needs root
+flock hosts setup                 # install .NET into ~/.dotnet on each host, print what needs root
                   [--host desktop]
-flock test --plan plan.json       # run the plan; exit 0 if every shard passed, 1 otherwise
+flock test                        # plan and run the repository's tests; exit 0 if every shard passed, 1 otherwise
+           [--plan plan.json]     # a plan made elsewhere instead
+           [--fleet|--ssh|--local]  # where (default: the fleet if an agent is online, else hosts.json, else here)
            [--json]               # print the summary as JSON (and write summary.json)
            [--host desktop,local] # only these hosts
            [--include-busy]       # also use hosts with loadavg1 >= 0.75 x CPUs
@@ -118,22 +162,26 @@ tests (message and stack trace) of a failed shard on click. Event format and API
 
 Instead of SSH, every machine can run `flock agent`: an Orleans silo that publishes the machine's live resources
 (CPUs, load, free memory, slots, docker, dotnet, warm environments) and pulls shards while it has capacity, so
-machines can join and leave mid-run and a run survives a machine dying mid-shard. `flock test --fleet` connects as an
-Orleans client, serves the snapshot to the agents over git's smart HTTP (only missing objects travel) and receives
+machines can join and leave mid-run and a run survives a machine dying mid-shard. `flock test` (on its own when an agent
+is online, or with `--fleet`) connects as an Orleans client, serves the snapshot to the agents over git's smart HTTP (only missing objects travel) and receives
 their TRX files; events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
 connection is mutual TLS with a CA that `flock fleet init` creates. Design, decisions and measured scenarios:
 [docs/fleet.md](docs/fleet.md). SSH mode (`hosts.json`) is unchanged.
 
 ```sh
-flock fleet init --advertise 192.168.178.91 --store-ssh stefan@server   # CA, this machine's cert + fleet.json, Redis on the server
-flock fleet add-machine desktop --ssh stefan@192.168.178.71 --transient  # a machine over SSH: cert, flock, .NET, agent unit (no root)
+flock fleet init --store-ssh stefan@server        # CA, this machine's cert + fleet.json, Redis on the server
+flock fleet add-machine desktop --ssh stefan@192.168.178.71 --transient --repo ~/src/NEXT
+                                                  # a machine over SSH: cert, flock, .NET (also what the repo needs),
+                                                  # agent unit, no root; prints the root steps, also as one ssh -t line
+flock fleet update [desktop]                      # every machine add-machine set up (machines.json) to this flock build;
+                                                  # flock test does it by itself for online agents on another build
 flock fleet init                                  # (manual way) the fleet's CA only, in ~/.config/flock/fleet-ca
 flock fleet cert desktop --san 192.168.178.71     # (manual way) a machine's certificate; copy the directory to it
 flock agent                                       # on each machine (~/.config/flock/fleet.json, samples/fleet.json)
 flock fleet install-agent --start                 # or: run it as a systemd user unit (no root; samples/flock-agent.service)
 flock fleet status                                # machines, resources, warm environments, active runs
 flock fleet drain desktop [--off]                 # finish current shards, take no new ones
-flock test --plan plan.json --fleet [--host a,b] [--agent-wait 120]
+flock test [--fleet] [--host a,b] [--agent-wait 120]
 ```
 
 A simulated fleet (Redis, three agents with different CPU and memory limits, a client) runs on one machine:
