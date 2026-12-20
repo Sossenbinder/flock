@@ -168,7 +168,10 @@ public sealed class TimingStore
         var runs = Path.Combine(flockDir, "runs");
         if (!Directory.Exists(runs))
             return store;
-        foreach (var file in Directory.GetDirectories(runs).Order(StringComparer.Ordinal)
+        string[] runDirs;
+        try { runDirs = Directory.GetDirectories(runs); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return store; }
+        foreach (var file in runDirs.Order(StringComparer.Ordinal)
                      .Select(d => Path.Combine(d, "class-timings.json")).Where(File.Exists))
         {
             try
@@ -182,7 +185,7 @@ public sealed class TimingStore
                         p.Classes[c] = sec;
                 }
             }
-            catch (Exception ex) when (ex is JsonException or IOException) { }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { }
         }
         store.SeedSamplesFromTrx(runs);
         return store;
@@ -198,17 +201,29 @@ public sealed class TimingStore
         var want = Projects.Where(p => p.Value.Shards.Count == 0).Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
         if (want.Count == 0 || !Directory.Exists(runsDir))
             return;
-        foreach (var run in Directory.GetDirectories(runsDir).OrderDescending(StringComparer.Ordinal))
+        string[] runs;
+        try { runs = Directory.GetDirectories(runsDir); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+        // The newest few runs only: a project whose assembly name is not its csproj name is never found, and must not
+        // cost a walk through every run there ever was.
+        foreach (var run in runs.OrderDescending(StringComparer.Ordinal).Take(10))
         {
             var found = new Dictionary<string, List<ShardSample>>(StringComparer.Ordinal);
-            foreach (var trx in Directory.EnumerateFiles(run, "*.trx", SearchOption.AllDirectories)
-                         .Where(f => !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f), @"\.attempt\d+\.trx$")))
+            try
             {
-                if (TrxSample(trx) is { } x && want.Contains(x.Project))
-                    (found.TryGetValue(x.Project, out var l) ? l : found[x.Project] = []).Add(x.Sample);
+                foreach (var trx in Directory.EnumerateFiles(run, "*.trx", SearchOption.AllDirectories)
+                             .Where(f => !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f), @"\.attempt\d+\.trx$")))
+                {
+                    if (TrxSample(trx) is { } x && want.Contains(x.Project))
+                        (found.TryGetValue(x.Project, out var l) ? l : found[x.Project] = []).Add(x.Sample);
+                }
             }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
             foreach (var (project, samples) in found)
             {
+                // A run that covered only part of the project (a filtered plan) would give an absurd rate.
+                if (samples.Sum(x => x.ClassSeconds) < 0.5 * Projects[project].Classes.Values.Sum())
+                    continue;
                 Projects[project].Shards = samples;
                 want.Remove(project);
             }
@@ -243,7 +258,7 @@ public sealed class TimingStore
 
     public void Save(string flockDir)
     {
-        Directory.CreateDirectory(flockDir);
+        FlockDir.Ensure(flockDir);
         var path = Path.Combine(flockDir, FileName);
         var tmp = $"{path}.{Environment.ProcessId}.tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));
@@ -290,6 +305,18 @@ public sealed class TimingStore
             if (samples.Count > 0 && wholeProjects && complete)
                 p.Shards = samples;
         }
+    }
+}
+
+/// <summary>A repository's <c>.flock/</c>: created ignoring itself, whatever the repository's .gitignore says.</summary>
+public static class FlockDir
+{
+    public static void Ensure(string flockDir)
+    {
+        Directory.CreateDirectory(flockDir);
+        var ignore = Path.Combine(flockDir, ".gitignore");
+        if (!File.Exists(ignore))
+            File.WriteAllText(ignore, "*\n");
     }
 }
 
@@ -448,7 +475,8 @@ public static class AutoPlan
 /// </summary>
 public static partial class TestProjectFinder
 {
-    private sealed record Cache(string Key, List<string> Projects);
+    /// <param name="Guessed">Projects whose answer was read from the file, not evaluated: asked again next time.</param>
+    private sealed record Cache(string Key, List<string> Projects, List<string>? Guessed = null);
 
     [GeneratedRegex("""Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|Sdk\s*=\s*"MSTest\.Sdk|Include\s*=\s*"(xunit|xunit\.v3|NUnit|MSTest|MSTest\.TestFramework|TUnit)"\s""", RegexOptions.IgnoreCase)]
     private static partial Regex TestMarker();
@@ -466,37 +494,40 @@ public static partial class TestProjectFinder
             .ToList();
         var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
+        Cache? cached = null;
         try
         {
             if (File.Exists(cacheFile) && JsonSerializer.Deserialize<Cache>(File.ReadAllText(cacheFile), Results.Json) is { } c && c.Key == key)
-                return c.Projects;
+                cached = c;
         }
         catch (JsonException) { }
+        if (cached is { Guessed: null or { Count: 0 } })
+            return cached.Projects;
 
         var csprojs = relevant.Select(p => p[1]).Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)).ToList();
-        log($"finding the test projects among {csprojs.Count} project files (kept until a project file changes)");
-        var found = new System.Collections.Concurrent.ConcurrentBag<string>();
-        var guessed = 0;
-        await Parallel.ForEachAsync(csprojs, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
+        // MSBuild's answers stay until a project file changes; answers read from a file (no restore yet, or no dotnet)
+        // can change without that, so those projects are asked again every time.
+        var ask = cached is not null ? cached.Guessed! : csprojs;
+        var found = new System.Collections.Concurrent.ConcurrentBag<string>(cached is null ? [] : cached.Projects.Except(cached.Guessed!));
+        if (cached is null)
+            log($"finding the test projects among {csprojs.Count} project files (kept until a project file changes)");
+        var guessed = new System.Collections.Concurrent.ConcurrentBag<string>();
+        await Parallel.ForEachAsync(ask, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
         {
             var (isTest, evaluated) = await IsTestProjectAsync(repoRoot, p, token);
             if (isTest)
                 found.Add(p);
             if (!evaluated)
-                Interlocked.Increment(ref guessed);
+                guessed.Add(p);
         });
-        var projects = found.Order(StringComparer.Ordinal).ToList();
-        // An answer read from a project file (no restore yet, or no dotnet) can change without any project file changing,
-        // so only MSBuild's answers are kept.
-        if (guessed == 0)
-        {
-            Directory.CreateDirectory(flockDir);
-            var tmp = $"{cacheFile}.{Environment.ProcessId}.tmp";
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new Cache(key, projects), Results.Json), ct);
-            File.Move(tmp, cacheFile, overwrite: true);
-        }
-        else
-            log($"{Scheduler.Plural(guessed, "project file")} read rather than evaluated (restore the solution for an exact answer, kept until a project file changes)");
+        var projects = found.Distinct().Order(StringComparer.Ordinal).ToList();
+        if (!guessed.IsEmpty)
+            log($"{Scheduler.Plural(guessed.Count, "project file")} read rather than evaluated ({string.Join(", ", guessed.Order(StringComparer.Ordinal).Take(3))}" +
+                $"{(guessed.Count > 3 ? ", …" : "")}; a restore gives an exact answer)");
+        FlockDir.Ensure(flockDir);
+        var tmp = $"{cacheFile}.{Environment.ProcessId}.tmp";
+        await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList()), Results.Json), ct);
+        File.Move(tmp, cacheFile, overwrite: true);
         return projects;
     }
 

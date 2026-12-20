@@ -51,7 +51,12 @@ public sealed class FleetServer : IAsyncDisposable
         var server = new FleetServer(app);
         app.Map("/git/{runId}/{**path}", server.GitAsync);
         app.MapPut("/runs/{runId}/results/{machine}/{file}", server.PutResultAsync);
-        await app.StartAsync(ct);
+        try { await app.StartAsync(ct); }
+        catch
+        {
+            await app.DisposeAsync(); // the port was taken: the caller may try the next one
+            throw;
+        }
         return server;
     }
 

@@ -56,7 +56,8 @@ public static class FleetRun
             }
             if (i > 0)
             {
-                log($"port {cfg.ClientPort} is in use (another flock test?); this run uses {cfg.ClientPort + i}");
+                log($"port {cfg.ClientPort} is in use (another flock test?); this run uses {cfg.ClientPort + i} " +
+                    "(agents behind this machine's firewall need it open: add-machine prints the step for 7480 to 7483)");
                 cfg = cfg with { ClientPort = cfg.ClientPort + i };
             }
         }

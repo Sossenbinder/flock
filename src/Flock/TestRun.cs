@@ -253,7 +253,6 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private static double Seconds(TimeSpan t) => Math.Round(t.TotalSeconds, 1);
 }
 
-/// <summary>Turns scheduler callbacks into events.jsonl lines. Never throws into the scheduler.</summary>
 /// <summary>Where a run stands, from its events: for the progress line in the terminal.</summary>
 public sealed class RunProgress(int total)
 {
@@ -264,6 +263,7 @@ public sealed class RunProgress(int total)
     private readonly object _gate = new();
     private readonly Dictionary<string, string> _running = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> _done = new(StringComparer.Ordinal);
+    private bool _started;
 
     public void Observe(RunEvent e)
     {
@@ -276,10 +276,13 @@ public sealed class RunProgress(int total)
                 case EventTypes.ShardStarted:
                     _running[shard] = e.Host ?? "?";
                     _done.Remove(shard);
+                    _started = true;
                     break;
                 case EventTypes.ShardFinished:
+                case EventTypes.ShardTimedOut:
                     _running.Remove(shard);
-                    _done[shard] = e.Outcome == "passed";
+                    _done[shard] = e.Type == EventTypes.ShardFinished && e.Outcome == "passed";
+                    _started = true;
                     break;
                 case EventTypes.ShardRetried:
                 case EventTypes.ShardQueued:
@@ -293,6 +296,8 @@ public sealed class RunProgress(int total)
     {
         lock (_gate)
         {
+            if (!_started)
+                return $"progress: preparing (agents, builds, environments), no shard started yet, {(int)elapsed.TotalMinutes}:{elapsed.Seconds:00} so far";
             var failed = _done.Count(d => !d.Value);
             var running = _running.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => $"{r.Key} on {r.Value}").ToList();
             return $"progress: {_done.Count} of {total} shards done" + (failed > 0 ? $" ({failed} failed)" : "") +
@@ -302,6 +307,7 @@ public sealed class RunProgress(int total)
     }
 }
 
+/// <summary>Turns scheduler callbacks into events.jsonl lines. Never throws into the scheduler.</summary>
 public sealed class RunRecorder(IRunEventSink events) : ISchedulerObserver
 {
     private const int MaxErrorChars = 4000;
@@ -533,7 +539,7 @@ public static class TestCommand
                         Log(progress.Line(started.Elapsed));
                 }
             }
-            catch (OperationCanceledException) { }
+            catch (Exception) { /* the progress line must never cost the run its bookkeeping */ }
         }, CancellationToken.None);
 
         var exitCode = ExitCodes.Failed;

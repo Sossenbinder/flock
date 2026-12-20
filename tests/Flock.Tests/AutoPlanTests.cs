@@ -166,6 +166,10 @@ public sealed class AutoPlanTests
         var sample = Assert.Single(TimingStore.Load(tmp.Path).Projects["Cloud.Tests"].Shards);
         Assert.Equal(9, sample.WallSeconds);
         Assert.True(sample.ClassSeconds > 0);
+
+        // A run that covered only a sliver of the project (a filtered plan) gives no samples: its rate would be absurd.
+        File.WriteAllText(Path.Combine(run, "class-timings.json"), """{ "version": 1, "projects": { "Cloud.Tests": { "Cloud.Tests.Media.UploadTests": 1000 } } }""");
+        Assert.Empty(TimingStore.Load(tmp.Path).Projects["Cloud.Tests"].Shards);
     }
 
     [Fact]
@@ -187,6 +191,7 @@ public sealed class AutoPlanTests
         string[] both = ["A.Tests/A.Tests.csproj", "tësts/Ü.Tests.csproj"];
         Assert.Equal(both, await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
         Assert.Single(logged);
+        Assert.Equal("*\n", File.ReadAllText(Path.Combine(flockDir, ".gitignore")));
         Assert.Equal(both, await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
         Assert.Single(logged);
 
@@ -270,6 +275,7 @@ public sealed class AutoPlanTests
     public void The_progress_line_counts_shards_done_failed_and_running()
     {
         var p = new RunProgress(4);
+        Assert.Equal("progress: preparing (agents, builds, environments), no shard started yet, 0:40 so far", p.Line(TimeSpan.FromSeconds(40)));
         p.Observe(new RunEvent { Type = EventTypes.ShardStarted, Shard = "a", Host = "desktop" });
         p.Observe(new RunEvent { Type = EventTypes.ShardStarted, Shard = "b", Host = "server" });
         p.Observe(new RunEvent { Type = EventTypes.ShardFinished, Shard = "a", Outcome = "passed" });
@@ -280,5 +286,7 @@ public sealed class AutoPlanTests
         Assert.Equal("progress: 1 of 4 shards done, 2 running (b on desktop, c on server), 2:05 so far", p.Line(TimeSpan.FromSeconds(125)));
         p.Observe(new RunEvent { Type = EventTypes.ShardFinished, Shard = "c", Outcome = "failed" });
         Assert.StartsWith("progress: 2 of 4 shards done (1 failed), 1 running", p.Line(TimeSpan.Zero));
+        p.Observe(new RunEvent { Type = EventTypes.ShardTimedOut, Shard = "b" });
+        Assert.StartsWith("progress: 3 of 4 shards done (2 failed), 0 running", p.Line(TimeSpan.Zero));
     }
 }
