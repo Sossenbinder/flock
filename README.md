@@ -168,7 +168,8 @@ is online, or with `--fleet`) connects as an Orleans client. A new fleet pushes 
 fleet.json, or `--push`). An older fleet's agents fetch over git's smart HTTP from the laptop's port 7480 and upload
 their TRX files there. Either way only missing objects travel. Agents install a required Playwright browser
 themselves, without root. events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
-connection is mutual TLS with a CA that `flock fleet init` creates. Design, decisions and measured scenarios:
+connection is mutual TLS with a CA that the first `add-machine --store` (or `flock fleet init`) creates. The owner's
+setup, as one copy-paste block: docs/fleet.md, "What's left". Design, decisions and measured scenarios:
 [docs/fleet.md](docs/fleet.md). SSH mode (`hosts.json`) is unchanged.
 
 ```sh

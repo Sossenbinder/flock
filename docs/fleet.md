@@ -1017,16 +1017,16 @@ What protects what, and what does not.
     the grains or the queue rules.
   - Orleans itself must match: 10.4.x on all machines, which one flock build guarantees.
   - .NET SDKs per machine are as in SSH mode (`flock hosts setup`).
-- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Client: 7480 (to 7483 for concurrent runs) while a run is in flight. Redis: 6390.
-  - Every machine must reach every agent's silo port, the client must reach some gateway, the agents must reach the
-    client's 7480, and everyone must reach Redis.
+- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Redis: 6390. Client: none in a push fleet (the default since round 8: code and results go over SSH from the client); in a pull fleet 7480 (to 7483 for concurrent runs) while a run is in flight.
+  - Every machine must reach every agent's silo port, the client must reach some gateway and, in a push fleet, every
+    agent's SSH port; everyone must reach Redis. Only a pull fleet's agents must reach the client's 7480.
   - Firewalls need those ports open on the LAN. On Linux with firewalld or ufw, opening a port needs root once
     (`sudo firewall-cmd --add-port=11311/tcp --add-port=30311/tcp --permanent`, or `sudo ufw allow 11311,30311/tcp`).
   - The desktop agent itself needs no root: no port below 1024, and the agent runs as the user in the `docker`
-    group. The same goes for the laptop as a client (7480).
-- **The client needs an inbound port** (agents fetch from it). That is the price of not using SSH. A laptop on
-  another network (VPN, travel) cannot be a client. The alternative, agents pushing to a receive-pack on each
-  agent, was not built.
+    group.
+- **A push fleet's client needs SSH to every agent** (the keys `add-machine` needs anyway), and no inbound port. A
+  pull fleet's client needs its inbound port instead. Either way the laptop must reach the agents' gateways, so a
+  laptop on another network (travel) needs a VPN into the LAN.
 - **Redis is a single point of failure.** Without it no run can start, and death detection stops. It needs a machine
   that is always on; the laptop is not one.
 - **Sleeping machines.** A suspended laptop is a paused silo:
@@ -1048,50 +1048,63 @@ What protects what, and what does not.
 
 ## What's left before the real laptop and desktop
 
-The exact steps, all from the laptop (it keeps the CA and runs `flock test`). `<server>` is the always-on machine; it
-gets Redis and runs an agent. `~/NEXT` stands for the laptop's NEXT checkout.
+Everything runs on the laptop: it keeps the CA and runs `flock test`. The laptop has no fleet yet (no
+`~/.config/flock/fleet.json`, no agent unit), so step 3 creates one. `stefan@<server>` is the always-on machine; it
+gets Redis and runs an agent. SSH keys from the laptop to it and to the desktop must work without a prompt.
 
-1. In this branch's checkout: `./install.sh`, then open a new shell. It builds, installs the tool with a version of
-   its own, and puts `~/.dotnet/tools` before util-linux's `flock` in fish. SSH keys to the desktop and the server must
-   work without prompts, as for SSH mode. The laptop's round-2 agent speaks fleet protocol 2: stop it
-   (`systemctl --user stop flock-agent`).
-2. In NEXT, add this `.flock.json` (NEXT's own defaults; committing it is your call):
-   ```json
-   {
-     "repoName": "NEXT",
-     "runsettings": "src/tests.runsettings",
-     "filter": "Category!=FlakyIntegrationTest",
-     "environment": { "appHost": "src/tests/Leagues.Tests.AppHost/Leagues.Tests.AppHost.csproj" },
-     "projects": {
-       "Cloud.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"] }
-     }
-   }
-   ```
-3. `flock fleet add-machine server --ssh stefan@<server> --slots 2 --store --repo ~/NEXT`. With no fleet on the laptop
-   yet, this creates one first: the CA, the laptop's certificate and fleet.json (a push fleet: no port on the laptop),
-   and Redis on the server. Then it sets the server up as an agent with the SDK NEXT needs (.NET 11).
-4. `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --repo ~/NEXT`.
-5. Paste the `ssh -t …` line each add-machine prints (sudo asks once per machine). It can contain:
-   - ICU on a bare Ubuntu (add-machine stops there; run it again afterwards);
-   - linger;
-   - the agent ports (11311/30311, and 6390 on the server);
-   - docker group membership.
+```sh
+# 1. Install flock from this branch, then open a new shell (it puts ~/.dotnet/tools before /usr/bin/flock).
+./install.sh
 
-   Cloud.Tests machines also need ffmpeg and Chromium's shared libraries, both root, with 8 to 12 GB per Cloud.Tests
-   shard. The browser itself the agents now install without root, at the build NEXT's Playwright wants. In `~/NEXT`,
-   `flock fleet doctor` checks all of it and prints what is still missing.
-6. In `~/NEXT`: `flock test`. The first line says "mode: fleet (desktop, server online)". Cloud.Tests is split by class
-   from the first run when the checkout has runs from earlier flock versions; otherwise from the second.
-7. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
-   it never holds the run's coordinator. If it was off while flock was updated, the first `flock test` after it boots
-   updates it.
+# 2. Save the .flock.json below as ~/NEXT/.flock.json (once; committing it is your call).
 
-After a change to flock: `./install.sh`, then `flock test` (it updates the agents first). When something is off:
-`flock fleet doctor`.
+# 3. The always-on machine: creates the fleet (CA, this laptop's certificate, Redis there), then makes it an agent
+#    with what NEXT needs (.NET 11).
+flock fleet add-machine server --ssh stefan@<server> --slots 2 --store --repo ~/NEXT
 
-Rehearsal: round 4 ran step 1 literally (two fixes); round 5 ran all of it from bare machines (above, and
-`scenarios.sh bare` repeats it); round 7's flow is `scenarios.sh firstrun` (see "Round 7: flock test with nothing
-else"), and `install.sh` was run twice with a fresh HOME (the first run fixed PATH, the second found the tool first). What the sandbox cannot show: real separate machines (it shares one network and one
+# 4. The desktop, some evening while it is on:
+flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --repo ~/NEXT
+
+# 5. Paste the one `ssh -t ... 'sudo ...'` line each add-machine printed (root there: ICU on a bare Ubuntu, linger,
+#    the agent ports 11311/30311 and 6390 on the server, docker group). If add-machine stopped at ICU, run it again.
+
+# 6. Check, then run (in ~/NEXT):
+cd ~/NEXT
+flock fleet doctor        # every machine; prints the exact command for anything missing (ffmpeg, for example)
+flock test
+```
+
+`~/NEXT/.flock.json`:
+
+```json
+{
+  "repoName": "NEXT",
+  "runsettings": "src/tests.runsettings",
+  "filter": "Category!=FlakyIntegrationTest",
+  "environment": { "appHost": "src/tests/Leagues.Tests.AppHost/Leagues.Tests.AppHost.csproj" },
+  "projects": {
+    "Cloud.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"] }
+  }
+}
+```
+
+Notes:
+- The laptop opens no port: a new fleet pushes the code over SSH.
+- A machine without ffmpeg (root; `flock fleet doctor` prints the command) gets no Cloud.Tests shard. The agents
+  install Chromium's headless shell themselves, at the build NEXT's Playwright wants. Chromium's system libraries need
+  root once per machine, after its first run built Cloud.Tests there:
+  `ssh -t stefan@<server> 'cd ~/.flock/NEXT/wt-0/src/tests/Cloud.Tests/bin/Release/net11.0/.playwright && sudo ./node/linux-x64/node package/cli.js install-deps chromium'`.
+  Cloud.Tests needs 8 to 12 GB per shard.
+- The first `flock test` line says "mode: fleet (desktop, server online)". With the desktop off, it runs on the server
+  alone. Without any agent, it falls back to `~/.config/flock/hosts.json` over SSH.
+- Watch one evening: the desktop joins mid-run when it boots and leaves when it shuts down, and never holds the run's
+  coordinator. If it was off while flock was updated, the first `flock test` after it boots updates it.
+- After a change to flock: `./install.sh`, then `flock test` (it updates the agents first). When something is off:
+  `flock fleet doctor`.
+
+Rehearsal: `scenarios.sh firstrun` runs steps 3 to 6 from bare Ubuntu machines (round 8: 171 to 235 s, both
+samples passing), and `install.sh` was run twice with a fresh HOME (the first run fixed PATH, the second found the
+tool first). What the sandbox cannot show: real separate machines (it shares one network and one
 Docker daemon), systemd user units and linger (no systemd in the containers), firewalls, and the desktop booting and
 shutting down during a run.
 
@@ -1100,8 +1113,8 @@ Open points, none blocking:
   stays on its old build while it is in another client's run (its own protocol still decides whether it can take part).
 - In a repository without earlier flock runs, the first `flock test` runs each project as one shard (no timings yet).
 - Machines without systemd run the agent detached; it does not survive a reboot there.
-- A push run reaches only machines in machines.json (set up by add-machine) and the laptop's own agent; any other
-  agent waits 5 minutes for a push and leaves the run.
+- A push run lets in only machines in machines.json (set up by add-machine) and the laptop's own agent; an agent set
+  up by hand takes part only in a pull fleet.
 - Agents install Playwright's browsers only; SDKs come from `add-machine --repo`, system packages from root.
 - Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
   (round 6: the sandbox cannot partition one machine from another).
