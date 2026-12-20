@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent firstrun update push (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent firstrun update push doctor (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -617,6 +617,29 @@ scenario_push() {
   done
 }
 
+scenario_doctor() {
+  begin doctor
+  # After `firstrun`: flock fleet doctor in the sample with everything up; then with desktop's agent stopped and a tool
+  # the sample requires that no machine has; then after the fix it printed for the agent (flock fleet update desktop).
+  local lap="$state/client/bare-laptop" w="$state/client/work/sample" t0
+  [ -f "$lap/.config/flock/machines.json" ] || { say "run scenarios.sh firstrun first"; return 1; }
+  local lapx=(docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$w" flock-fleet-client env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME)
+  t0=$SECONDS; say "1. doctor, all up"
+  "${lapx[@]}" flock fleet doctor 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  cp "$w/.flock.json" "$w/.flock.json.bak"
+  printf '{ "repoName": "FlockSample", "requires": ["no-such-tool-xyz"] }\n' > "$w/.flock.json"
+  docker exec -u dev flock-fleet-bare-desktop pkill -f "desktop-home/.local/share/flock/app/Flock.dll agent" || true
+  sleep 3
+  t0=$SECONDS; say "2. doctor, desktop's agent stopped, a required tool missing everywhere"
+  "${lapx[@]}" flock fleet doctor 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  mv "$w/.flock.json.bak" "$w/.flock.json"
+  say "3. the printed fix for the agent, then doctor again"
+  "${lapx[@]}" flock fleet update desktop 2>&1 | tail -n 1 | tee -a "$log" || true
+  "${lapx[@]}" flock fleet doctor 2>&1 | tail -n 1 | tee -a "$log" || true
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -640,7 +663,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

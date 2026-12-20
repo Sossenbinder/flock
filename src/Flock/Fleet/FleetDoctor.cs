@@ -1,0 +1,242 @@
+using System.Globalization;
+using System.Net.Sockets;
+using System.Text.Json;
+
+namespace Flock.Fleet;
+
+/// <summary>
+/// <c>flock fleet doctor</c>: every machine in machines.json checked from here, read-only, with the exact fix for each
+/// problem (root ones as commands, and per machine as one <c>ssh -t</c> line). It reuses what add-machine, hosts setup
+/// and the diagnostics already look at: the store, SSH, the agent (online, protocol, build), .NET for the repository
+/// here, the tools its .flock.json requires, Docker, linger, the agent's ports from here, free disk and the clock.
+/// </summary>
+public static class FleetDoctor
+{
+    /// <summary>One finding. <paramref name="Fix"/> is what to run; <paramref name="Root"/> marks a command that needs root there.</summary>
+    public sealed record Check(string Item, bool Ok, string Detail, string? Fix = null, bool Root = false);
+
+    public const long MinFreeDiskMb = 10 * 1024;
+    public static readonly TimeSpan MaxClockSkew = TimeSpan.FromSeconds(2);
+
+    /// <summary>Free disk under $HOME (KB) and the machine's clock, printed by the extra probe.</summary>
+    internal const string ExtraScript = """
+        echo "diskfree_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')"
+        echo "now=$(date +%s.%N)"
+        """;
+
+    public static async Task<int> RunAsync(string? fleetFile, IReadOnlyList<string> names, TextWriter stdout, TextWriter log, CancellationToken ct)
+    {
+        FleetConfig cfg;
+        FleetTls tls;
+        IReadOnlyList<RegisteredMachine> registry;
+        try
+        {
+            cfg = FleetConfig.Load(fleetFile);
+            tls = FleetTls.Load(cfg.TlsDir);
+            registry = MachineRegistry.Load(fleetFile);
+        }
+        catch (Exception ex) when (ex is FleetConfigException or FleetCertException)
+        {
+            log.WriteLine($"flock: {ex.Message}");
+            return ExitCodes.Usage;
+        }
+        using var _ = tls;
+        var unknown = names.Where(n => registry.All(m => m.Name != n)).ToList();
+        if (unknown.Count > 0)
+        {
+            log.WriteLine($"flock: not in {MachineRegistry.PathFor(fleetFile)}: {string.Join(", ", unknown)}");
+            return ExitCodes.Usage;
+        }
+        var todo = names.Count == 0 ? registry : registry.Where(m => names.Contains(m.Name)).ToList();
+
+        var problems = 0;
+        // The store first: without it nothing else works.
+        var report = await FleetDiagnostics.ReadAsync(cfg, tls, ct);
+        var store = report.StoreProblem is { } sp
+            ? new Check("store", false, $"{sp}: {cfg.Redis}", "flock fleet init --store-ssh <user@server> (starts Redis there again)")
+            : new Check("store", true, $"answers at {cfg.Redis}");
+        stdout.WriteLine($"fleet {cfg.ClusterId} (this flock: {FleetProtocol.FlockVersion}, build {FleetProtocol.FlockBuild}, protocol {FleetProtocol.Version})");
+        Print(stdout, [store]);
+        problems += store.Ok ? 0 : 1;
+        if (todo.Count == 0)
+        {
+            stdout.WriteLine($"no machines in {MachineRegistry.PathFor(fleetFile)}; flock fleet add-machine records each machine it sets up");
+            return store.Ok ? ExitCodes.Passed : ExitCodes.Failed;
+        }
+
+        MachineView[] views = [];
+        if (report.StoreProblem is null && await FleetUpdate.OnlineAsync(cfg, tls, fleetFile, _ => { }, ct) is { } online)
+            views = online.Machines;
+
+        // What the repository here needs, when this runs inside one.
+        SetupRequirements? req = null;
+        IReadOnlyList<string> requires = [];
+        string? repoRoot = null;
+        try
+        {
+            repoRoot = await Git.TopLevelAsync(Environment.CurrentDirectory, ct);
+            var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
+            var plan = (await AutoPlan.CreateAsync(repoRoot, head, _ => { }, ct)).Plan;
+            req = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
+            requires = plan.Shards.SelectMany(s => s.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
+            stdout.WriteLine($"repository {Path.GetFileName(repoRoot)}: needs {req.DescribeSdk()}" +
+                             (requires.Count > 0 ? $"; tools {string.Join(", ", requires)}" : ""));
+        }
+        catch (Exception ex) when (ex is GitException or PlanException)
+        {
+            stdout.WriteLine("not inside a repository with test projects: .NET and tools are checked for flock itself only");
+        }
+
+        var results = await Task.WhenAll(todo.Select(m => CheckMachineAsync(m, cfg, views, report.Members, req ?? AddMachine.FlockRequirements,
+            requires, repoRoot, ct)));
+        foreach (var (m, checks) in todo.Zip(results))
+        {
+            stdout.WriteLine();
+            stdout.WriteLine(m.Name);
+            Print(stdout, checks);
+            problems += checks.Count(c => !c.Ok);
+            var root = checks.Where(c => !c.Ok && c.Root && c.Fix is not null).Select(c => new RootStep(c.Item, c.Fix!)).ToList();
+            if (AddMachine.RootOneLiner(m.Ssh, root) is { } line && root.Count > 1)
+                stdout.WriteLine($"  all root fixes on {m.Name} at once: {line}");
+        }
+        stdout.WriteLine();
+        stdout.WriteLine(problems == 0 ? "all good" : $"{Scheduler.Plural(problems, "problem")}; the fixes are above");
+        return problems == 0 ? ExitCodes.Passed : ExitCodes.Failed;
+    }
+
+    private static void Print(TextWriter stdout, IEnumerable<Check> checks)
+    {
+        foreach (var c in checks)
+        {
+            stdout.WriteLine($"  {(c.Ok ? "ok  " : "FAIL")} {c.Item}: {c.Detail}");
+            if (!c.Ok && c.Fix is not null)
+                stdout.WriteLine($"       fix{(c.Root ? " (root, there)" : "")}: {c.Fix}");
+        }
+    }
+
+    private static async Task<IReadOnlyList<Check>> CheckMachineAsync(RegisteredMachine m, FleetConfig cfg, MachineView[] views,
+        IReadOnlyList<MemberInfo> members, SetupRequirements req, IReadOnlyList<string> requires, string? repoRoot, CancellationToken ct)
+    {
+        var checks = new List<Check>();
+        var host = new HostConfig(m.Name, m.Ssh, 1);
+        var remote = new Remote(host);
+        var sent = DateTimeOffset.UtcNow;
+        var probeRun = await remote.RunScriptAsync(AddMachine.ProbeScript(remote), ct, Remote.ProbeConnectTimeoutSeconds);
+        if (!probeRun.Ok)
+        {
+            var (problem, commands) = HostSetup.UnreachableHelp(host, probeRun.ErrorText);
+            checks.Add(new Check("ssh", false, $"{m.Ssh}: {problem}", commands.Count > 0 ? string.Join("; ", commands.Select(c => c.Command)) : null));
+            return checks;
+        }
+        checks.Add(new Check("ssh", true, m.Ssh));
+        var probe = MachineProbe.Parse(probeRun.StdOut);
+        Dictionary<string, JsonElement>? remoteCfg = null;
+        try { remoteCfg = probe.FleetJson is { } fj ? Bootstrap.ReadJsonObject(fj) : null; }
+        catch (JsonException) { }
+        var set = MachineSettings.Resolve(new AddMachineOptions(m.Name, m.Ssh, m.Sans ?? []), cfg, remoteCfg);
+        var update = $"flock fleet update {m.Name}";
+        var addAgain = $"flock fleet add-machine {m.Name} --ssh {m.Ssh}" + (repoRoot is not null ? $" --repo {repoRoot}" : "");
+
+        // The agent: online, and on this flock's protocol and build.
+        var now = DateTimeOffset.UtcNow;
+        var view = views.FirstOrDefault(v => v.Status.Name == m.Name && v.Online);
+        var other = members.FirstOrDefault(x => x.SiloName == m.Name && x.Live(now) && x.Protocol != FleetProtocol.Version);
+        if (view is not null)
+            checks.Add(view.Status.Build == FleetProtocol.FlockBuild
+                ? new Check("agent", true, $"online, this build ({view.Status.Version})")
+                : new Check("agent", false, $"online on another build ({view.Status.Version}, {view.Status.Build ?? "unknown"})", update));
+        else if (other is not null)
+            checks.Add(new Check("agent", false, $"online on fleet protocol {other.Protocol}, not {FleetProtocol.Version}", update));
+        else
+            checks.Add(new Check("agent", false, "not online" + (probe.UserSystemd ? " (journalctl --user -u flock-agent there says why)" : " (~/.local/state/flock/agent.log there says why)"),
+                $"{update} (starts it again)"));
+
+        // .NET, Docker and the rest from the read-only inventory hosts setup uses.
+        var invRun = await HostSetup.InventoryAsync(remote, HostSetup.InstallDir, ct);
+        if (invRun.Ok)
+        {
+            var inv = HostSetup.ParseInventory(invRun.StdOut);
+            var dotnet = HostSetup.Satisfies(inv.Current, req) ? inv.Current : HostSetup.Satisfies(inv.Home, req) ? inv.Home : null;
+            checks.Add(dotnet is not null
+                ? new Check(".NET", true, $"{dotnet.Path} has {req.DescribeSdk()}")
+                : new Check(".NET", false, $"no dotnet there has {req.DescribeSdk()}", addAgain));
+            checks.Add(inv.Docker == "ok"
+                ? new Check("docker", true, "usable")
+                : new Check("docker", false, inv.Docker,
+                    HostSetup.RootCommandsFor(inv).FirstOrDefault(c => c.Command.Contains("docker", StringComparison.Ordinal))?.Command
+                    ?? HostSetup.InstallCommand(inv.PackageManager, "docker"), Root: true));
+            if (requires.Count > 0)
+            {
+                var tools = await remote.RunScriptAsync(remote.NewScript().Var("REQS", string.Join('\n', requires)).Line(AddMachine.MissingToolsScript), ct);
+                var missing = tools.Ok ? tools.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+                var commands = missing.Where(t => !ToolCheck.IsPath(t)).ToArray();
+                checks.Add(missing.Length == 0
+                    ? new Check("tools", true, string.Join(", ", requires))
+                    : new Check("tools", false, $"missing {string.Join(", ", missing)}; it gets no shard that needs them",
+                        commands.Length > 0 ? HostSetup.InstallCommand(inv.PackageManager, commands)
+                        : "the agent installs the ones it can at the next run (round 8); see the repository's setup for the rest", Root: commands.Length > 0));
+            }
+        }
+        else
+            checks.Add(new Check(".NET", false, $"could not read what is installed: {invRun.ErrorText.Split('\n')[0]}"));
+
+        // Linger keeps a systemd user unit running with nobody logged in.
+        if (probe.UserSystemd)
+            checks.Add(probe.Linger == true
+                ? new Check("linger", true, "on")
+                : new Check("linger", false, "off: the agent stops when nobody is logged in there", $"sudo loginctl enable-linger {probe.User}", Root: true));
+        else
+            checks.Add(new Check("linger", true, "no systemd user manager there; the agent runs detached and does not survive a reboot"));
+
+        // The agent's ports, from here (the client needs its gateway; other agents its silo port).
+        foreach (var (what, port) in new[] { ("silo port", set.SiloPort), ("gateway port", set.GatewayPort) })
+        {
+            var open = await CanConnectAsync(set.Advertise, port, ct);
+            var fw = Bootstrap.FirewallSteps(probe.Firewall, "", [port], null).FirstOrDefault()?.Command;
+            checks.Add(open
+                ? new Check(what, true, $"{set.Advertise}:{port} answers")
+                : view is null
+                    ? new Check(what, false, $"{set.Advertise}:{port} does not answer (the agent is not running)")
+                    : new Check(what, false, $"{set.Advertise}:{port} does not answer from here although the agent runs: a firewall", fw ?? "open the port in the machine's firewall", Root: fw is not null));
+        }
+
+        // Disk and clock.
+        var extra = await remote.RunScriptAsync(remote.NewScript().Line(ExtraScript), ct);
+        var received = DateTimeOffset.UtcNow;
+        var kv = extra.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split('=', 2)).Where(p => p.Length == 2)
+            .ToDictionary(p => p[0].Trim(), p => p[1].Trim(), StringComparer.Ordinal);
+        if (kv.TryGetValue("diskfree_kb", out var kb) && long.TryParse(kb, out var freeKb))
+            checks.Add(freeKb / 1024 >= MinFreeDiskMb
+                ? new Check("disk", true, $"{freeKb / 1024 / 1024} GB free in $HOME")
+                : new Check("disk", false, $"{freeKb / 1024} MB free in $HOME (builds, mirrors and containers need more than {MinFreeDiskMb / 1024} GB)",
+                    "free space there: old runs in ~/.flock/runs and ~/.flock/fleet-results, docker system prune"));
+        if (kv.TryGetValue("now", out var nowText) && double.TryParse(nowText, NumberStyles.Float, CultureInfo.InvariantCulture, out var epoch))
+        {
+            // The command ran somewhere between sending and receiving; the middle is the best guess, the half-span the error.
+            var middle = sent + (received - sent) / 2;
+            var skew = DateTimeOffset.FromUnixTimeMilliseconds((long)(epoch * 1000)) - middle;
+            var slack = (received - sent) / 2;
+            checks.Add(skew.Duration() <= MaxClockSkew + slack
+                ? new Check("clock", true, $"{skew.TotalSeconds:+0.0;-0.0} s from here")
+                : new Check("clock", false, $"{skew.TotalSeconds:+0.0;-0.0} s from here (leases and the agents' heartbeats compare times)",
+                    "sudo timedatectl set-ntp true", Root: true));
+        }
+        return checks;
+    }
+
+    private static async Task<bool> CanConnectAsync(string host, int port, CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            using var client = new TcpClient();
+            await client.ConnectAsync(host, port, timeout.Token);
+            return true;
+        }
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+}

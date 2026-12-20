@@ -353,18 +353,21 @@ public static partial class HostSetup
         int.TryParse(s.Arguments[1].Split('.')[0], out var m) ? m : null;
 
     /// <summary>Commands that need root on a reachable host, for the package manager it has.</summary>
+    /// <summary>The command that installs <paramref name="packages"/> with the host's package manager.</summary>
+    public static string InstallCommand(string? packageManager, params string[] packages) => packageManager switch
+    {
+        "pacman" => $"sudo pacman -S --needed --noconfirm {string.Join(' ', packages)}",
+        "apt-get" => $"sudo apt-get update && sudo apt-get install -y {string.Join(' ', packages)}",
+        "dnf" => $"sudo dnf install -y {string.Join(' ', packages)}",
+        "zypper" => $"sudo zypper install -y {string.Join(' ', packages)}",
+        "apk" => $"sudo apk add {string.Join(' ', packages)}",
+        _ => $"install {string.Join(", ", packages)} with the system's package manager",
+    };
+
     public static IReadOnlyList<RootStep> RootCommandsFor(HostInventory inv)
     {
         var cmds = new List<RootStep>();
-        string Install(params string[] packages) => inv.PackageManager switch
-        {
-            "pacman" => $"sudo pacman -S --needed --noconfirm {string.Join(' ', packages)}",
-            "apt-get" => $"sudo apt-get update && sudo apt-get install -y {string.Join(' ', packages)}",
-            "dnf" => $"sudo dnf install -y {string.Join(' ', packages)}",
-            "zypper" => $"sudo zypper install -y {string.Join(' ', packages)}",
-            "apk" => $"sudo apk add {string.Join(' ', packages)}",
-            _ => $"install {string.Join(", ", packages)} with the system's package manager",
-        };
+        string Install(params string[] packages) => InstallCommand(inv.PackageManager, packages);
 
         var packages = new List<string>();
         if (inv.Git is null)
@@ -634,7 +637,7 @@ public static partial class HostSetup
         return $"SDK {sdk}" + (req.RuntimeMajors.Count > 0 ? $", runtimes {string.Join(", ", req.RuntimeMajors.Select(x => $"{x}.0"))}" : "");
     }
 
-    private static async Task<ScriptResult> InventoryAsync(Remote remote, string installDir, CancellationToken ct)
+    internal static async Task<ScriptResult> InventoryAsync(Remote remote, string installDir, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(180));

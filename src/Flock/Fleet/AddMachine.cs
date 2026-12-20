@@ -376,7 +376,7 @@ public static class AddMachine
         return colon > 0 && ssh.StartsWith("ssh://", StringComparison.Ordinal) ? d[..colon] : d;
     }
 
-    private static BashScript ProbeScript(Remote remote) => remote.NewScript().Line("""
+    internal static BashScript ProbeScript(Remote remote) => remote.NewScript().Line("""
         echo "user=$(id -un)"
         if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then echo usersystemd=yes; else echo usersystemd=no; fi
         l="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"; [ -n "$l" ] && echo "linger=$l"

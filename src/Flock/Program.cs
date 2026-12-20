@@ -183,9 +183,16 @@ var fleetUpdate = new Command("update",
 };
 fleetUpdate.SetAction((parse, ct) => Flock.Fleet.FleetUpdate.CommandAsync(parse.GetValue(fleetFileOption), parse.GetValue(updateNamesArg) ?? [],
     parse.GetValue(caDirOption), parse.GetValue(addJoinWaitOption), Console.Out, Console.Error, ct, parse.GetValue(updateForceOption)));
+var doctorNamesArg = new Argument<string[]>("machines") { Description = "Only these machines (default: every machine in machines.json)", Arity = ArgumentArity.ZeroOrMore };
+var fleetDoctor = new Command("doctor",
+    "Check every machine add-machine set up (store, SSH, agent build, .NET and tools for the repository here, Docker, linger, ports, disk, clock) and print the exact fixes")
+{
+    doctorNamesArg,
+};
+fleetDoctor.SetAction((parse, ct) => Flock.Fleet.FleetDoctor.RunAsync(parse.GetValue(fleetFileOption), parse.GetValue(doctorNamesArg) ?? [], Console.Out, Console.Error, ct));
 var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
 {
-    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate,
+    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetDoctor,
 };
 
 var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };

@@ -131,7 +131,7 @@ public static class FleetUpdate
     }
 
     /// <summary>The machines (with their build) and membership rows the store knows of, or null when it cannot be read.</summary>
-    private static async Task<(MachineView[] Machines, IReadOnlyList<MemberInfo> Members)?> OnlineAsync(FleetConfig cfg, FleetTls tls,
+    internal static async Task<(MachineView[] Machines, IReadOnlyList<MemberInfo> Members)?> OnlineAsync(FleetConfig cfg, FleetTls tls,
         string? fleetFile, Action<string> log, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
