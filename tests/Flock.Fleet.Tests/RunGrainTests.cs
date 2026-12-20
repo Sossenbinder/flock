@@ -82,11 +82,16 @@ public sealed class FleetClusterFixture : IAsyncLifetime
 {
     public TestCluster Cluster { get; private set; } = null!;
 
+    /// <summary>Where the silos' content stores live: one directory per silo name.</summary>
+    public static readonly string StoreRoot = Path.Combine(Path.GetTempPath(), "flock-fleet-stores-" + Guid.NewGuid().ToString("N")[..10]);
+
     private sealed class SiloConfig : ISiloConfigurator
     {
         public void Configure(ISiloBuilder silo)
         {
             FleetConfig.AddFleetPlacement(silo, transient: false);
+            // Each silo plays one machine with its own store, named after the silo (as an agent's silo is named after its machine).
+            silo.Services.AddSingleton(sp => new ContentStore(Path.Combine(StoreRoot, sp.GetRequiredService<ILocalSiloDetails>().Name)));
             silo.Services.AddGrainStorage(FleetStorage.Name, (sp, _) => ActivatorUtilities.CreateInstance<SharedStorage>(sp));
             silo.Services.Configure<RunGrainOptions>(o =>
             {
@@ -115,6 +120,7 @@ public sealed class FleetClusterFixture : IAsyncLifetime
     {
         await Cluster.StopAllSilosAsync();
         await Cluster.DisposeAsync();
+        try { Directory.Delete(StoreRoot, recursive: true); } catch { /* best effort */ }
     }
 }
 

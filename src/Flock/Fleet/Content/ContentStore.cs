@@ -203,6 +203,13 @@ public sealed class ContentStore
         return result.ToArray();
     }
 
+    /// <summary>How many bytes of <paramref name="id"/> the writer has sent so far (0 when none): where it goes on.</summary>
+    public long Partial(string writer, string id)
+    {
+        var tmp = Path.Combine(TmpDir, $"{id}.{writer}");
+        return IsWriter(writer) && ContentId.IsValid(id) && File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
+    }
+
     /// <summary>Adds a local file (a TRX result) to the store and returns its id.</summary>
     public string Add(string path)
     {

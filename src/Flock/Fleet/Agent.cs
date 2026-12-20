@@ -84,13 +84,15 @@ public static class AgentCommand
         var advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
         var monitor = new ResourceMonitor();
         monitor.Sample();
+        // One store for the agent's life: it outlives a silo that rejoins, and its "last received" with it.
+        var store = new ContentStore(Path.Combine(flockHome, "store"));
 
         var backoff = TimeSpan.FromSeconds(5);
         var generation = 0;
         while (!ct.IsCancellationRequested)
         {
             generation++;
-            using var host = BuildHost(cfg, tls, options, monitor, advertise);
+            using var host = BuildHost(cfg, tls, options, monitor, store, advertise);
             var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Flock.Agent");
             try
             {
@@ -128,11 +130,13 @@ public static class AgentCommand
         return ExitCodes.Passed;
     }
 
-    private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, System.Net.IPAddress advertise)
+    private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, ContentStore store,
+        System.Net.IPAddress advertise)
     {
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         FleetLogging.Configure(builder.Logging);
         builder.Services.AddSingleton(monitor);
+        builder.Services.AddSingleton(store);
         builder.Services.AddSingleton(tls);
         builder.Services.AddSingleton(options);
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(60));

@@ -163,13 +163,15 @@ public sealed record FleetConfig(
     }
 
     /// <summary>
-    /// What every silo that hosts fleet grains needs for their placement: its transient flag as silo metadata, and the
-    /// filter that keeps coordinators on machines that stay (<see cref="StablePlacement"/>).
+    /// What every silo that hosts fleet grains needs for their placement: its transient flag as silo metadata, the
+    /// filter that keeps coordinators on machines that stay (<see cref="StablePlacement"/>), and the one that keeps a
+    /// machine's content grain on that machine (<see cref="OnMachineAttribute"/>).
     /// </summary>
     public static void AddFleetPlacement(ISiloBuilder silo, bool transient)
     {
         silo.UseSiloMetadata(new Dictionary<string, string> { [StablePlacement.TransientKey] = transient ? "true" : "false" });
         silo.Services.AddPlacementFilter<PreferStableSilosStrategy, PreferStableSilosDirector>(ServiceLifetime.Singleton);
+        silo.Services.AddPlacementFilter<OnMachineStrategy, OnMachineDirector>(ServiceLifetime.Singleton);
     }
 
     public void ConfigureClient(IClientBuilder client, FleetTls tls)
