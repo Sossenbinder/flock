@@ -96,6 +96,9 @@ public sealed class BootstrapTests : IDisposable
         var cfg = FleetConfig.Load(fleetFile);
         Assert.Equal((11311, 30311), (cfg.SiloPort, cfg.GatewayPort));
         Assert.Contains("\"siloPort\": 11311", File.ReadAllText(fleetFile));
+        // Its certificate goes next to it, not into this user's ~/.config/flock/fleet.
+        Assert.Equal(_dir.Combine("new", "fleet"), cfg.TlsDir);
+        Assert.True(File.Exists(_dir.Combine("new", "fleet", FleetCerts.NodeKey)));
         // A new fleet pushes its code, so this machine needs no inbound port.
         Assert.Equal("push", cfg.Transfer);
     }

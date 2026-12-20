@@ -116,7 +116,10 @@ public static class Bootstrap
                 log.WriteLine($"flock: '{name}' may only contain letters, digits, '.', '_' and '-' (--name)");
                 return ExitCodes.Usage;
             }
-            var tlsDir = existing is not null && Text(existing, "tlsDir") is { } t ? FleetConfig.ExpandHome(t) : FleetConfig.DefaultTlsDir;
+            // Next to the fleet.json it belongs to: for the default file that is ~/.config/flock/fleet, and a fleet.json
+            // elsewhere (another fleet, a test) never touches this user's own.
+            var tlsDir = existing is not null && Text(existing, "tlsDir") is { } t ? FleetConfig.ExpandHome(t)
+                : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(fleetFile))!, "fleet");
             var nodeCert = Path.Combine(tlsDir, FleetCerts.NodeCert);
             var nodeKey = Path.Combine(tlsDir, FleetCerts.NodeKey);
             if (File.Exists(nodeCert) && File.Exists(nodeKey) && AddMachine.CertificateFits(File.ReadAllText(nodeCert), ca, name, [advertise])
