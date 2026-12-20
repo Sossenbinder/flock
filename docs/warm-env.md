@@ -16,7 +16,8 @@ Today every shard starts its own Postgres, Neo4j, MinIO and Redis containers thr
    `samples/aspire-env` does.
 4. **Shard process.** flock passes every variable from the environment file to each shard's `dotnet test`, plus `FLOCK_SHARD_ID`: lowercase `[a-z0-9]`, starts with a letter, at most 30 characters, unique per shard attempt.
 5. **Repo side.** When `FLOCK_SHARD_ID` and the variables the fixtures need are both set, fixtures use the warm services and create their own isolated namespace instead of starting containers:
-   - Postgres: a database `s_<FLOCK_SHARD_ID>`
+   - Postgres: a database `s_<FLOCK_SHARD_ID>` (one per process-wide fixture; a fixture per test class needs a
+     suffix of its own, because one shard can hold several classes and their fixtures start in parallel)
    - Neo4j: a database `s<FLOCK_SHARD_ID>` (needs Neo4j Enterprise; use the `-enterprise` tag of the version the tests use today, with the eval licence)
 
    Each fixture drops its namespace when it is disposed. When the variables are absent, behaviour is exactly as today. Redis and MinIO keep their per-shard Testcontainers (they start fast); out of scope here.
