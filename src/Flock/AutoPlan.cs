@@ -184,7 +184,61 @@ public sealed class TimingStore
             }
             catch (Exception ex) when (ex is JsonException or IOException) { }
         }
+        store.SeedSamplesFromTrx(runs);
         return store;
+    }
+
+    /// <summary>
+    /// Wall-time samples for projects that have none, from the TRX files of the newest earlier run that has them: each
+    /// first attempt's file (not <c>.attemptN.trx</c>) gives the run's start-to-finish time against its tests' time.
+    /// So a repository with runs from before flock planned (a plan from elsewhere) is split from its first planned run.
+    /// </summary>
+    public void SeedSamplesFromTrx(string runsDir)
+    {
+        var want = Projects.Where(p => p.Value.Shards.Count == 0).Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
+        if (want.Count == 0 || !Directory.Exists(runsDir))
+            return;
+        foreach (var run in Directory.GetDirectories(runsDir).OrderDescending(StringComparer.Ordinal))
+        {
+            var found = new Dictionary<string, List<ShardSample>>(StringComparer.Ordinal);
+            foreach (var trx in Directory.EnumerateFiles(run, "*.trx", SearchOption.AllDirectories)
+                         .Where(f => !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f), @"\.attempt\d+\.trx$")))
+            {
+                if (TrxSample(trx) is { } x && want.Contains(x.Project))
+                    (found.TryGetValue(x.Project, out var l) ? l : found[x.Project] = []).Add(x.Sample);
+            }
+            foreach (var (project, samples) in found)
+            {
+                Projects[project].Shards = samples;
+                want.Remove(project);
+            }
+            if (want.Count == 0)
+                return;
+        }
+    }
+
+    /// <summary>The project (assembly name), and wall time against summed test time, of one TRX file; null when unreadable.</summary>
+    public static (string Project, ShardSample Sample)? TrxSample(string path)
+    {
+        try
+        {
+            var doc = System.Xml.Linq.XDocument.Load(path);
+            var ns = doc.Root!.Name.Namespace;
+            var times = doc.Root.Element(ns + "Times");
+            var codeBase = doc.Root.Descendants(ns + "TestMethod").Select(m => (string?)m.Attribute("codeBase")).FirstOrDefault(c => c is not null);
+            if (times is null || codeBase is null ||
+                !DateTimeOffset.TryParse((string?)times.Attribute("start"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var start) ||
+                !DateTimeOffset.TryParse((string?)times.Attribute("finish"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var finish))
+                return null;
+            var testSeconds = doc.Root.Descendants(ns + "UnitTestResult")
+                .Select(r => TimeSpan.TryParse((string?)r.Attribute("duration"), System.Globalization.CultureInfo.InvariantCulture, out var d) ? d.TotalSeconds : 0).Sum();
+            var wall = (finish - start).TotalSeconds;
+            if (wall <= 0 || testSeconds <= 0)
+                return null;
+            var project = Path.GetFileNameWithoutExtension(codeBase.Replace('\\', '/').Split('/')[^1]);
+            return (project, new ShardSample(Math.Round(wall, 1), Math.Round(testSeconds, 3)));
+        }
+        catch (Exception ex) when (ex is IOException or System.Xml.XmlException or UnauthorizedAccessException) { return null; }
     }
 
     public void Save(string flockDir)

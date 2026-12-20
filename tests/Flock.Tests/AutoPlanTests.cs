@@ -155,6 +155,20 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Runs_from_before_flock_planned_give_wall_time_samples_from_their_TRX_files()
+    {
+        using var tmp = new TempDir();
+        var run = tmp.Combine("runs", "20261216-055501-46b38c");
+        Directory.CreateDirectory(Path.Combine(run, "desktop"));
+        File.WriteAllText(Path.Combine(run, "class-timings.json"), """{ "version": 1, "projects": { "Cloud.Tests": { "Cloud.Tests.Media.UploadTests": 1.75 } } }""");
+        File.Copy(TestPaths.TestData("sample.trx"), Path.Combine(run, "desktop", "Cloud.Tests-shard-1.trx"));
+        File.Copy(TestPaths.TestData("sample.trx"), Path.Combine(run, "desktop", "Cloud.Tests-shard-1.attempt2.trx"));
+        var sample = Assert.Single(TimingStore.Load(tmp.Path).Projects["Cloud.Tests"].Shards);
+        Assert.Equal(9, sample.WallSeconds);
+        Assert.True(sample.ClassSeconds > 0);
+    }
+
+    [Fact]
     public async Task Test_projects_are_found_in_the_snapshot_and_remembered_until_a_project_file_changes()
     {
         using var repo = new TempDir();
