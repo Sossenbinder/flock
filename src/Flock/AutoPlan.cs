@@ -1,0 +1,449 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using CliWrap;
+using CliWrap.Buffered;
+
+namespace Flock;
+
+/// <summary>
+/// A repository's own defaults for <c>flock test</c> without <c>--plan</c>: <c>.flock.json</c> at the repository root,
+/// checked in. Every field is optional; a repository without the file still gets a plan.
+/// </summary>
+public sealed record RepoSettings(
+    string? RepoName = null,
+    string? Runsettings = null,
+    string? Filter = null,
+    EnvironmentSpec? Environment = null,
+    IReadOnlyList<string>? Requires = null,
+    IReadOnlyList<string>? TestProjects = null,
+    IReadOnlyList<string>? Exclude = null,
+    double ShardSeconds = RepoSettings.DefaultShardSeconds,
+    IReadOnlyDictionary<string, ProjectSettings>? Projects = null)
+{
+    public const string FileName = ".flock.json";
+
+    /// <summary>The wall time a shard aims at: a project whose tests take longer is split by class.</summary>
+    public const double DefaultShardSeconds = 120;
+}
+
+/// <summary>Per test project (keyed by the csproj file name without extension) in <c>.flock.json</c>.</summary>
+public sealed record ProjectSettings(int? Shards = null, IReadOnlyList<string>? Requires = null);
+
+public static class RepoSettingsFile
+{
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip,
+    };
+
+    private sealed class Raw
+    {
+        public string? RepoName { get; set; }
+        public string? Runsettings { get; set; }
+        public string? Filter { get; set; }
+        public RawEnvironment? Environment { get; set; }
+        public List<string?>? Requires { get; set; }
+        public List<string?>? TestProjects { get; set; }
+        public List<string?>? Exclude { get; set; }
+        public double? ShardSeconds { get; set; }
+        public Dictionary<string, RawProject?>? Projects { get; set; }
+    }
+
+    private sealed class RawEnvironment
+    {
+        public string? AppHost { get; set; }
+        public int? ReadyTimeoutSeconds { get; set; }
+    }
+
+    private sealed class RawProject
+    {
+        public int? Shards { get; set; }
+        public List<string?>? Requires { get; set; }
+    }
+
+    public static RepoSettings Load(string repoRoot)
+    {
+        var path = Path.Combine(repoRoot, RepoSettings.FileName);
+        return File.Exists(path) ? Parse(File.ReadAllText(path)) : new RepoSettings();
+    }
+
+    public static RepoSettings Parse(string json)
+    {
+        Raw? raw;
+        try { raw = JsonSerializer.Deserialize<Raw>(json, Options); }
+        catch (JsonException ex) { throw new PlanException($"{RepoSettings.FileName} is not valid JSON: {ex.Message}"); }
+        if (raw is null)
+            return new RepoSettings();
+
+        var f = RepoSettings.FileName;
+        if (raw.RepoName is not null && !PlanParser.SafeName().IsMatch(raw.RepoName))
+            throw new PlanException($"{f}: repoName '{raw.RepoName}' may only contain letters, digits, '.', '_' and '-'");
+        if (raw.Runsettings is not null)
+            PlanParser.ValidateRelativePath(raw.Runsettings, $"{f}: runsettings");
+        foreach (var p in raw.TestProjects ?? [])
+        {
+            PlanParser.ValidateRelativePath(p ?? "", $"{f}: testProjects entry");
+            if (!p!.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                throw new PlanException($"{f}: testProjects entry '{p}' must be a .csproj file");
+        }
+        if (raw.ShardSeconds is { } s && (double.IsNaN(s) || s < 10))
+            throw new PlanException($"{f}: shardSeconds must be at least 10");
+
+        var environment = raw.Environment is { } env ? PlanParser.ParseEnvironment(env.AppHost, env.ReadyTimeoutSeconds, $"{f}: environment") : null;
+
+        var projects = new Dictionary<string, ProjectSettings>(StringComparer.Ordinal);
+        foreach (var (name, p) in raw.Projects ?? [])
+        {
+            if (p is null)
+                continue;
+            if (p.Shards is < 1)
+                throw new PlanException($"{f}: projects.{name}.shards must be at least 1");
+            projects[name] = new ProjectSettings(p.Shards, PlanParser.ParseRequires(p.Requires, $"{f}: projects.{name}.requires").ToList());
+        }
+
+        return new RepoSettings(
+            raw.RepoName,
+            raw.Runsettings,
+            string.IsNullOrWhiteSpace(raw.Filter) ? null : raw.Filter.Trim(),
+            environment,
+            PlanParser.ParseRequires(raw.Requires, $"{f}: requires").ToList(),
+            raw.TestProjects?.Select(p => p!).ToList(),
+            raw.Exclude?.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e!.Trim()).ToList(),
+            raw.ShardSeconds ?? RepoSettings.DefaultShardSeconds,
+            projects);
+    }
+}
+
+/// <summary>
+/// What earlier runs measured, per test project: each class's summed test durations, and per shard its wall time
+/// against the class time it held (so a shard's wall time can be estimated as start-up plus a share of the class time;
+/// xUnit runs classes in parallel, so class time is not wall time). <c>.flock/timings.json</c>, updated after every run.
+/// </summary>
+public sealed class TimingStore
+{
+    public const string FileName = "timings.json";
+
+    public int Version { get; set; } = 1;
+    public SortedDictionary<string, ProjectTimings> Projects { get; set; } = new(StringComparer.Ordinal);
+
+    public sealed class ProjectTimings
+    {
+        public SortedDictionary<string, double> Classes { get; set; } = new(StringComparer.Ordinal);
+        /// <summary>The last run's shards of this project that ran in full on their first attempt.</summary>
+        public List<ShardSample> Shards { get; set; } = [];
+    }
+
+    public sealed record ShardSample(double WallSeconds, double ClassSeconds);
+
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+    };
+
+    /// <summary>
+    /// The store in <paramref name="flockDir"/>, or, the first time, one seeded from the class-timings.json files of
+    /// earlier runs (oldest first, so the newest value of a class wins).
+    /// </summary>
+    public static TimingStore Load(string flockDir)
+    {
+        var path = Path.Combine(flockDir, FileName);
+        try
+        {
+            if (File.Exists(path) && JsonSerializer.Deserialize<TimingStore>(File.ReadAllText(path), Json) is { } s)
+                return s;
+        }
+        catch (JsonException) { }
+
+        var store = new TimingStore();
+        var runs = Path.Combine(flockDir, "runs");
+        if (!Directory.Exists(runs))
+            return store;
+        foreach (var file in Directory.GetDirectories(runs).Order(StringComparer.Ordinal)
+                     .Select(d => Path.Combine(d, "class-timings.json")).Where(File.Exists))
+        {
+            try
+            {
+                if (JsonSerializer.Deserialize<ClassTimings>(File.ReadAllText(file), Results.Json) is not { } ct)
+                    continue;
+                foreach (var (project, classes) in ct.Projects)
+                {
+                    var p = store.Projects.TryGetValue(project, out var x) ? x : store.Projects[project] = new ProjectTimings();
+                    foreach (var (c, sec) in classes)
+                        p.Classes[c] = sec;
+                }
+            }
+            catch (Exception ex) when (ex is JsonException or IOException) { }
+        }
+        return store;
+    }
+
+    public void Save(string flockDir)
+    {
+        Directory.CreateDirectory(flockDir);
+        var path = Path.Combine(flockDir, FileName);
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    /// <summary>
+    /// Takes in one run: a project every shard of which left results gets this run's class list (classes that are gone
+    /// drop out); otherwise its classes are merged. Shards whose first attempt ran in full become the wall-time samples.
+    /// </summary>
+    public void Record(IReadOnlyList<Shard> plan, ScheduleResult schedule, ClassTimings run)
+    {
+        foreach (var group in plan.GroupBy(s => s.ProjectStem))
+        {
+            var stem = group.Key;
+            if (!run.Projects.TryGetValue(stem, out var classes) || classes.Count == 0)
+                continue;
+            var p = Projects.TryGetValue(stem, out var x) ? x : Projects[stem] = new ProjectTimings();
+            var shardIds = group.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            var finals = schedule.Attempts.Where(a => shardIds.Contains(a.Shard.Id)).GroupBy(a => a.Shard.Id).ToList();
+            var complete = finals.Count == shardIds.Count &&
+                           finals.All(g => g.Any(a => a.TrxPath is not null && File.Exists(a.TrxPath)));
+            if (complete)
+                p.Classes = new SortedDictionary<string, double>(classes, StringComparer.Ordinal);
+            else
+                foreach (var (c, sec) in classes)
+                    p.Classes[c] = sec;
+
+            var samples = new List<ShardSample>();
+            foreach (var g in finals)
+            {
+                var first = g.OrderBy(a => a.Attempt).First();
+                if (first.Attempt != 1 || first.Outcome is not (AttemptOutcome.Passed or AttemptOutcome.Failed) ||
+                    Results.MergedResults([first]) is not { } r)
+                    continue;
+                var classSeconds = r.Tests.Sum(t => t.Final.Duration.TotalSeconds);
+                if (classSeconds > 0)
+                    samples.Add(new ShardSample(Math.Round(first.Duration.TotalSeconds, 1), Math.Round(classSeconds, 3)));
+            }
+            if (samples.Count > 0)
+                p.Shards = samples;
+        }
+    }
+}
+
+/// <summary>
+/// Makes the shard plan for <c>flock test</c> without <c>--plan</c>: the repository's test projects, each split by
+/// class into shards of about <see cref="RepoSettings.ShardSeconds"/> from the timings of earlier runs.
+/// </summary>
+public static class AutoPlan
+{
+    public sealed record Result(TestPlan Plan, IReadOnlyList<string> Notes);
+
+    public static async Task<Result> CreateAsync(string repoRoot, string commit, Action<string> log, CancellationToken ct)
+    {
+        var settings = RepoSettingsFile.Load(repoRoot);
+        var flockDir = Path.Combine(repoRoot, ".flock");
+        var projects = settings.TestProjects ?? await TestProjectFinder.FindAsync(repoRoot, commit, flockDir, log, ct);
+        var excluded = settings.Exclude ?? [];
+        projects = projects.Where(p => !excluded.Contains(p, StringComparer.Ordinal) &&
+                                       !excluded.Contains(StemOf(p), StringComparer.Ordinal)).ToList();
+        if (projects.Count == 0)
+            throw new PlanException($"no test projects found in this repository (name them in {RepoSettings.FileName}: \"testProjects\")");
+        var repoName = settings.RepoName ?? SafeId(Path.GetFileName(repoRoot.TrimEnd('/')));
+        return Build(repoName, settings, projects, TimingStore.Load(flockDir));
+    }
+
+    public static string StemOf(string project) => Path.GetFileNameWithoutExtension(project.Split('/')[^1]);
+
+    private static string SafeId(string s)
+    {
+        var id = Regex.Replace(s, "[^A-Za-z0-9._-]", "-").TrimStart('.', '_', '-');
+        return id.Length == 0 ? "repo" : id;
+    }
+
+    /// <summary>Wall seconds of a shard holding <c>classSeconds</c> of tests: start-up plus a rate, fitted to the samples.</summary>
+    public static (double Startup, double Rate)? Model(IReadOnlyList<TimingStore.ShardSample> samples)
+    {
+        var s = samples.Where(x => x.ClassSeconds > 0 && x.WallSeconds > 0).ToList();
+        if (s.Count == 0)
+            return null;
+        var mean = (c: s.Average(x => x.ClassSeconds), w: s.Average(x => x.WallSeconds));
+        var cov = s.Sum(x => (x.ClassSeconds - mean.c) * (x.WallSeconds - mean.w));
+        var var_ = s.Sum(x => (x.ClassSeconds - mean.c) * (x.ClassSeconds - mean.c));
+        if (s.Count >= 2 && var_ > 1e-9 && cov / var_ is var rate and > 0 && mean.w - rate * mean.c is var startup and >= 0)
+            return (startup, rate);
+        return (0, s.Sum(x => x.WallSeconds) / s.Sum(x => x.ClassSeconds));
+    }
+
+    public static Result Build(string repoName, RepoSettings settings, IReadOnlyList<string> projects, TimingStore timings)
+    {
+        var notes = new List<string>();
+        var shards = new List<Shard>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var project in projects.Order(StringComparer.Ordinal))
+        {
+            var stem = StemOf(project);
+            var own = settings.Projects?.GetValueOrDefault(stem);
+            var requires = (settings.Requires ?? []).Concat(own?.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
+            var known = timings.Projects.GetValueOrDefault(stem);
+            var classes = known?.Classes.Where(c => c.Value >= 0).ToList() ?? [];
+            var model = known is null ? null : Model(known.Shards);
+
+            int count;
+            if (classes.Count == 0)
+                count = 1;
+            else if (own?.Shards is { } fixedCount)
+                count = fixedCount;
+            else if (model is { } m)
+                count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / settings.ShardSeconds - 1e-6);
+            else
+                count = 1;
+            var groups = ClassGroups(classes.Select(c => c.Key).ToList());
+            count = Math.Clamp(count, 1, Math.Max(1, groups.Count));
+
+            string NewId(string id)
+            {
+                var safe = SafeId(id);
+                var unique = safe;
+                for (var i = 2; !ids.Add(unique); i++)
+                    unique = $"{safe}.{i}";
+                return unique;
+            }
+
+            double? Estimate(double classSeconds) => model is { } mm ? Math.Round(mm.Startup + mm.Rate * classSeconds, 1) : null;
+            var weights = classes.ToDictionary(c => c.Key, c => c.Value, StringComparer.Ordinal);
+
+            if (count == 1)
+            {
+                shards.Add(new Shard(NewId(stem), project, settings.Filter, Estimate(classes.Sum(c => c.Value)), requires.Count == 0 ? null : requires));
+                continue;
+            }
+
+            // Longest group first onto the lightest shard. The last shard is "everything not in the others", so a class
+            // added since the timings were taken still runs, there.
+            var all = Enumerable.Range(0, count).Select(_ => (classes: new List<string>(), seconds: 0.0)).ToArray();
+            foreach (var g in groups.OrderByDescending(g => g.Sum(c => weights[c])).ThenBy(g => g[0], StringComparer.Ordinal))
+            {
+                var i = Enumerable.Range(0, count).MinBy(i => (all[i].seconds, all[i].classes.Count));
+                all[i].classes.AddRange(g);
+                all[i].seconds += g.Sum(c => weights[c]);
+            }
+            var bins = all.Where(b => b.classes.Count > 0).ToArray();
+            if (bins.Length < 2)
+            {
+                shards.Add(new Shard(NewId(stem), project, settings.Filter, Estimate(classes.Sum(c => c.Value)), requires.Count == 0 ? null : requires));
+                continue;
+            }
+            count = bins.Length;
+            var rest = bins.OrderBy(b => b.classes.Count).Last();
+            var listed = bins.Where(b => !ReferenceEquals(b.classes, rest.classes)).ToList();
+            var n = 0;
+            foreach (var b in listed)
+                shards.Add(new Shard(NewId($"{stem}-{++n}"), project,
+                    Combine(settings.Filter, string.Join("|", b.classes.Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName~{Retry.Escape(c + ".")}"))),
+                    Estimate(b.seconds), requires.Count == 0 ? null : requires));
+            shards.Add(new Shard(NewId($"{stem}-{++n}"), project,
+                Combine(settings.Filter, string.Join("&", listed.SelectMany(b => b.classes).Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName!~{Retry.Escape(c + ".")}"))),
+                Estimate(rest.seconds), requires.Count == 0 ? null : requires));
+            notes.Add($"{stem} in {count} shards by the class timings of earlier runs");
+        }
+
+        foreach (var p in projects.Select(StemOf).Where(s => !timings.Projects.ContainsKey(s)).Order(StringComparer.Ordinal))
+            notes.Add($"{p}: no timings yet, one shard (later runs split it when it is long)");
+        return new Result(new TestPlan(repoName, settings.Runsettings, shards, settings.Environment), notes);
+    }
+
+    private static string Combine(string? baseFilter, string part) => baseFilter is null ? part : $"({baseFilter})&({part})";
+
+    /// <summary>
+    /// Classes grouped so that no class's filter (<c>FullyQualifiedName~Ns.A.</c>, a substring match) can match a test of
+    /// a class in another group: <c>Tests.A</c> and <c>Integration.Tests.A</c> stay together.
+    /// </summary>
+    public static IReadOnlyList<IReadOnlyList<string>> ClassGroups(IReadOnlyList<string> classes)
+    {
+        var parent = Enumerable.Range(0, classes.Count).ToArray();
+        int Find(int i) => parent[i] == i ? i : parent[i] = Find(parent[i]);
+        for (var i = 0; i < classes.Count; i++)
+            for (var j = 0; j < classes.Count; j++)
+                if (i != j && (classes[j] + ".").Contains(classes[i] + ".", StringComparison.Ordinal))
+                    parent[Find(i)] = Find(j);
+        return Enumerable.Range(0, classes.Count).GroupBy(Find)
+            .Select(g => (IReadOnlyList<string>)g.Select(i => classes[i]).Order(StringComparer.Ordinal).ToList())
+            .ToList();
+    }
+}
+
+/// <summary>
+/// The repository's test projects: every tracked or new <c>.csproj</c> in the snapshot whose MSBuild evaluation says
+/// <c>IsTestProject</c> (read from the project file when evaluation says nothing, e.g. before a restore). The answer is
+/// kept in <c>.flock/test-projects.json</c> until a project, props or targets file changes.
+/// </summary>
+public static partial class TestProjectFinder
+{
+    private sealed record Cache(string Key, List<string> Projects);
+
+    [GeneratedRegex("""Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|Sdk\s*=\s*"MSTest\.Sdk|Include\s*=\s*"(xunit|xunit\.v3|NUnit|MSTest|MSTest\.TestFramework|TUnit)"\s""", RegexOptions.IgnoreCase)]
+    private static partial Regex TestMarker();
+
+    public static async Task<IReadOnlyList<string>> FindAsync(string repoRoot, string commit, string flockDir, Action<string> log, CancellationToken ct)
+    {
+        var tree = await Git.RunAsync(repoRoot, ["ls-tree", "-r", "--full-tree", commit], ct);
+        var relevant = tree.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Split('\t', 2))
+            .Where(p => p.Length == 2 && (p[1].EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                                          p[1].EndsWith(".props", StringComparison.OrdinalIgnoreCase) ||
+                                          p[1].EndsWith(".targets", StringComparison.OrdinalIgnoreCase) ||
+                                          p[1].EndsWith("global.json", StringComparison.Ordinal)))
+            .ToList();
+        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1])))));
+        var cacheFile = Path.Combine(flockDir, "test-projects.json");
+        try
+        {
+            if (File.Exists(cacheFile) && JsonSerializer.Deserialize<Cache>(File.ReadAllText(cacheFile), Results.Json) is { } c && c.Key == key)
+                return c.Projects;
+        }
+        catch (JsonException) { }
+
+        var csprojs = relevant.Select(p => p[1]).Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)).ToList();
+        log($"finding the test projects among {csprojs.Count} project files (kept until a project file changes)");
+        var found = new System.Collections.Concurrent.ConcurrentBag<string>();
+        await Parallel.ForEachAsync(csprojs, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
+        {
+            if (await IsTestProjectAsync(repoRoot, p, token))
+                found.Add(p);
+        });
+        var projects = found.Order(StringComparer.Ordinal).ToList();
+        Directory.CreateDirectory(flockDir);
+        await File.WriteAllTextAsync(cacheFile, JsonSerializer.Serialize(new Cache(key, projects), Results.Json), ct);
+        return projects;
+    }
+
+    private static async Task<bool> IsTestProjectAsync(string repoRoot, string project, CancellationToken ct)
+    {
+        var full = Path.Combine(repoRoot, project);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            var r = await Cli.Wrap("dotnet")
+                .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject"])
+                .WithWorkingDirectory(repoRoot)
+                .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1"))
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteBufferedAsync(timeout.Token);
+            var value = r.StandardOutput.Trim();
+            if (r.ExitCode == 0 && value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (r.ExitCode == 0 && value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            // dotnet missing or the evaluation failed: read the file.
+        }
+        return File.Exists(full) && IsTestProjectText(await File.ReadAllTextAsync(full, ct));
+    }
+
+    public static bool IsTestProjectText(string csproj) => TestMarker().IsMatch(csproj);
+}

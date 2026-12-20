@@ -11,12 +11,14 @@ var hostsOption = new Option<string?>("--hosts-file")
 var doctor = new Command("doctor", "Check every configured host: SSH, git, dotnet SDKs and docker");
 doctor.SetAction((parse, ct) => Doctor.RunAsync(parse.GetValue(hostsOption), Console.Out, Console.Error, ct));
 
-var planOption = new Option<string>("--plan") { Description = "Shard plan JSON (docs/plan-schema.md)", Required = true };
+var planOption = new Option<string?>("--plan") { Description = "Shard plan JSON (docs/plan-schema.md); default: made from the repository's test projects, .flock.json and earlier runs' timings" };
 var jsonOption = new Option<bool>("--json") { Description = "Print the summary as JSON and write summary.json" };
 var hostOption = new Option<string?>("--host") { Description = "Only use these hosts (comma-separated names)" };
 var busyOption = new Option<bool>("--include-busy") { Description = "Also use hosts whose load is at or above 0.75 x CPUs" };
 
-var fleetOption = new Option<bool>("--fleet") { Description = "Run on the Orleans fleet (flock agent on each machine) instead of over SSH; see docs/fleet.md" };
+var fleetOption = new Option<bool>("--fleet") { Description = "Only the Orleans fleet (default: the fleet when an agent is online, else SSH hosts, else this machine); see docs/fleet.md" };
+var sshOption = new Option<bool>("--ssh") { Description = "Only the SSH hosts of hosts.json" };
+var localOption = new Option<bool>("--local") { Description = "Only this machine" };
 var fleetFileOption = new Option<string?>("--fleet-file")
 {
     Description = $"Fleet config (default: {Flock.Fleet.FleetConfig.DefaultPath}); implies --fleet for flock test",
@@ -32,20 +34,28 @@ var clientAdvertiseOption = new Option<string?>("--advertise")
     Description = "Fleet: the address agents reach this machine at for the snapshot and results (default: fleet.json advertise)",
 };
 var clientPortOption = new Option<int?>("--client-port") { Description = "Fleet: the port for the snapshot and results (default: fleet.json clientPort, 7480)" };
-var test = new Command("test", "Run a shard plan across the configured hosts")
+var test = new Command("test", "Run the repository's tests across the fleet, the SSH hosts or this machine")
 {
-    planOption, jsonOption, hostOption, busyOption, fleetOption, agentWaitOption, clientAdvertiseOption, clientPortOption,
+    planOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption, clientAdvertiseOption, clientPortOption,
 };
+test.Validators.Add(r =>
+{
+    if (new[] { r.GetValue(fleetOption), r.GetValue(sshOption), r.GetValue(localOption) }.Count(x => x) > 1)
+        r.AddError("--fleet, --ssh and --local exclude each other");
+});
 test.SetAction((parse, ct) =>
 {
     var hostNames = HostNames(parse.GetValue(hostOption));
     var options = new TestRunOptions(
-        parse.GetValue(planOption)!,
+        parse.GetValue(planOption),
         parse.GetValue(jsonOption),
         hostNames,
         parse.GetValue(busyOption),
         parse.GetValue(hostsOption),
-        Fleet: parse.GetValue(fleetOption) || parse.GetValue(fleetFileOption) is not null,
+        Mode: parse.GetValue(fleetOption) || parse.GetValue(fleetFileOption) is not null ? RunMode.Fleet
+            : parse.GetValue(sshOption) ? RunMode.Ssh
+            : parse.GetValue(localOption) ? RunMode.Local
+            : RunMode.Auto,
         FleetFile: parse.GetValue(fleetFileOption),
         AgentWaitSeconds: parse.GetValue(agentWaitOption),
         ClientAdvertise: parse.GetValue(clientAdvertiseOption),

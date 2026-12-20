@@ -68,6 +68,23 @@ public static partial class PlanParser
         public List<string?>? Requires { get; set; }
     }
 
+    /// <summary>The plan in the format <see cref="Parse"/> reads (docs/plan-schema.md).</summary>
+    public static string Serialize(TestPlan plan) =>
+        JsonSerializer.Serialize(new
+        {
+            plan.RepoName,
+            plan.Runsettings,
+            Environment = plan.Environment is { } e ? new { e.AppHost, e.ReadyTimeoutSeconds } : null,
+            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires }),
+        }, WriteOptions) + "\n";
+
+    private static readonly JsonSerializerOptions WriteOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
     public static TestPlan Load(string path)
     {
         if (!File.Exists(path))
@@ -125,7 +142,7 @@ public static partial class PlanParser
         return new TestPlan(raw.RepoName, raw.Runsettings, shards, ParseEnvironment(raw.Environment));
     }
 
-    private static IEnumerable<string> ParseRequires(List<string?>? values, string what)
+    internal static IEnumerable<string> ParseRequires(List<string?>? values, string what)
     {
         foreach (var v in values ?? [])
         {
@@ -142,22 +159,24 @@ public static partial class PlanParser
         }
     }
 
-    private static EnvironmentSpec? ParseEnvironment(RawEnvironment? env)
+    private static EnvironmentSpec? ParseEnvironment(RawEnvironment? env) =>
+        env is null ? null : ParseEnvironment(env.AppHost, env.ReadyTimeoutSeconds, "plan.environment");
+
+    internal static EnvironmentSpec ParseEnvironment(string? appHost, int? readyTimeoutSeconds, string what)
     {
-        if (env is null)
-            return null;
+        var env = new { AppHost = appHost, ReadyTimeoutSeconds = readyTimeoutSeconds };
         if (string.IsNullOrWhiteSpace(env.AppHost))
-            throw new PlanException("plan.environment.appHost is required");
-        ValidateRelativePath(env.AppHost, "plan.environment.appHost");
+            throw new PlanException($"{what}.appHost is required");
+        ValidateRelativePath(env.AppHost, $"{what}.appHost");
         if (!env.AppHost.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-            throw new PlanException($"plan.environment.appHost '{env.AppHost}' must be a .csproj file");
+            throw new PlanException($"{what}.appHost '{env.AppHost}' must be a .csproj file");
         var timeout = env.ReadyTimeoutSeconds ?? EnvironmentSpec.DefaultReadyTimeoutSeconds;
         if (timeout < 1)
-            throw new PlanException("plan.environment.readyTimeoutSeconds must be at least 1");
+            throw new PlanException($"{what}.readyTimeoutSeconds must be at least 1");
         return new EnvironmentSpec(env.AppHost, timeout);
     }
 
-    private static void ValidateRelativePath(string path, string what)
+    internal static void ValidateRelativePath(string path, string what)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new PlanException($"{what} must not be empty");

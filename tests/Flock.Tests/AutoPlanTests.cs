@@ -1,0 +1,169 @@
+namespace Flock.Tests;
+
+public sealed class AutoPlanTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static TimingStore Timings(string stem, Dictionary<string, double> classes, params (double Wall, double Class)[] shards) => new()
+    {
+        Projects =
+        {
+            [stem] = new TimingStore.ProjectTimings
+            {
+                Classes = new SortedDictionary<string, double>(classes, StringComparer.Ordinal),
+                Shards = shards.Select(s => new TimingStore.ShardSample(s.Wall, s.Class)).ToList(),
+            },
+        },
+    };
+
+    [Fact]
+    public void Without_timings_each_test_project_is_one_shard_with_the_repos_filter_and_requires()
+    {
+        var settings = RepoSettingsFile.Parse("""
+            { "repoName": "Demo", "runsettings": "src/tests.runsettings", "filter": "Category!=Flaky", "requires": ["git"],
+              "projects": { "Web.Tests": { "requires": ["ffmpeg"] } } }
+            """);
+        var r = AutoPlan.Build("ignored", settings with { RepoName = null }, ["src/Web.Tests/Web.Tests.csproj", "src/Core.Tests/Core.Tests.csproj"], new TimingStore());
+        var plan = PlanParser.Parse(PlanParser.Serialize(r.Plan with { RepoName = "Demo" }));
+        Assert.Equal(["Core.Tests", "Web.Tests"], plan.Shards.Select(s => s.Id));
+        Assert.All(plan.Shards, s => Assert.Equal("Category!=Flaky", s.Filter));
+        Assert.Equal(["git"], plan.Shards[0].Requires!);
+        Assert.Equal(["git", "ffmpeg"], plan.Shards[1].Requires!);
+        Assert.Equal("src/tests.runsettings", plan.Runsettings);
+        Assert.All(plan.Shards, s => Assert.Null(s.EstimatedSeconds));
+        Assert.Contains(r.Notes, n => n.StartsWith("Core.Tests: no timings yet", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_long_project_is_split_by_class_and_the_last_shard_takes_every_class_not_listed()
+    {
+        // 600 s of class time at a fitted rate of 0.5 plus 10 s start-up: 300 s of work, 120 s shards, so 3 shards.
+        var classes = Enumerable.Range(1, 12).ToDictionary(i => $"Ns.C{i:00}", _ => 50.0);
+        var timings = Timings("Big.Tests", classes, (110, 200), (210, 400));
+        var r = AutoPlan.Build("Demo", new RepoSettings(Filter: "Category!=Flaky"), ["Big.Tests/Big.Tests.csproj"], timings);
+        Assert.Equal(["Big.Tests-1", "Big.Tests-2", "Big.Tests-3"], r.Plan.Shards.Select(s => s.Id));
+        Assert.All(r.Plan.Shards, s => Assert.Equal(110, s.EstimatedSeconds!.Value, 1));
+        var listed = r.Plan.Shards.Take(2).Select(s => s.Filter!).ToList();
+        Assert.All(listed, f => Assert.StartsWith("(Category!=Flaky)&(FullyQualifiedName~Ns.C", f));
+        var rest = r.Plan.Shards[2].Filter!;
+        Assert.StartsWith("(Category!=Flaky)&(FullyQualifiedName!~Ns.C", rest);
+        // Every class of the first two shards is excluded from the last one, and nothing else is.
+        var inListed = listed.SelectMany(f => System.Text.RegularExpressions.Regex.Matches(f, @"~(Ns\.C\d+)\.").Select(m => m.Groups[1].Value)).ToHashSet();
+        var excluded = System.Text.RegularExpressions.Regex.Matches(rest, @"!~(Ns\.C\d+)\.").Select(m => m.Groups[1].Value).ToHashSet();
+        Assert.Equal(8, inListed.Count);
+        Assert.Equal(inListed, excluded);
+        Assert.Contains("Big.Tests in 3 shards by the class timings of earlier runs", r.Notes);
+    }
+
+    [Fact]
+    public void A_fixed_shard_count_wins_and_is_capped_by_the_number_of_classes()
+    {
+        var timings = Timings("Big.Tests", new() { ["A.X"] = 1, ["A.Y"] = 1 }, (5, 2));
+        var settings = RepoSettingsFile.Parse("""{ "projects": { "Big.Tests": { "shards": 6 } } }""");
+        var r = AutoPlan.Build("Demo", settings, ["Big.Tests/Big.Tests.csproj"], timings);
+        Assert.Equal(2, r.Plan.Shards.Count);
+        Assert.Equal("FullyQualifiedName!~A.X.", r.Plan.Shards[1].Filter);
+    }
+
+    [Fact]
+    public void Class_names_contained_in_one_another_stay_in_one_group()
+    {
+        var groups = AutoPlan.ClassGroups(["Tests.A", "Integration.Tests.A", "Tests.B", "Tests.AB"]);
+        Assert.Contains(groups, g => g.SequenceEqual(["Integration.Tests.A", "Tests.A"]));
+        Assert.Contains(groups, g => g.SequenceEqual(["Tests.B"]));
+        Assert.Contains(groups, g => g.SequenceEqual(["Tests.AB"]));
+    }
+
+    [Fact]
+    public void The_wall_time_model_fits_start_up_and_rate_and_falls_back_to_a_ratio()
+    {
+        var (startup, rate) = AutoPlan.Model([new(110, 200), new(210, 400)])!.Value;
+        Assert.Equal((10, 0.5), (Math.Round(startup, 3), Math.Round(rate, 3)));
+        Assert.Equal((0, 0.5), AutoPlan.Model([new(100, 200)])!.Value);
+        Assert.Null(AutoPlan.Model([]));
+    }
+
+    [Fact]
+    public void Filter_values_are_escaped()
+    {
+        var timings = Timings("T", new() { ["N.A=1"] = 500, ["N.B(2)"] = 500 }, (500, 1000));
+        var r = AutoPlan.Build("Demo", new RepoSettings(), ["T.csproj"], timings);
+        Assert.Equal([@"FullyQualifiedName~N.A\=1.", @"FullyQualifiedName!~N.A\=1."], r.Plan.Shards.Select(s => s.Filter));
+    }
+
+    [Theory]
+    [InlineData("""<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17" /></ItemGroup></Project>""", true)]
+    [InlineData("""<Project Sdk="MSTest.Sdk/3.6.0"></Project>""", true)]
+    [InlineData("""<Project><ItemGroup><PackageReference Include="xunit.v3" Version="3" /></ItemGroup></Project>""", true)]
+    [InlineData("""<Project><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>""", true)]
+    [InlineData("""<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="xunit.v3.assert" Version="3" /></ItemGroup></Project>""", false)]
+    public void A_project_file_says_whether_it_is_a_test_project(string csproj, bool expected) =>
+        Assert.Equal(expected, TestProjectFinder.IsTestProjectText(csproj));
+
+    [Theory]
+    [InlineData("""{ "shardSeconds": 5 }""", "shardSeconds")]
+    [InlineData("""{ "projects": { "X": { "shards": 0 } } }""", "projects.X.shards")]
+    [InlineData("""{ "testProjects": ["../x.csproj"] }""", "testProjects")]
+    [InlineData("""{ "environment": { "appHost": "x.txt" } }""", "environment.appHost")]
+    [InlineData("""{ "repoName": "a b" }""", "repoName")]
+    public void Bad_repo_settings_name_the_field(string json, string field) =>
+        Assert.Contains(field, Assert.Throws<PlanException>(() => RepoSettingsFile.Parse(json)).Message);
+
+    [Fact]
+    public void The_timing_store_is_seeded_from_earlier_runs_newest_last()
+    {
+        using var tmp = new TempDir();
+        foreach (var (run, sec) in new[] { ("20260101-000000-a", 1.0), ("20260102-000000-b", 2.0) })
+        {
+            Directory.CreateDirectory(tmp.Combine("runs", run));
+            File.WriteAllText(tmp.Combine("runs", run, "class-timings.json"),
+                $$"""{ "version": 1, "projects": { "T": { "N.A": {{sec}} } } }""");
+        }
+        Assert.Equal(2.0, TimingStore.Load(tmp.Path).Projects["T"].Classes["N.A"]);
+        new TimingStore { Projects = { ["T"] = new() { Classes = { ["N.B"] = 3 } } } }.Save(tmp.Path);
+        Assert.Equal(["N.B"], TimingStore.Load(tmp.Path).Projects["T"].Classes.Keys);
+    }
+
+    [Fact]
+    public async Task Test_projects_are_found_in_the_snapshot_and_remembered_until_a_project_file_changes()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        Directory.CreateDirectory(repo.Combine("A.Tests"));
+        Directory.CreateDirectory(repo.Combine("Lib"));
+        // Not restored and not even valid for MSBuild: the file is read.
+        File.WriteAllText(repo.Combine("A.Tests", "A.Tests.csproj"), """<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup>""");
+        File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), "<Project>");
+        var snap = await Snapshot.CreateAsync(repo.Path, Ct);
+        var logged = new List<string>();
+        var flockDir = repo.Combine(".flock");
+        Assert.Equal(["A.Tests/A.Tests.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Single(logged);
+        Assert.Equal(["A.Tests/A.Tests.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Single(logged);
+        File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), """<Project><ItemGroup><PackageReference Include="NUnit" Version="4" /></ItemGroup>""");
+        snap = await Snapshot.CreateAsync(repo.Path, Ct);
+        Assert.Equal(["A.Tests/A.Tests.csproj", "Lib/Lib.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Equal(2, logged.Count);
+    }
+
+    [Fact]
+    public async Task Without_fleet_json_or_hosts_json_the_run_stays_on_this_machine()
+    {
+        using var tmp = new TempDir();
+        var lines = new List<string>();
+        var mode = await ModeSelection.ResolveAsync(
+            new TestRunOptions(null, false, null, false, HostsConfigPath: tmp.Combine("hosts.json"), FleetFile: tmp.Combine("fleet.json")), lines.Add, Ct);
+        Assert.Equal(RunMode.Local, mode);
+        Assert.Equal("mode: this machine only (no fleet.json or hosts.json)", Assert.Single(lines));
+
+        File.WriteAllText(tmp.Combine("hosts.json"), """[{ "name": "a", "ssh": "u@a" }]""");
+        File.WriteAllText(tmp.Combine("fleet.json"), """{ "clusterId": "x", "redis": "127.0.0.1:1", "tlsDir": "/nonexistent" }""");
+        lines.Clear();
+        mode = await ModeSelection.ResolveAsync(
+            new TestRunOptions(null, false, null, false, HostsConfigPath: tmp.Combine("hosts.json"), FleetFile: tmp.Combine("fleet.json")), lines.Add, Ct);
+        Assert.Equal(RunMode.Ssh, mode);
+        Assert.StartsWith("fleet: ", Assert.Single(lines));
+        Assert.EndsWith($"running on the SSH hosts of {tmp.Combine("hosts.json")}", lines[0]);
+    }
+}

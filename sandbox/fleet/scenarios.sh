@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch
+#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto
 #   scenarios.sh all
 set -euo pipefail
 
@@ -471,6 +471,29 @@ SH
   done
 }
 
+scenario_auto() {
+  begin auto
+  # `flock test` with no flags and no plan file, in a fresh copy of the sample repository: the first run finds the test
+  # project and runs it whole; the second splits it by the first run's class timings (shardSeconds 10 in the repo's
+  # .flock.json, so this small project splits); with every agent stopped, the third falls back to the client alone.
+  ensure redis client agent-1 agent-2
+  local w="$state/client/work/auto" src
+  src="$(cd "$here/../sample" && pwd)"
+  rm -rf "$w"; mkdir -p "$w"; cp -r "$src/Sample.Tests" "$w/"
+  printf '{ "repoName": "FlockAuto", "shardSeconds": 10 }\n' > "$w/.flock.json"
+  git -C "$w" init -q -b main && git -C "$w" add -A && git -C "$w" -c user.email=s@x -c user.name=s commit -qm sample
+  local i t0
+  for i in 1 2; do
+    t0=$SECONDS; say "run $i: flock test (agents online)"
+    FLOCK_REPO=auto "$F" fl test 2>&1 | grep -E "^[0-9:]+ (mode|fleet|plan|  )|PASSED|FAILED" | tee -a "$log" || true
+    say "took $((SECONDS - t0)) s"
+  done
+  ensure_down agent-1 agent-2 agent-3
+  t0=$SECONDS; say "run 3: flock test (every agent stopped)"
+  FLOCK_REPO=auto "$F" fl test 2>&1 | grep -E "^[0-9:]+ (mode|fleet|plan|  )|PASSED|FAILED" | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -494,7 +517,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare auto)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

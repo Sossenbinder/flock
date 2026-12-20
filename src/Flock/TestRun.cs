@@ -3,15 +3,18 @@ using System.Text.Json;
 
 namespace Flock;
 
+/// <summary>Where <c>flock test</c> runs: <see cref="Auto"/> picks the fleet when agents are online, else SSH hosts, else this machine.</summary>
+public enum RunMode { Auto, Fleet, Ssh, Local }
+
 public sealed record TestRunOptions(
-    string PlanPath,
+    string? PlanPath,
     bool Json,
     IReadOnlyList<string>? Hosts,
     bool IncludeBusy,
     string? HostsConfigPath = null,
     string? LocalFlockHome = null,
     string? StateDir = null,
-    bool Fleet = false,
+    RunMode Mode = RunMode.Auto,
     string? FleetFile = null,
     int AgentWaitSeconds = 120,
     string? ClientAdvertise = null,
@@ -331,27 +334,37 @@ public static class TestCommand
     {
         void Log(string m) => log.WriteLine($"{DateTime.Now:HH:mm:ss} {m}");
 
-        TestPlan plan;
+        TestPlan? plan = null;
         IReadOnlyList<HostConfig> hosts = [];
         Fleet.FleetConfig? fleet = null;
         Fleet.FleetTls? fleetTls = null;
         try
         {
-            plan = PlanParser.Load(o.PlanPath);
-            if (o.Fleet)
+            if (o.PlanPath is not null)
+                plan = PlanParser.Load(o.PlanPath);
+            var mode = await ModeSelection.ResolveAsync(o, Log, ct);
+            if (mode == RunMode.Fleet)
             {
                 fleet = Fleet.FleetConfig.Load(o.FleetFile);
                 fleetTls = Fleet.FleetTls.Load(fleet.TlsDir);
             }
             else
             {
-                hosts = Hosts.Select(Hosts.Load(o.HostsConfigPath), o.Hosts);
+                hosts = mode == RunMode.Local && !File.Exists(o.HostsConfigPath ?? Hosts.DefaultPath)
+                    ? [Hosts.ImplicitLocal()]
+                    : Hosts.Select(Hosts.Load(o.HostsConfigPath), o.Hosts);
+                if (mode == RunMode.Local)
+                    hosts = hosts.Where(h => h.IsLocal).DefaultIfEmpty(Hosts.ImplicitLocal()).ToList();
             }
         }
         catch (Exception ex) when (ex is PlanException or HostsConfigException or Fleet.FleetConfigException or Fleet.FleetCertException)
         {
             log.WriteLine($"flock: {ex.Message}");
             return ExitCodes.Usage;
+        }
+        catch (OperationCanceledException)
+        {
+            return ExitCodes.Cancelled;
         }
 
         var started = Stopwatch.StartNew();
@@ -381,6 +394,15 @@ public static class TestCommand
         {
             snapshot = await Snapshot.CreateAsync(repoRoot, ct);
             Log($"snapshot {snapshot.Commit[..12]} (run {runId})");
+            if (plan is null)
+            {
+                var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, Log, ct);
+                plan = auto.Plan;
+                Log($"plan: {Scheduler.Plural(plan.Shards.Count, "shard")} from {Scheduler.Plural(plan.Shards.Select(x => x.Project).Distinct().Count(), "test project")}" +
+                    (File.Exists(Path.Combine(repoRoot, RepoSettings.FileName)) ? $" ({RepoSettings.FileName})" : ""));
+                foreach (var note in auto.Notes)
+                    Log($"  {note}");
+            }
             if (plan.Runsettings is not null)
             {
                 try { baseRunsettings = await Git.RunAsync(repoRoot, ["show", $"{snapshot.Commit}:{plan.Runsettings}"], ct); }
@@ -396,6 +418,13 @@ public static class TestCommand
         {
             return ExitCodes.Cancelled;
         }
+
+        // The plan the run used, next to its results; fleet agents read it from here too.
+        var planPath = Path.Combine(localRunDir, "plan.json");
+        if (o.PlanPath is not null)
+            File.Copy(o.PlanPath, planPath, overwrite: true);
+        else
+            await File.WriteAllTextAsync(planPath, PlanParser.Serialize(plan), ct);
 
         string? envKey = null, envKeyError = null;
         if (plan.Environment is { } environment)
@@ -427,7 +456,7 @@ public static class TestCommand
             Repo = repoRoot,
             RepoName = plan.RepoName,
             Commit = snapshot.Commit,
-            PlanFile = Path.GetFullPath(o.PlanPath),
+            PlanFile = Path.GetFullPath(o.PlanPath ?? planPath),
             ResultsDir = localRunDir,
             Hosts = hosts.Select(h => new RunHostInfo(h.Name, h.Ssh, h.Slots)).ToList(),
             Shards = plan.Shards.Select(s => new RunShardInfo(s.Id, s.Project, s.EstimatedSeconds)).ToList(),
@@ -468,7 +497,7 @@ public static class TestCommand
         {
             if (fleet is not null)
             {
-                var r = await Fleet.FleetRun.ExecuteAsync(run, File.ReadAllText(o.PlanPath), events, fleet, fleetTls!, o, Log, ct);
+                var r = await Fleet.FleetRun.ExecuteAsync(run, File.ReadAllText(planPath), events, fleet, fleetTls!, o, Log, ct);
                 if (r.Schedule is null)
                     return r.ErrorExit ?? ExitCodes.Failed;
                 return await SummarizeAsync(r.Schedule, r.Hosts);
@@ -537,6 +566,17 @@ public static class TestCommand
             var timings = Results.ClassTimingsFrom(plan.Shards, schedule);
             await File.WriteAllTextAsync(Path.Combine(localRunDir, "class-timings.json"),
                 JsonSerializer.Serialize(timings, Results.Json), CancellationToken.None);
+            try
+            {
+                // What the next plan is made from (flock test without --plan).
+                var store = TimingStore.Load(flockDir);
+                store.Record(plan.Shards, schedule, timings);
+                store.Save(flockDir);
+            }
+            catch (IOException ex)
+            {
+                Log($"warning: could not update {Path.Combine(flockDir, TimingStore.FileName)}: {ex.Message}");
+            }
 
             if (o.Json)
             {

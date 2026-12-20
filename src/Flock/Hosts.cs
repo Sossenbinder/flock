@@ -83,6 +83,12 @@ public static class Hosts
         return hosts;
     }
 
+    /// <summary>
+    /// This machine, for <c>flock test</c> without hosts.json or a fleet: a slot per 8 CPUs, between 1 and 4 (each shard
+    /// may start its own containers).
+    /// </summary>
+    public static HostConfig ImplicitLocal() => new("local", null, Math.Clamp(Environment.ProcessorCount / 8, 1, 4));
+
     /// <summary>Applies <c>--host a,b</c>. Null or empty selects every configured host.</summary>
     public static IReadOnlyList<HostConfig> Select(IReadOnlyList<HostConfig> hosts, IReadOnlyCollection<string>? names)
     {
