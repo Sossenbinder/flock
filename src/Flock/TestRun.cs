@@ -64,6 +64,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private string Repo => run.Plan.RepoName;
     private string WorkDir => $"{Repo}/wt-{_lease!.Index}";
 
+    /// <summary>The worktree this executor holds, once prepared (wt-&lt;index&gt; under the repository's directory).</summary>
+    public int? WorktreeIndex => _lease?.Index;
+
     public async Task<bool> PrepareAsync(CancellationToken ct)
     {
         var mirror = await remote.EnsureMirrorAsync(Repo, ct);

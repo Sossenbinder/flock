@@ -102,6 +102,12 @@ function apply(m, e) {
     case "hostSkipped":
       Object.assign(host(m, e.host), { status: "skipped", reason: e.reason });
       break;
+    // A machine installed required tools without root, or says which it could not (docs/fleet.md, round 8).
+    case "toolsInstalled": {
+      const h = host(m, e.host);
+      h.reason = `${h.reason ? `${h.reason}; ` : ""}${e.reason}`;
+      break;
+    }
     case "hostDropped": {
       const h = host(m, e.host);
       Object.assign(h, { status: "dropped", reason: e.reason });

@@ -393,6 +393,8 @@ public static class FleetRun
                     lost.Remove(raw.Host);
                     log($"[{raw.Host}] joins ({raw.Slots} slot(s); {raw.Reason})");
                 }
+                else if (raw.Type == EventTypes.ToolsInstalled)
+                    log($"[{raw.Host}] {raw.Reason}");
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
                     log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
                 else if (raw.Type is EventTypes.BuildFinished)

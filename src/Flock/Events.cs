@@ -12,6 +12,8 @@ public static class EventTypes
     public const string RunStarted = "runStarted";
     public const string HostJoined = "hostJoined";
     public const string HostSkipped = "hostSkipped";
+    /// <summary>A machine installed required tools by itself (<c>Reason</c>: what, and what it could not).</summary>
+    public const string ToolsInstalled = "toolsInstalled";
     public const string HostDropped = "hostDropped";
     public const string BuildStarted = "buildStarted";
     public const string BuildFinished = "buildFinished";

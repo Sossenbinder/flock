@@ -294,6 +294,24 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void A_machine_that_installed_a_missing_tool_gets_the_shards_that_need_it()
+    {
+        // Every shard needs the browser, but the machine can install it after the build: it is let in.
+        var q = NewQueue(shards: [new Shard("video", "T.csproj", null, 10, ["~/.cache/ms-playwright/chromium-1"])]);
+        Assert.True(q.Join("bare", "s1", 1, "0.1.0", FleetProtocol.Version, ["~/.cache/ms-playwright/chromium-1"]).Accepted);
+        // While it prepares, the shard is not "unplaceable": the client must not give up on it.
+        Assert.Equal(0, q.EventsSince(0).Unplaceable);
+        q = NewQueue(shards: [new Shard("video", "T.csproj", null, 10, ["~/.cache/ms-playwright/chromium-1"]), new Shard("plain", "T.csproj", null, 1)]);
+        Assert.True(q.Join("bare", "s1", 1, "0.1.0", FleetProtocol.Version, ["~/.cache/ms-playwright/chromium-1"]).Accepted);
+        q.ToolsChanged("bare", "s1", []);
+        q.Prepared("bare", "s1");
+        Assert.Equal("video", Take(q, "bare", "s1").Shard.Id);
+        // Another silo of the same name changes nothing.
+        q.ToolsChanged("bare", "other-silo", ["x"]);
+        Assert.Equal("plain", Take(q, "bare", "s1").Shard.Id);
+    }
+
+    [Fact]
     public void A_machine_without_a_required_tool_never_gets_the_shard_and_retries_do_not_wait_for_it()
     {
         var q = NewQueue(shards:

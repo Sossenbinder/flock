@@ -353,6 +353,7 @@ public sealed class AgentWorker(
         var run = grains.GetGrain<IRunGrain>(active.RunId);
         RunSpec? spec;
         JoinResult join;
+        string[] joinedMissing = [];
         try
         {
             spec = await run.GetSpec();
@@ -363,7 +364,7 @@ public sealed class AgentWorker(
             }
             // Which of the plan's required tools this machine lacks: the run never gives it a shard that needs one.
             string[] missing = [];
-            try { missing = _tools.Missing(PlanParser.Parse(spec.PlanJson).Shards.SelectMany(s => s.Requires ?? [])); }
+            try { missing = joinedMissing = _tools.Missing(PlanParser.Parse(spec.PlanJson).Shards.SelectMany(s => s.Requires ?? [])); }
             catch (PlanException) { /* the grain parsed it; a plan it accepted parses here too */ }
             join = await run.Join(Name, SiloId, options.Slots, FleetProtocol.FlockVersion, FleetProtocol.Version, missing);
         }
@@ -408,6 +409,21 @@ public sealed class AgentWorker(
                 await sink.FlushAsync();
                 await CallAsync(() => run.PrepareFailed(Name, SiloId, ex.Message), ct);
                 return;
+            }
+            // Required tools it lacks: install what it can without root (Playwright's browsers, with the CLI the build just
+            // produced), and tell the run what is still missing, before it counts this machine as ready.
+            if (joinedMissing.Length > 0 && executor.WorktreeIndex is { } wt)
+            {
+                var installed = await ToolInstaller.InstallAsync(Path.Combine(options.FlockHome, plan.RepoName, $"wt-{wt}"), joinedMissing, _tools, ct);
+                if (installed.Installed.Count > 0 || installed.Notes.Count > 0)
+                    sink.Append(new RunEvent
+                    {
+                        Type = EventTypes.ToolsInstalled, Host = Name,
+                        Reason = (installed.Installed.Count > 0 ? $"installed without root: {string.Join(", ", installed.Installed)}" : "installed nothing") +
+                                 (installed.Notes.Count > 0 ? "; " + string.Join("; ", installed.Notes) : ""),
+                    });
+                if (installed.Installed.Count > 0)
+                    await CallAsync(async () => { await run.ToolsChanged(Name, SiloId, [.. installed.StillMissing]); return true; }, ct);
             }
             await sink.FlushAsync();
             if (await CallAsync(async () => { await run.Prepared(Name, SiloId); return true; }, ct) is null && !ct.IsCancellationRequested)

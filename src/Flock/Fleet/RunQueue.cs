@@ -139,9 +139,11 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         }
         if (state.Pending.Count == 0)
             return new JoinResult(false, "no shard left to run");
-        // A machine that lacks a tool every shard of the plan needs would only fetch, build and wait.
-        if (missing is { Length: > 0 } && state.Shards.All(s => s.Requires is { Length: > 0 } r && r.Any(missing.Contains)))
-            return Refuse(machine, $"lacks {string.Join(", ", missing)}, which every shard requires");
+        // A machine that lacks a tool every shard of the plan needs would only fetch, build and wait, unless it can install
+        // that tool itself after the build (Playwright's browsers, ToolInstaller).
+        var lacking = missing?.Where(t => ToolInstaller.PlaywrightBrowser(t) is null).ToArray() ?? [];
+        if (lacking.Length > 0 && state.Shards.All(s => s.Requires is { Length: > 0 } r && r.Any(lacking.Contains)))
+            return Refuse(machine, $"lacks {string.Join(", ", lacking)}, which every shard requires");
 
         state.Machines[machine] = new RunMachine
         {
@@ -168,6 +170,12 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
             m.State = MachineStates.Ready;
             m.WasPrepared = true;
         }
+    }
+
+    public void ToolsChanged(string machine, string silo, string[] missing)
+    {
+        if (state.Machines.TryGetValue(machine, out var m) && m.Silo == silo && MachineStates.InRun(m.State))
+            m.Missing = [.. missing];
     }
 
     public void PrepareFailed(string machine, string silo, string error)
@@ -371,7 +379,9 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var page = state.Events.Skip(start).Take(Math.Min(max, visible - start)).ToArray();
         var inRun = state.Machines.Values.Where(m => MachineStates.InRun(m.State)).ToList();
         // Only with machines in the run: with none, every shard is "unplaceable" and every tool "missing everywhere".
-        var unplaceable = inRun.Count == 0 ? [] : state.Pending.Where(w => !inRun.Any(m => m.CanRun(w.Shard))).ToList();
+        // A machine still preparing may yet install what it lacks (Playwright's browsers): it counts as able until it says.
+        var unplaceable = inRun.Count == 0 ? [] : state.Pending.Where(w => !inRun.Any(m => m.CanRun(w.Shard) ||
+            (m.State == MachineStates.Preparing && (w.Shard.Requires ?? []).Where(m.Missing.Contains).All(t => ToolInstaller.PlaywrightBrowser(t) is not null)))).ToList();
         // Per unplaceable shard, the tools that kept each machine from it (they may differ between machines).
         var missing = unplaceable.SelectMany(w => inRun.SelectMany(m => (w.Shard.Requires ?? []).Where(m.Missing.Contains)))
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();

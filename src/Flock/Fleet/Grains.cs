@@ -36,6 +36,8 @@ public interface IRunGrain : IGrainWithStringKey
     Task<RunSpec?> GetSpec();
     Task<JoinResult> Join(string machine, string silo, int slots, string version, int protocol, string[]? missing);
     Task Prepared(string machine, string silo);
+    /// <summary>The required tools the machine still lacks, after it installed what it could (protocol 4).</summary>
+    Task ToolsChanged(string machine, string silo, string[] missing);
     Task PrepareFailed(string machine, string silo, string error);
 
     /// <summary>Events an agent recorded while preparing (serialized <see cref="RunEvent"/>s).</summary>
@@ -216,6 +218,12 @@ public sealed class RunGrain(
     public Task Prepared(string machine, string silo) => MutateAsync(q =>
     {
         q.Prepared(machine, silo);
+        return true;
+    });
+
+    public Task ToolsChanged(string machine, string silo, string[] missing) => MutateAsync(q =>
+    {
+        q.ToolsChanged(machine, silo, missing);
         return true;
     });
 

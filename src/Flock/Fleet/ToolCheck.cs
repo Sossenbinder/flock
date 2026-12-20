@@ -33,6 +33,14 @@ public sealed class ToolCheck(Func<string?>? path = null, string? home = null)
     /// <summary>Glob characters, allowed in a path's last segment only.</summary>
     public static readonly char[] GlobChars = ['*', '?'];
 
+    /// <summary>Drops cached answers, so the next check looks again (after an install).</summary>
+    public void Forget(IEnumerable<string> requirements)
+    {
+        lock (_cache)
+            foreach (var r in requirements)
+                _cache.Remove(r);
+    }
+
     public string[] Missing(IEnumerable<string> requirements) =>
         requirements.Distinct(StringComparer.Ordinal).Where(r => !Has(r)).Order(StringComparer.Ordinal).ToArray();
 
