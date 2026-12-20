@@ -58,7 +58,7 @@ public static class PushTransfer
                     return new ScriptResult(made.ExitCode, made.StandardOutput, made.StandardError);
             }
             var local = await Cli.Wrap("git").WithWorkingDirectory(repoRoot)
-                .WithArguments(["push", "--quiet", "--no-verify", mirror, $"{sha}:refs/flock/{runId}"])
+                .WithArguments(["push", "--progress", "--no-verify", mirror, $"{sha}:refs/flock/{runId}"])
                 .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
             return new ScriptResult(local.ExitCode, local.StandardOutput, local.StandardError);
         }
@@ -70,11 +70,26 @@ public static class PushTransfer
             return init;
         var r = await Cli.Wrap("git")
             .WithWorkingDirectory(repoRoot)
-            .WithArguments(["push", "--quiet", "--no-verify", GitUrl(machine.Ssh, mirror), $"{sha}:refs/flock/{runId}"])
+            .WithArguments(["push", "--progress", "--no-verify", GitUrl(machine.Ssh, mirror), $"{sha}:refs/flock/{runId}"])
             .WithEnvironmentVariables(e => e.Set("GIT_SSH_COMMAND", SshCommand))
             .WithValidation(CommandResultValidation.None)
             .ExecuteBufferedAsync(ct);
         return new ScriptResult(r.ExitCode, r.StandardOutput, r.StandardError);
+    }
+
+    /// <summary>
+    /// What a <c>git push --progress</c> sent, from its last "Writing objects: 100% (n/n), 1.20 MiB | ..." line: the
+    /// objects and the size as git printed it. Null when it wrote no objects (the agent had them all).
+    /// </summary>
+    public static (int Objects, string Size)? PushedSize(string stderr)
+    {
+        var lines = stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Where(l => l.Contains("Writing objects:", StringComparison.Ordinal)).ToList();
+        if (lines.Count == 0)
+            return null;
+        var m = System.Text.RegularExpressions.Regex.Match(lines[^1], @"\((\d+)/(\d+)\)(?:,\s*([\d.]+ [KMG]?i?B))?");
+        if (!m.Success)
+            return null;
+        return (int.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture), m.Groups[3].Success ? m.Groups[3].Value : "");
     }
 
     /// <summary>Copies <paramref name="remotePath"/> from the machine to <paramref name="localPath"/>; false when it failed.</summary>

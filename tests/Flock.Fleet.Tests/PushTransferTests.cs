@@ -145,3 +145,15 @@ public sealed class ReviewFixRound8Tests : IDisposable
         Assert.Empty(r.Installed); // the stand-in installs nothing
     }
 }
+
+public sealed class PushedSizeTests
+{
+    [Fact]
+    public void The_size_comes_from_gits_last_writing_line()
+    {
+        const string stderr = "Enumerating objects: 9, done.\rCounting objects: 100% (9/9), done.\nWriting objects:  44% (4/9)\rWriting objects: 100% (9/9), 1.20 MiB | 4.00 MiB/s, done.\nTotal 9 (delta 0)\n";
+        Assert.Equal((9, "1.20 MiB"), PushTransfer.PushedSize(stderr));
+        Assert.Equal((3, ""), PushTransfer.PushedSize("Writing objects: 100% (3/3), done.\n"));
+        Assert.Null(PushTransfer.PushedSize("Everything up-to-date\n"));
+    }
+}

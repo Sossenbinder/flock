@@ -151,7 +151,10 @@ public static class FleetRun
                 var r = await PushTransfer.PushAsync(reg, home, run.Plan.RepoName, run.RepoRoot, run.Commit, run.RunId, ct);
                 if (r.Ok)
                 {
-                    log($"[{machine}] git push over SSH: {sw.Elapsed.TotalSeconds:0.0} s");
+                    var size = PushTransfer.PushedSize(r.StdErr);
+                    log($"[{machine}] git push over SSH: " +
+                        (size is { } z ? $"{Scheduler.Plural(z.Objects, "object")}{(z.Size.Length > 0 ? $", {z.Size}" : "")}" : "nothing new to send") +
+                        $" in {sw.Elapsed.TotalSeconds:0.0} s");
                     events.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = machine, DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2) });
                     return true;
                 }
