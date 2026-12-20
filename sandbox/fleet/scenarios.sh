@@ -501,8 +501,8 @@ scenario_auto() {
 scenario_firstrun() {
   begin firstrun
   # The owner's first run as docs/fleet.md ("What's left") now has it, from nothing: the same bare machines as `bare`,
-  # with round 7's flow: init without --advertise, add-machine --repo, the root steps as one ssh line, and `flock test`
-  # with no flags and no plan file in each repository.
+  # with round 8's flow: add-machine server --store sets the fleet up (no fleet init), add-machine --repo, the root
+  # steps as one ssh line, a push fleet (no port on the laptop), and `flock test` with no flags and no plan file.
   ensure client
   local repo r="$state/bare" lap="$state/client/bare-laptop"
   repo="$(cd "$here/../.." && pwd)"
@@ -526,17 +526,14 @@ scenario_firstrun() {
   say "1. install (install.sh's pack and tool update; install.sh itself is rehearsed with a fresh HOME)"
   dotnet pack "$repo/src/Flock" -c Release -p:Version="$v" -o "$state/client/nupkg" -v quiet -nologo >/dev/null
   "${lapx[@]}" dotnet tool update --global --add-source "$state/client/nupkg" --version "$v" --allow-downgrade Flock.Cli 2>&1 | tail -n 1 | tee -a "$log"
-  t0=$SECONDS; say "2. flock fleet init --store-ssh server"
-  "${lapx[@]}" flock fleet init --store-ssh ssh://dev@127.0.0.1:2223 --store-port 6392 2>&1 | tee -a "$log" || true
-  say "took $((SECONDS - t0)) s"
-  t0=$SECONDS; say "3. add-machine desktop --repo (no ICU yet: stops and prints the root step as one ssh line)"
-  "${lapx[@]}" flock fleet add-machine desktop --ssh ssh://dev@127.0.0.1:2224 --slots 2 --transient --repo "$w" \
-    --silo-port 11152 --gateway-port 30052 --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
+  t0=$SECONDS; say "2. add-machine server --store (no fleet yet: it is set up first, with Redis on server; no ICU there yet: stops at .NET and prints the root line)"
+  "${lapx[@]}" flock fleet add-machine server --ssh ssh://dev@127.0.0.1:2223 --store --store-port 6392 --slots 2 --repo "$w" \
+    --silo-port 11151 --gateway-port 30051 --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
   say "took $((SECONDS - t0)) s; the root line, run as root on both machines (the sandbox has no sudo)"
   for n in server desktop; do docker exec "flock-fleet-bare-$n" bash -c 'apt-get update -qq && apt-get install -y -qq libicu-dev >/dev/null 2>&1'; done
-  for m in desktop:2224:11152:30052:--transient server:2223:11151:30051:; do
+  for m in server:2223:11151:30051: desktop:2224:11152:30052:--transient; do
     IFS=: read -r n p silo gw extra <<< "$m"
-    t0=$SECONDS; say "4. add-machine $n --repo"
+    t0=$SECONDS; say "3. add-machine $n --repo"
     "${lapx[@]}" flock fleet add-machine "$n" --ssh "ssh://dev@127.0.0.1:$p" --slots 2 $extra --repo "$w" \
       --silo-port "$silo" --gateway-port "$gw" --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
     say "took $((SECONDS - t0)) s"
@@ -544,7 +541,7 @@ scenario_firstrun() {
   for x in sample aspire-env; do
     [ -d "$state/client/work/$x/.git" ] || continue
     rm -f "$state/shared/planted-failure"
-    t0=$SECONDS; say "5. flock test in $x (no flags, no plan)"
+    t0=$SECONDS; say "4. flock test in $x (no flags, no plan)"
     docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/$x" flock-fleet-client \
       env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test 2>&1 | grep -E "mode|plan:|joins|environment|PASSED|FAILED|next:" | tee -a "$log" || true
     say "took $((SECONDS - t0)) s"

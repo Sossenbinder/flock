@@ -31,7 +31,9 @@ public sealed record AddMachineOptions(
     string? FleetFile = null,
     int JoinWaitSeconds = 90,
     string? PlanPath = null,
-    string? Repo = null);
+    string? Repo = null,
+    bool Store = false,
+    int StorePort = 6390);
 
 /// <summary>What the target machine said about itself before any change.</summary>
 /// <param name="NodeKey">Its node.key is there (not empty).</param>
@@ -131,6 +133,17 @@ public static class AddMachine
                 return ExitCodes.Usage;
             }
         }
+        // --store: this machine also keeps the fleet's store (Redis). Without a fleet here yet, that is flock fleet init
+        // --store-ssh first (CA, this machine's certificate and fleet.json, Redis there): one command less.
+        if (o.Store && (!File.Exists(o.FleetFile ?? FleetConfig.DefaultPath) || !File.Exists(Path.Combine(o.CaDir ?? FleetCommand.DefaultCaDir, FleetCerts.CaKey))))
+        {
+            stdout.WriteLine($"[{o.Name}] no fleet on this machine yet: setting it up with the store on {o.Name} (as flock fleet init --store-ssh {o.Ssh})");
+            var init = await Bootstrap.RunAsync(new InitOptions(o.CaDir, null, StoreSsh: o.Ssh, StorePort: o.StorePort, FleetFile: o.FleetFile, StoreHost: o.Redis?.Split(':')[0]), stdout, log, ct);
+            if (init != ExitCodes.Passed)
+                return init;
+        }
+        else if (o.Store)
+            stdout.WriteLine($"[{o.Name}] a fleet exists here already; --store only matters for the first machine (flock fleet init --store-ssh moves the store)");
         FleetConfig local;
         try
         {

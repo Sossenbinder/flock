@@ -160,19 +160,20 @@ var addTransientOption = new Option<bool?>("--transient") { Description = "It co
 var addRedisOption = new Option<string?>("--redis") { Description = "The store as that machine reaches it (default: this machine's fleet.json)" };
 var addPlanOption = new Option<string?>("--plan") { Description = "Also install the .NET SDK and runtimes this plan's repository needs (as flock hosts setup --plan does)" };
 var addRepoOption = new Option<string?>("--repo") { Description = "Also install the .NET SDK and runtimes this repository's tests need (its test projects and global.json); remembered for flock fleet update" };
+var addStoreOption = new Option<bool>("--store") { Description = "This machine also keeps the fleet's store (Redis); without a fleet here yet, sets it up first (as flock fleet init --store-ssh)" };
 var addJoinWaitOption = new Option<int>("--join-wait") { Description = "Seconds to wait for it to join", DefaultValueFactory = _ => 90 };
 var fleetAddMachine = new Command("add-machine",
     "From the machine holding the fleet CA: make a machine reachable over SSH a fleet agent, without root (certificate, " +
     "fleet.json, flock, .NET SDK, systemd user unit), print what needs root, and check it joined. Safe to run again.")
 {
     addNameArg, addSshOption, addSanOption, addAdvertiseOption, addSlotsOption, addSiloPortOption, addGatewayPortOption,
-    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption, addPlanOption, addRepoOption,
+    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption, addPlanOption, addRepoOption, addStoreOption, initStorePortOption,
 };
 fleetAddMachine.SetAction((parse, ct) => Flock.Fleet.AddMachine.RunAsync(new Flock.Fleet.AddMachineOptions(
     parse.GetValue(addNameArg)!, parse.GetValue(addSshOption)!, parse.GetValue(addSanOption) ?? [], parse.GetValue(addAdvertiseOption),
     parse.GetValue(addSlotsOption), parse.GetValue(addSiloPortOption), parse.GetValue(addGatewayPortOption), parse.GetValue(addTransientOption),
     parse.GetValue(addRedisOption), parse.GetValue(caDirOption), parse.GetValue(fleetFileOption), parse.GetValue(addJoinWaitOption),
-    parse.GetValue(addPlanOption), parse.GetValue(addRepoOption)),
+    parse.GetValue(addPlanOption), parse.GetValue(addRepoOption), parse.GetValue(addStoreOption), parse.GetValue(initStorePortOption)),
     Console.Out, Console.Error, ct));
 var updateNamesArg = new Argument<string[]>("machines") { Description = "Only these machines (default: every machine add-machine set up from here)", Arity = ArgumentArity.ZeroOrMore };
 var updateForceOption = new Option<bool>("--force") { Description = "Also set up machines that are online on this build already (restarts their agents)" };
