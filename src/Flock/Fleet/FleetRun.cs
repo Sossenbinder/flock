@@ -20,6 +20,13 @@ public static class FleetRun
         $"flock: port {port} (agents fetch the snapshot and send results there) is in use, by another flock test perhaps; " +
         $"wait for it, or pass --client-port <free port> (and open it in the firewall)";
 
+    /// <summary>How many ports from the client port on a run tries when <c>--client-port</c> is not given.</summary>
+    public const int ClientPorts = 4;
+
+    public static string ClientPortsInUse(int port, int count) =>
+        $"flock: ports {port} to {port + count - 1} (agents fetch the snapshot and send results there) are in use, by other flock tests perhaps; " +
+        $"wait for one, or pass --client-port <free port> (and open it in the firewall)";
+
     /// <summary>True for Kestrel's "address already in use" failure.</summary>
     public static bool IsAddressInUse(Exception ex) =>
         ex is IOException && (ex.InnerException is Microsoft.AspNetCore.Connections.AddressInUseException
@@ -31,12 +38,27 @@ public static class FleetRun
         // Per run, without editing fleet.json: which address and port agents fetch from and send results to.
         cfg = cfg with { Advertise = o.ClientAdvertise ?? cfg.Advertise, ClientPort = o.ClientPort ?? cfg.ClientPort };
         var gitDir = await Git.RunAsync(run.RepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
-        FleetServer started;
-        try { started = await FleetServer.StartAsync(tls, cfg.ClientPort, log, ct); }
-        catch (IOException ex) when (IsAddressInUse(ex))
+        // Without --client-port, the next ports are tried, so concurrent runs from one machine each get one; add-machine's
+        // firewall step opens all of them.
+        FleetServer? started = null;
+        var tries = o.ClientPort is null ? ClientPorts : 1;
+        for (var i = 0; started is null; i++)
         {
-            log(ClientPortInUse(cfg.ClientPort));
-            return new FleetRunResult(null, [], ExitCodes.Usage);
+            try { started = await FleetServer.StartAsync(tls, cfg.ClientPort + i, log, ct); }
+            catch (IOException ex) when (IsAddressInUse(ex))
+            {
+                if (i + 1 >= tries)
+                {
+                    log(tries == 1 ? ClientPortInUse(cfg.ClientPort) : ClientPortsInUse(cfg.ClientPort, tries));
+                    return new FleetRunResult(null, [], ExitCodes.Usage);
+                }
+                continue;
+            }
+            if (i > 0)
+            {
+                log($"port {cfg.ClientPort} is in use (another flock test?); this run uses {cfg.ClientPort + i}");
+                cfg = cfg with { ClientPort = cfg.ClientPort + i };
+            }
         }
         await using var server = started;
         var transfers = new Dictionary<string, (long Bytes, double Seconds)>(StringComparer.Ordinal);

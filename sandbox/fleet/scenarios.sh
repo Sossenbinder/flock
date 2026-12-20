@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto firstrun update (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent firstrun update (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -578,6 +578,23 @@ scenario_update() {
   say "took $((SECONDS - t0)) s"
 }
 
+scenario_concurrent() {
+  begin concurrent
+  # Two `flock test` runs at once from one client (two repositories): the second finds 7480 taken and uses 7481.
+  ensure redis client agent-1 agent-2
+  [ -d "$state/client/work/auto/.git" ] || { say "run scenarios.sh auto first (it makes the second repository)"; return 1; }
+  rm -f "$state/shared/planted-failure"
+  local t0=$SECONDS
+  say "two runs at once: sample and auto"
+  FLOCK_REPO=sample "$F" fl test > "$log.a" 2>&1 &
+  local a=$!
+  sleep 2
+  FLOCK_REPO=auto "$F" fl test > "$log.b" 2>&1 || true
+  wait "$a" || true
+  grep -hE "port|serving|PASSED|FAILED" "$log.a" "$log.b" | tee -a "$log"
+  say "both done in $((SECONDS - t0)) s"
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -601,7 +618,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

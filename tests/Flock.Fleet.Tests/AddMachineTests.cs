@@ -43,12 +43,12 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void The_client_port_is_opened_on_this_machine_when_a_firewall_is_active()
     {
-        Assert.Equal("sudo ufw allow 7480/tcp", Assert.Single(AddMachine.ClientRootSteps("ufw", 7480)).Command);
+        Assert.Equal("sudo ufw allow 7480,7481,7482,7483/tcp", Assert.Single(AddMachine.ClientRootSteps("ufw", 7480)).Command);
         Assert.Contains("--add-port=7480/tcp", Assert.Single(AddMachine.ClientRootSteps("firewalld", 7480)).Command);
         Assert.Empty(AddMachine.ClientRootSteps(null, 7480));
         // Installed, but unreadable without root (ufw status needs it): both commands, marked as conditional.
         var unknown = Assert.Single(AddMachine.ClientRootSteps("unknown", 7480));
-        Assert.Contains("sudo ufw allow 7480/tcp", unknown.Command);
+        Assert.Contains("sudo ufw allow 7480,7481,7482,7483/tcp", unknown.Command);
         Assert.Contains("--add-port=7480/tcp", unknown.Command);
         Assert.Contains("unreadable without root", unknown.Reason);
     }

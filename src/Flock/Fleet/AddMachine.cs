@@ -527,7 +527,8 @@ public static class AddMachine
 
     /// <summary>On the machine that runs <c>flock test</c>: agents fetch the snapshot from it and send results to its client port.</summary>
     public static IReadOnlyList<RootStep> ClientRootSteps(string? firewall, int clientPort) =>
-        Bootstrap.FirewallSteps(firewall, "let agents fetch the snapshot and send results while a run is in flight", [clientPort],
+        Bootstrap.FirewallSteps(firewall, "let agents fetch the snapshot and send results while a run is in flight",
+            Enumerable.Range(clientPort, FleetRun.ClientPorts).ToList(),
             "on this machine (it runs flock test; agents fetch from it)");
 
     public static async Task<string?> LocalFirewallAsync(CancellationToken ct)
