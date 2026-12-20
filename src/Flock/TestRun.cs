@@ -257,9 +257,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 /// <summary>Where a run stands, from its events: for the progress line in the terminal.</summary>
 public sealed class RunProgress(int total)
 {
-    /// <summary>30 s; FLOCK_PROGRESS_SECONDS changes it (sandbox scenarios, whose shards are short).</summary>
+    /// <summary>60 s; FLOCK_PROGRESS_SECONDS changes it (sandbox scenarios, whose shards are short).</summary>
     public static readonly TimeSpan QuietFor = TimeSpan.FromSeconds(
-        int.TryParse(Environment.GetEnvironmentVariable("FLOCK_PROGRESS_SECONDS"), out var s) && s > 0 ? s : 30);
+        int.TryParse(Environment.GetEnvironmentVariable("FLOCK_PROGRESS_SECONDS"), out var s) && s > 0 ? s : 60);
 
     private readonly object _gate = new();
     private readonly Dictionary<string, string> _running = new(StringComparer.Ordinal);
@@ -518,7 +518,7 @@ public static class TestCommand
         });
         Log($"live view: {UiCommand.RunUrl(runId)} (while `flock ui` runs)");
 
-        // After 30 s without a line: where the run stands, so a long shard does not look like a hang.
+        // After 60 s without a line: where the run stands, so a long shard does not look like a hang.
         var progress = new RunProgress(plan.Shards.Count);
         events.Observer = progress.Observe;
         using var progressStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
