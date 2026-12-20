@@ -9,7 +9,16 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 9 (latest): the owner's steps are now one copy-paste block for the real machines ("What's left"), and the
+Round 10 (latest): **code and results over the cluster.** The fleet no longer uses git or SSH to move code. Each
+machine keeps a content store behind a grain on its own silo; the laptop sends each file no machine has once, machines
+copy the rest from each other, and agents write only the changed files into their worktrees, so builds stay
+incremental. TRX files come back the same way. Gone with it: the laptop's port 7480, `git push`/`scp` at run time,
+machines.json as the run's admission list, `mirror.git` on agents (fleet protocol 5; old flags only print a note).
+On NEXT in the sandbox: a fresh agent copied 321 MiB **from the other agent** in 3.8 s and got only the 587 KiB
+manifest from the laptop; an agent whose worktree git had made migrated with 0 of 4,972 files rewritten and built
+Cloud.Tests in 5 s; **5,862 passed, 0 failed in 516 s** with plain `flock test`. A second run with one changed line sent 1.1 MiB in all, mostly the two manifests. See "Code and results".
+
+Round 9: the owner's steps are now one copy-paste block for the real machines ("What's left"), and the
 ports and security text now matches push fleets. A Bootstrap test had written a test certificate into this user's
 `~/.config/flock/fleet` on every run since round 5; `fleet init` now puts certificates next to the fleet.json it
 writes, and the stray files are gone. A push run logs what it sent per machine. Not run: NEXT on a push fleet. A
@@ -164,10 +173,13 @@ Rounds 1 and 2:
  ───────────────                        ─────────────────────────              ─────────────────────────
  flock test --fleet                     membership table (Orleans)             flock agent = Orleans silo
   ├ Orleans client ── gateway (mTLS) ─▶ run + fleet grain state       ◀────── ├ MachineGrain (its own, local)
-  ├ HTTPS :7480 (mTLS)                                                         ├ RunGrain / FleetGrain (wherever
-  │   /git/<run>   ◀── git fetch ─────────────────────────────────────────────│   placement puts them)
-  │   /runs/<run>/results  ◀── PUT TRX ───────────────────────────────────────├ worker: pull shards, run them with
-  └ events.jsonl ─▶ flock ui                                                   │   the SSH mode's host-side code
+  │   Put: files no machine has ─────────────────────────────────────────────▶├ ContentGrain (its own store,
+  │   Read: TRX results ◀─────────────────────────────────────────────────────│   ~/.flock/store; peers copy
+  │   (every connection goes out from the laptop; it listens on none)          │   from each other: CopyFrom)
+  └ events.jsonl ─▶ flock ui                                                   ├ RunGrain / FleetGrain (wherever
+                                                                               │   placement puts them)
+                                                                               ├ worker: pull shards, run them with
+                                                                               │   the SSH mode's host-side code
                                                                                └ warm Aspire environment (as before)
 ```
 
@@ -178,21 +190,26 @@ Rounds 1 and 2:
 | `MachineGrain` | machine name | prefer-local (lives on its machine's silo, dies with it) | soft: last status, drain flag | the agent reports every 2 s: CPUs (cgroup-aware), CPU load, free memory, slots, busy slots, docker, dotnet, warm environments, runs; answers whether to drain |
 | `FleetGrain` | `fleet` | resource-optimized | active runs persisted; machine statuses soft | registry: agents find runs here, `flock fleet status` reads it |
 | `RunGrain` | run id | resource-optimized | persisted on every change: queue, leases, machines, attempts, events | owns the run's queue and its rules; failover |
+| `ContentGrain` | machine name | on that machine's silo only (`OnMachine` filter on the silo name; fails when the machine is down) | none: a front for the machine's content store on disk | takes and serves blobs in chunks, copies from a peer (`src/Flock/Fleet/Content/`) |
 
 There is no shard grain. A shard attempt has to run where the worktree, the build and the warm environment are, so
 it is a lease in the run's state rather than a grain activation that placement could put anywhere.
 
 **A run, step by step:**
 
-1. The client snapshots the working tree (as in SSH mode), starts its HTTPS endpoint, connects to the fleet, and
-   calls `RunGrain.Start` with the plan, commit, envKey and its URLs. The run registers with the `FleetGrain`.
-2. Every agent polls the `FleetGrain` every 2 s, finds the run, and calls `Join`. Each one prepares on its own: it
-   fetches the commit into its mirror over HTTPS, then locks a worktree, checks out, builds, and brings up the warm
-   environment. This is the same `RemoteHostExecutor` and `WarmEnvironment` code as SSH mode, with `git fetch` in
-   place of `git push`.
+1. The client snapshots the working tree (as in SSH mode), lists the snapshot's files as a manifest (path, mode, git
+   blob id, size), connects to the fleet, and calls `RunGrain.Start` with the plan, commit, envKey and the manifest's
+   id. The run registers with the `FleetGrain`.
+2. Every agent polls the `FleetGrain` every 2 s, finds the run, and calls `Join`. As each machine joins, the client asks
+   its `ContentGrain` which blobs it lacks. It has the machine copy from a peer what a peer already has, waits for
+   what it is sending another machine right now, and sends the rest itself, so each blob leaves the laptop once per
+   run (see "Code and results"). The agent locks a worktree, waits until the manifest and its blobs are in its store,
+   and writes into the worktree only the files that changed. Then it builds and brings up the warm environment with
+   the same `RemoteHostExecutor` and `WarmEnvironment` code as SSH mode.
 3. Each free slot calls `Take`. It gets a lease (the longest shard first) or "nothing now" or "done". The agent
-   renews the lease every 5 s while the attempt runs, uploads the TRX, then calls `Complete` with the outcome and,
-   when the TRX names them, the failed tests.
+   renews the lease every 5 s while the attempt runs, puts the TRX into its store, then calls `Complete` with the
+   outcome, the TRX's id and, when the TRX names them, the failed tests. The client reads the TRX from that machine's
+   `ContentGrain`.
 4. The run grain decides about retries exactly like the SSH scheduler. A failed or timed-out attempt is retried
    once, at the front of the queue, on a different machine while another one is in the run, and only the failed
    tests are rerun when known. An attempt lost with its machine goes back unchanged and does not use up the retry.
@@ -401,6 +418,27 @@ Each decision with its reason. "Verified" means checked in this session against 
     (ffmpeg, Chromium's shared libraries) need root and stay with `flock fleet doctor`, which prints the command.
 33. **`flock fleet doctor` reads, never writes** (round 8). Every fix is printed. `flock fleet update` remains the
     command that changes machines. It is safe to run any time, also during a run.
+34. **Code and results over the cluster, not git or SSH** (round 10; replaces 30 and 31). Every machine and the client
+    are already joined by Orleans over mutual TLS, so the snapshot and the TRX files travel there too, through a
+    `ContentGrain` per machine. That drops the client's port (pull) and the run-time SSH (push) together, a fleet set
+    up by hand can take part again, and machines copy from each other, so the laptop's often slower link carries each
+    blob once per run. Fleet protocol 5; `--push`, `--client-port`, `--advertise` and `"transfer"` are ignored with a
+    note. SSH mode keeps git.
+35. **Git blob ids as content ids, whole files as the unit** (round 10). The client gets the ids for free from the
+    snapshot's tree, and an agent checks them with SHA-1 without git. Whole files, not deltas inside files: NEXT's
+    large files are binaries that rarely change (ffmpeg's libraries at 98 and 96 MB, a 30 MB model), and its sources are
+    small, so a changed file is cheap to send whole. git on the client still picks the files (`.gitignore`) and names
+    the snapshot; nothing git leaves the laptop.
+36. **The client calls; machines copy from each other** (round 10). Every call is client-to-grain or grain-to-grain
+    request/response (`Put`, `Read`, `CopyFrom` with a 20 s budget and a 2-minute response timeout), so nothing
+    depends on observers that return values, and the client stays outbound-only. A machine's grain is pinned to its
+    silo by a placement filter on the silo name; with the machine gone the call fails instead of creating a store
+    elsewhere.
+37. **A worktree is written from a manifest, only where it changed** (round 10). `git checkout` kept unchanged files'
+    timestamps, which incremental builds depend on; so does this: a file flock wrote and nobody changed since (same
+    id, size and timestamp in `wt-N.state`) is not touched, and a file with no record is compared by content. That is
+    also how a worktree git made migrates without a rebuild (NEXT: 4,972 files, 0 written). Files a test leaves behind
+    stay until a manifest deletes that path, where `git clean -fd` removed them before.
 
 ## Scenario results
 
@@ -638,26 +676,54 @@ After the round-3 review fixes (same scenario, 19:20): `init` 4 s; `add-machine`
 One sandbox detail: the target uses the host's Docker socket, so the bind mounts it asks for resolve on the host; its
 user's home is therefore a host directory mounted at the same path. On a real server Docker is local.
 
-## The client's inbound port
+## Code and results: content stores over the cluster
 
-Agents fetch the snapshot from the machine that runs `flock test` and send their TRX files back to it, on port 7480
-(TLS, client certificates required). So that machine needs the port open while a run is in flight; `add-machine` and
-`init` print the firewall command for it. Since round 7 a run whose port is taken tries the next three (7481 to
-7483), so up to four runs from one machine go at once, and the firewall command opens all four. `flock test --fleet --advertise <address> --client-port <port>` chooses
-both per run without editing `fleet.json` (tested: served on 7481, agents fetched from it, 16 tests passed). That
-covers, for example, another free port or an SSH tunnel whose far end the agents can reach.
+Since round 10 (fleet protocol 5) code and results travel over the cluster's own connections, as content-addressed
+deltas. Before that, agents fetched the snapshot with git from an HTTPS port on the laptop (7480), or the laptop
+pushed it into a `mirror.git` on each agent over SSH and copied the TRX files back with scp. Both are gone, with the
+client port, `--push`, `--client-port` and `"transfer"` (old flags and keys are ignored with a note).
 
-Since round 8 a fleet does not need that port at all. With `"transfer": "push"` in the laptop's fleet.json (what
-`flock fleet init` writes for a new fleet) or `flock test --push`, the client opens no port. It pushes the snapshot
-into each agent's mirror with `git push` over SSH, using the SSH access `add-machine` needed anyway (machines.json).
-It copies each TRX file back with `scp`. The agent waits for the pushed ref instead of fetching. An agent on the
-laptop itself gets a local push. Every connection goes out from the laptop: SSH to the agents, the Orleans gateway,
-Redis. `scenarios.sh push` proves it. The client advertises 192.0.2.1, an address nothing can reach, and while it
-runs its process listens on no TCP port; both samples pass (16 and 4 tests). git negotiates over SSH as it does over
-HTTPS, so only the missing objects travel: 0.4 s per machine for the sample.
+- **Manifest.** The client lists the snapshot commit's files (`git ls-tree`): path, mode (file, executable,
+  symlink), git blob id and size. The blob id is the content id: the laptop has it for free, an agent checks it
+  without git (SHA-1 of `blob <length>\0` + bytes). The manifest is a blob of its own; the run spec carries only its id.
+- **Store.** Each agent machine keeps `<flock home>/store/objects/ab/cdef…`, one file per blob, shared by every
+  repository and worktree on that machine. A blob arrives in order, chunk by chunk, into `tmp/`, and enters the store
+  only when its id checks out.
+- **ContentGrain.** One per machine (key: machine name), placed only on that machine's silo by a placement filter on
+  the silo name; with the machine down there is no candidate and the call fails instead of landing in someone else's
+  store. It answers `Missing`, `Put` and `Read` (chunks of up to 1 MiB, Brotli at quality 1 when that saves an eighth),
+  and `CopyFrom(peer)`, which copies blobs from another machine's grain for up to 20 s per call and resumes a blob it
+  had to stop in.
+- **Who sends what.** As each machine joins, the client asks it what it lacks. Round by round, it has the machine
+  copy from a peer what a peer already has, waits for what the client is sending another machine right now, and sends
+  the rest itself (three lanes, from `git cat-file --batch` on the snapshot, never from the working tree). So each
+  blob leaves the laptop once per run, however many machines there are; a desktop that joins late takes its code
+  from the server. Only the manifest goes from the laptop to each machine.
+- **Worktree.** The agent waits until the manifest and every blob are in its store (giving up after 5 minutes without
+  a byte arriving), then writes `wt-N` from it. A file unchanged since flock wrote it (same id, size and timestamp,
+  recorded in `wt-N.state`) is left alone, so builds stay incremental; one a test changed is put back; a path that
+  left the manifest is deleted; build output and other files that were never in a manifest stay. Symlinks are never
+  written through. A worktree git made (before protocol 5) is migrated on its first run: its tracked files are
+  compared by content, so nothing is rebuilt, and its `.git` link is removed (`mirror.git` stays for SSH mode).
+- **Results.** The agent puts each TRX into its store and reports its id; the client reads it from that machine's
+  grain into `.flock/runs/<run>/<machine>/`. The only thing that comes from the agent is a hex id and a plain file name.
+- **Store collection.** At most hourly, after a worktree is written, blobs that no worktree holds and that nobody
+  used for a day are deleted.
 
-A relay agent was the other way (see decision 30). Existing fleets keep pulling until their fleet.json says
-`"transfer": "push"`.
+The laptop listens on no port and needs no SSH for a run: every connection it makes goes out (Redis, the gateway).
+SSH stays for `add-machine`, `update` and `doctor`. SSH mode (hosts.json) still pushes with git and checks out.
+
+Measured on the sandbox (round 10):
+
+| Scenario | Result |
+| --- | --- |
+| `transfer`, run 1: three agents with empty stores, sample with 4 MB of generated sources (411 files) | agent-1: 4.6 MiB from the client in 0.1 s; agent-2 and agent-3: 4.6 MiB each **from agent-1**, 31 KiB (the manifest) from the client. In total 4.7 MiB from the client, 9.2 MiB between machines. 16 passed |
+| `transfer`, run 2: one line changed (uncommitted) | 2 blobs per machine (the file and the manifest): 43 KiB from the client to the first, the file copied from it by the others. agent-1 wrote 1 file and left 410 unchanged; built in 1 s. 16 passed |
+| `transfer`, run 3: nothing changed | "up to date (412 files already there)" on every machine; 0 B sent. 16 passed |
+| `peers`: agent-3 joins mid-run with an empty store, one uncommitted change | agent-3: 4.6 MiB from agent-1, 31 KiB from the client. 32 passed |
+| `join`, `kill`, `security` | 32, 32 and 16 passed; the TLS probe accepts only fleet certificates on Redis, silo and gateway ports |
+| NEXT, plain `flock test` (`.flock.json`, 11 shards), agent-1 with a worktree git had made, agent-2 with none | Snapshot 4,972 files, 321.5 MiB. agent-1: 321.7 MiB from the client in 2.4 s, then **0 files written, 4,972 unchanged** (the migration), Cloud.Tests built in 5 s. agent-2: **321.1 MiB from agent-1** in 3.8 s, 587 KiB from the client, all files written, Cloud.Tests built cold (112 s for the first project). **5,862 passed, 0 failed, 12 skipped, 516 s** (517 s wall) |
+| NEXT again, one line added to a Cloud.Tests file (uncommitted) | Each machine: 2 blobs missing, the file and the manifest (587 KiB raw, Brotli on the wire); 1.1 MiB from the client in all, 396 B between machines. Both warm environments reused; Cloud.Tests recompiled (27 and 35 s, the change is in it), the other projects 0 to 3 s. **5,862 passed (1 flaky, retried), 0 failed, 624 s.** Slower than run 1 for a reason outside the transfer: the planner, now with run 1's timings, made 7 shards instead of 11 (Cloud.Tests in 3, 249 to 307 s each), and one of them was retried whole |
 
 ## One command per machine: `flock fleet add-machine`
 
@@ -995,15 +1061,16 @@ its result, and the coordinator requeued it 60 s after Redis was back (the renew
 What protects what, and what does not.
 
 - **Nobody without a fleet certificate gets anywhere.** The TLS probe scenario connected with no certificate, with
-  one from another CA, and with a fleet certificate to Redis, a silo port, a gateway port and the client's
-  git/results port. Only the fleet certificate was accepted:
+  one from another CA, and with a fleet certificate to Redis, a silo port and a gateway port (the laptop listens on
+  none). Only the fleet certificate was accepted:
   - Redis answers `tlsv13 alert certificate required`;
-  - the Orleans and Kestrel endpoints close the connection right after the handshake.
+  - the Orleans endpoints close the connection right after the handshake.
   - A rogue agent with a foreign CA cannot even reach Redis, so it never shows up in the membership table.
 - **What a fleet certificate allows: everything.** Any holder can start a run, and a run executes arbitrary code
   (builds and tests) on every agent, with the agent user's rights and its Docker socket (on a usual Docker setup,
-  root on that machine). It can read the client's repository over git. Orleans has no per-call identity, so roles
-  in certificates would not be enforced. Mitigations:
+  root on that machine). It can read and write any machine's content store (`ContentGrain`): the snapshots and
+  results there, never a path outside it (blobs are named by a hex id that is checked against the content). Orleans
+  has no per-call identity, so roles in certificates would not be enforced. Mitigations:
   - keep `ca.key` on one machine (the laptop), never on agents;
   - keys are 0600 PEM files;
   - certificates last 2 years;
@@ -1025,16 +1092,15 @@ What protects what, and what does not.
     the grains or the queue rules.
   - Orleans itself must match: 10.4.x on all machines, which one flock build guarantees.
   - .NET SDKs per machine are as in SSH mode (`flock hosts setup`).
-- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Redis: 6390. Client: none in a push fleet (the default since round 8: code and results go over SSH from the client); in a pull fleet 7480 (to 7483 for concurrent runs) while a run is in flight.
-  - Every machine must reach every agent's silo port, the client must reach some gateway and, in a push fleet, every
-    agent's SSH port; everyone must reach Redis. Only a pull fleet's agents must reach the client's 7480.
+- **Ports.** Agent: silo 11311 and gateway 30311 (not Orleans' own 11111 and 30000, which tests that call `UseLocalhostClustering()` bind; see round 5). Redis: 6390. Client: none (since round 10 code and results go over the client's own connections to the cluster).
+  - Every machine must reach every agent's silo port (peers copy code from each other there), the client must reach
+    some gateway; everyone must reach Redis.
   - Firewalls need those ports open on the LAN. On Linux with firewalld or ufw, opening a port needs root once
     (`sudo firewall-cmd --add-port=11311/tcp --add-port=30311/tcp --permanent`, or `sudo ufw allow 11311,30311/tcp`).
   - The desktop agent itself needs no root: no port below 1024, and the agent runs as the user in the `docker`
     group.
-- **A push fleet's client needs SSH to every agent** (the keys `add-machine` needs anyway), and no inbound port. A
-  pull fleet's client needs its inbound port instead. Either way the laptop must reach the agents' gateways, so a
-  laptop on another network (travel) needs a VPN into the LAN.
+- **The client needs no inbound port and no SSH for a run** (SSH stays for `add-machine`, `update` and `doctor`). It
+  must reach the agents' gateways and Redis, so a laptop on another network (travel) needs a VPN into the LAN.
 - **Redis is a single point of failure.** Without it no run can start, and death detection stops. It needs a machine
   that is always on; the laptop is not one.
 - **Sleeping machines.** A suspended laptop is a paused silo:
@@ -1097,7 +1163,8 @@ flock test
 ```
 
 Notes:
-- The laptop opens no port: a new fleet pushes the code over SSH.
+- The laptop opens no port and needs no SSH for a run: code and results travel over its own connection to the fleet,
+  and the desktop copies most of a run's code from the server rather than over the laptop's link.
 - A machine without ffmpeg (root; `flock fleet doctor` prints the command) gets no Cloud.Tests shard. The agents
   install Chromium's headless shell themselves, at the build NEXT's Playwright wants. Chromium's system libraries need
   root once per machine, after its first run built Cloud.Tests there:
@@ -1121,9 +1188,11 @@ Open points, none blocking:
   stays on its old build while it is in another client's run (its own protocol still decides whether it can take part).
 - In a repository without earlier flock runs, the first `flock test` runs each project as one shard (no timings yet).
 - Machines without systemd run the agent detached; it does not survive a reboot there.
-- A push run lets in only machines in machines.json (set up by add-machine) and the laptop's own agent; an agent set
-  up by hand takes part only in a pull fleet.
 - Agents install Playwright's browsers only; SDKs come from `add-machine --repo`, system packages from root.
+- Every run sends the manifest from the laptop to every machine (about 120 bytes per file before Brotli: 587 KiB for
+  NEXT), since an agent needs it before it knows what to wait for. A peer could serve it to the later machines.
+- Files a test writes into a worktree outside the manifest's paths stay there across runs (`git clean -fd` removed
+  them before round 10).
 - Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
   (round 6: the sandbox cannot partition one machine from another).
 - On the laptop, three of NEXT's video and media tests failed once and passed on retry on another machine (round 6);
@@ -1285,14 +1354,13 @@ Nothing here blocks it:
   adds pod-aware silo configuration and removes dead pods from membership faster. Use it alongside, not instead
   of, the Redis provider; the clustering setup is all in `FleetConfig.ConfigureSilo`.
 - **Packaging.** The agent is `flock agent` in an image like `sandbox/fleet/node/Dockerfile`. A StatefulSet would
-  give agents stable names (`FLOCK_AGENT`/`--name`) and a volume for the flock home (mirrors, worktrees, NuGet
-  cache). Advertise the pod IP (`--advertise $(POD_IP)`) and expose silo and gateway ports in-cluster.
+  give agents stable names (`FLOCK_AGENT`/`--name`) and a volume for the flock home (content store, worktrees,
+  NuGet cache). Advertise the pod IP (`--advertise $(POD_IP)`) and expose silo and gateway ports in-cluster.
 - **Docker.** Agents need a Docker daemon for Testcontainers and the warm environment. Agents sharing one daemon
   need one PID namespace (`hostPID`), or Aspire's DCP deletes the other agents' session networks (round 6). Options: a
   Docker-in-Docker sidecar (privileged), the node's socket (as the sandbox does), or Testcontainers' Kubernetes
   alternatives. This is the real work.
-- **Code transfer.** The client must be reachable from pods (an Ingress or a port-forward to 7480), or the
-  direction flips: agents fetch from a git server the client pushes to.
+- **Code transfer.** Nothing extra: code and results go over the gateway connection the client opens anyway.
 - **Certificates.** Mount the node certificate as a Secret; cert-manager with the fleet CA as an issuer could
   replace `flock fleet cert`.
 - A kind cluster could replace the sandbox's Docker setup for testing.

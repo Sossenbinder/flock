@@ -9,7 +9,7 @@ different CPU and memory limits, and a client, all containers started by an Aspi
 | `agent-1` | 4 | 6 GB | 2 | 11111 / 30001 |
 | `agent-2` | 2 | 4 GB | 1 | 11112 / 30002 |
 | `agent-3` | 1 | 3 GB | 1 | 11113 / 30003 (starts only when asked: the join scenario) |
-| `client` | | | | 7480 (git and results, during a run), live view on 5191 |
+| `client` | | | | none for runs (code and results go over its Orleans connection); live view on 5191 |
 | `rogue` | 1 | 2 GB | 1 | 11114 / 30004: a certificate from another CA (must not get in) |
 | `agent-p2` | 1 | 2 GB | 1 | 11115 / 30005: a flock build speaking fleet protocol 2 |
 
@@ -27,10 +27,12 @@ container with flock installed as a .NET tool. It runs `fleet init`, `add-machin
 step), the ICU install as root, `add-machine` again, `fleet status` and the sample repositories.
 
 `scenarios.sh firstrun` is the owner's flow on the same bare machines: `add-machine server --store` (which sets the
-fleet up), `add-machine --repo`, the root step as one `ssh -t` line, a push fleet, and `flock test` with no flags and
-no plan file. After it: `push` (a run with no listening socket and an unroutable advertise address), `doctor`
+fleet up), `add-machine --repo`, the root step as one `ssh -t` line, and `flock test` with no flags and no plan file.
+After it: `push` (a run whose client listens on no socket and has no SSH agent), `doctor`
 (healthy, then broken, then fixed), `tools` (agents install Playwright's Chromium without root).
 `scenarios.sh samename` checks that two `Tests.csproj` in different folders keep separate timings.
+`scenarios.sh transfer` empties the agents' content stores and runs three times (fresh, one line changed, nothing
+changed); `peers` starts a machine with an empty store mid-run. Both print where each machine's code came from.
 `scenarios.sh update` (after `bare` or `firstrun`) installs a new build on the laptop and checks that `flock test`
 updates both agents first. `scenarios.sh auto` runs `flock test` with no flags on the sandbox agents, twice, then
 with every agent stopped (it falls back to the client alone).

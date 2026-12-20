@@ -173,10 +173,11 @@ Light and dark themes; it works on a phone. Event format and API: [docs/events.m
 Instead of SSH, every machine can run `flock agent`: an Orleans silo that publishes the machine's live resources
 (CPUs, load, free memory, slots, docker, dotnet, warm environments) and pulls shards while it has capacity, so
 machines can join and leave mid-run and a run survives a machine dying mid-shard. `flock test` (on its own when an agent
-is online, or with `--fleet`) connects as an Orleans client. A new fleet pushes the snapshot to each agent with
-`git push` over SSH and copies the TRX files back with `scp`, so the laptop opens no port (`"transfer": "push"` in
-fleet.json, or `--push`). An older fleet's agents fetch over git's smart HTTP from the laptop's port 7480 and upload
-their TRX files there. Either way only missing objects travel. Agents install a required Playwright browser
+is online, or with `--fleet`) connects as an Orleans client. Code and results travel over that same connection: each
+machine keeps a content store (one file per git blob id) behind a grain on its own silo, the laptop sends each file
+no machine has yet once, and machines copy the rest from each other, so a run sends only what changed and the laptop
+opens no port and needs no SSH. Agents write only the changed files into their worktrees, so builds stay
+incremental. TRX files come back from the same stores. Agents install a required Playwright browser
 themselves, without root. events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
 connection is mutual TLS with a CA that the first `add-machine --store` (or `flock fleet init`) creates. The owner's
 setup, as one copy-paste block: docs/fleet.md, "What's left". Design, decisions and measured scenarios:
@@ -199,7 +200,7 @@ flock agent                                       # on each machine (~/.config/f
 flock fleet install-agent --start                 # or: run it as a systemd user unit (no root; samples/flock-agent.service)
 flock fleet status                                # machines, resources, warm environments, active runs
 flock fleet drain desktop [--off]                 # finish current shards, take no new ones
-flock test [--fleet] [--host a,b] [--agent-wait 120] [--push]
+flock test [--fleet] [--host a,b] [--agent-wait 120]
 ```
 
 A simulated fleet (Redis, three agents with different CPU and memory limits, a client) runs on one machine:
@@ -222,8 +223,10 @@ starting / failed badge per host that links to the dashboard. Contract and detai
 ## What happens on a host
 
 ```
-~/.flock/<repoName>/mirror.git      bare mirror; each run pushes refs/flock/<runId>
-~/.flock/<repoName>/wt-0, wt-1      worktree pool, each guarded by wt-N.lock (flock -n)
+~/.flock/<repoName>/mirror.git      SSH mode: bare mirror; each run pushes refs/flock/<runId>
+~/.flock/<repoName>/wt-0, wt-1      worktree pool, each guarded by wt-N.lock (flock -n); a fleet agent writes it from
+                                    its content store and records what it wrote in wt-N.state
+~/.flock/store/                     fleet agents: content store, one file per blob (git blob id), shared by repos
 ~/.flock/<repoName>/env/<envKey>/   warm environment: AppHost build, env.json, apphost.pid, apphost.log
 ~/.flock/runs/<runId>/              per-run logs, pidfiles, generated runsettings, TRX
 ```

@@ -65,7 +65,8 @@ the laptop.
 2. For each id a machine lacks:
    - if a peer has it, or is receiving it right now, the client tells the machine to `CopyFrom` that peer and the
      bytes go machine to machine;
-   - otherwise the client `Put`s it, preferring a stable machine as the first one to receive it.
+   - otherwise the client `Put`s it to the machine that asked (as built: whichever machine joins first; no preference
+     for stable machines).
 3. A desktop that joins late takes everything from the server; the laptop uploads each new blob once per run, not once
    per machine.
 4. Logs per machine:
