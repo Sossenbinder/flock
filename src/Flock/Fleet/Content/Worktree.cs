@@ -1,0 +1,259 @@
+using System.Text;
+using CliWrap;
+using CliWrap.Buffered;
+
+namespace Flock.Fleet;
+
+/// <summary>What <see cref="Worktree.Materialize"/> did.</summary>
+public sealed record MaterializeResult(int Written, int Kept, int Deleted, long BytesWritten);
+
+/// <summary>
+/// Makes an agent's worktree (<c>&lt;flock home&gt;/&lt;repo&gt;/wt-N</c>) hold exactly a <see cref="Manifest"/>'s files,
+/// from the machine's <see cref="ContentStore"/>, touching only what changed: an unchanged file keeps its timestamp, so
+/// the next build stays incremental. What it wrote last time (id, size, timestamp per path) is kept next to the
+/// worktree in <c>wt-N.state</c>; a path that left the manifest is deleted. Files that were never in a manifest
+/// (bin/, obj/, what a test left behind) stay.
+/// </summary>
+public static class Worktree
+{
+    private const string Header = "flock-worktree 1\n";
+
+    private sealed record Recorded(string Mode, string? Id, long Size, long MtimeTicks);
+
+    public static string StatePath(string worktree) => worktree.TrimEnd('/') + ".state";
+
+    public static async Task<MaterializeResult> MaterializeAsync(ContentStore store, Manifest manifest, string worktree, CancellationToken ct)
+    {
+        Directory.CreateDirectory(worktree);
+        var old = await LoadOrMigrateAsync(worktree, ct);
+        return Materialize(store, manifest, worktree, old);
+    }
+
+    private static MaterializeResult Materialize(ContentStore store, Manifest manifest, string worktree, Dictionary<string, Recorded> old)
+    {
+        var root = Path.GetFullPath(worktree);
+        var wanted = manifest.Entries.ToDictionary(e => e.Path, StringComparer.Ordinal);
+        var (written, kept, deleted) = (0, 0, 0);
+        long bytes = 0;
+
+        // Paths that left the manifest go first, so a file that becomes a directory (or back) has room.
+        foreach (var path in old.Keys.Where(p => !wanted.ContainsKey(p)).OrderByDescending(p => p.Length))
+        {
+            var full = Full(root, path);
+            if (KindOf(full) is Kind.File or Kind.Link)
+            {
+                File.Delete(full);
+                deleted++;
+            }
+            RemoveEmptyParents(root, full);
+        }
+
+        var state = new Dictionary<string, Recorded>(StringComparer.Ordinal);
+        var checkedDirs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var e in manifest.Entries)
+        {
+            var full = Full(root, e.Path);
+            EnsureDirectory(root, Path.GetDirectoryName(full)!, checkedDirs);
+            var kind = KindOf(full);
+            if (e.IsSymlink)
+            {
+                var target = Encoding.UTF8.GetString(store.ReadAll(e.Id));
+                if (kind == Kind.Link && new FileInfo(full).LinkTarget == target)
+                    kept++;
+                else
+                {
+                    Delete(full, kind);
+                    File.CreateSymbolicLink(full, target);
+                    written++;
+                }
+                state[e.Path] = new Recorded(e.Mode, e.Id, e.Size, 0);
+                continue;
+            }
+
+            if (kind == Kind.File && Unchanged(full, e, old.GetValueOrDefault(e.Path)))
+            {
+                SetMode(full, e.Mode);
+                kept++;
+            }
+            else
+            {
+                Delete(full, kind);
+                var tmp = Path.Combine(Path.GetDirectoryName(full)!, $".{Path.GetFileName(full)}.flock-tmp");
+                File.Copy(store.PathOf(e.Id), tmp, overwrite: true);
+                SetMode(tmp, e.Mode);
+                File.Move(tmp, full, overwrite: true);
+                written++;
+                bytes += e.Size;
+            }
+            var info = new FileInfo(full);
+            state[e.Path] = new Recorded(e.Mode, e.Id, info.Length, info.LastWriteTimeUtc.Ticks);
+        }
+
+        Save(StatePath(root), state);
+        return new MaterializeResult(written, kept, deleted, bytes);
+    }
+
+    /// <summary>
+    /// Unchanged since flock wrote it (same id, size and timestamp as recorded), or, without a record that matches, a
+    /// file whose content has the right id anyway (a worktree git checked out before, or one a test touched but left
+    /// as it was).
+    /// </summary>
+    private static bool Unchanged(string full, ManifestEntry e, Recorded? was)
+    {
+        var info = new FileInfo(full);
+        if (info.Length != e.Size)
+            return false;
+        if (was is { Id: { } id } && id == e.Id && was.Size == info.Length && was.MtimeTicks == info.LastWriteTimeUtc.Ticks)
+            return true;
+        return ContentId.OfFile(full) == e.Id;
+    }
+
+    private static void SetMode(string path, string mode)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var want = mode == ManifestEntry.Executable ? (UnixFileMode)0b111_101_101 : (UnixFileMode)0b110_100_100;
+        if (File.GetUnixFileMode(path) != want)
+            File.SetUnixFileMode(path, want);
+    }
+
+    private enum Kind { None, File, Directory, Link }
+
+    private static Kind KindOf(string path)
+    {
+        var info = new FileInfo(path);
+        if (info.LinkTarget is not null)
+            return Kind.Link;
+        if (Directory.Exists(path))
+            return Kind.Directory;
+        return info.Exists ? Kind.File : Kind.None;
+    }
+
+    private static void Delete(string path, Kind kind)
+    {
+        if (kind is Kind.File or Kind.Link)
+            File.Delete(path);
+        else if (kind == Kind.Directory)
+            Directory.Delete(path, recursive: true);
+    }
+
+    /// <summary>
+    /// Creates <paramref name="dir"/> under <paramref name="root"/>, replacing a file or symlink that is in the way at any
+    /// level (a symlinked directory could lead out of the worktree: never write through one).
+    /// </summary>
+    private static void EnsureDirectory(string root, string dir, HashSet<string> checkedDirs)
+    {
+        var current = root;
+        foreach (var part in Path.GetRelativePath(root, dir).Split(Path.DirectorySeparatorChar))
+        {
+            if (part is "." or "")
+                continue;
+            current = Path.Combine(current, part);
+            if (!checkedDirs.Add(current))
+                continue;
+            var kind = KindOf(current);
+            if (kind == Kind.Directory)
+                continue;
+            Delete(current, kind);
+            Directory.CreateDirectory(current);
+        }
+    }
+
+    private static void RemoveEmptyParents(string root, string full)
+    {
+        for (var dir = Path.GetDirectoryName(full); dir is not null && dir.Length > root.Length && dir.StartsWith(root, StringComparison.Ordinal);
+             dir = Path.GetDirectoryName(dir))
+        {
+            if (KindOf(dir) != Kind.Directory || Directory.EnumerateFileSystemEntries(dir).Any())
+                return;
+            Directory.Delete(dir);
+        }
+    }
+
+    private static string Full(string root, string path)
+    {
+        var full = Path.GetFullPath(Path.Combine(root, path));
+        if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new ManifestException($"'{path}' is outside the worktree");
+        return full;
+    }
+
+    /// <summary>
+    /// What the worktree held last time. A worktree that git checked out (before fleet protocol 5) has no state: its
+    /// tracked files (<c>git ls-files</c>) count as written by flock with unknown content, so files the new manifest
+    /// drops are deleted and the rest are kept when their content matches; then it stops being a git worktree.
+    /// </summary>
+    private static async Task<Dictionary<string, Recorded>> LoadOrMigrateAsync(string worktree, CancellationToken ct)
+    {
+        var statePath = StatePath(Path.GetFullPath(worktree));
+        if (File.Exists(statePath))
+        {
+            try { return Parse(File.ReadAllText(statePath)); }
+            catch (ManifestException) { /* rewritten below from what is on disk */ }
+        }
+        var result = new Dictionary<string, Recorded>(StringComparer.Ordinal);
+        var git = Path.Combine(worktree, ".git");
+        if (!File.Exists(git) && !Directory.Exists(git))
+            return result;
+        try
+        {
+            var r = await Cli.Wrap("git").WithWorkingDirectory(worktree).WithArguments(["ls-files", "-z"])
+                .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
+            if (r.ExitCode == 0)
+                foreach (var path in r.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+                    result[path] = new Recorded(ManifestEntry.File, null, -1, 0);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* no git: only the manifest's own paths are managed */ }
+        if (File.Exists(git))
+            File.Delete(git);
+        else
+            Directory.Delete(git, recursive: true);
+        return result;
+    }
+
+    private static Dictionary<string, Recorded> Parse(string text)
+    {
+        if (!text.StartsWith(Header, StringComparison.Ordinal))
+            throw new ManifestException("not a worktree state");
+        var result = new Dictionary<string, Recorded>(StringComparer.Ordinal);
+        foreach (var record in text[Header.Length..].Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var tab = record.IndexOf('\t');
+            var f = tab < 0 ? [] : record[..tab].Split(' ');
+            if (f.Length != 4 || !long.TryParse(f[2], out var size) || !long.TryParse(f[3], out var mtime))
+                throw new ManifestException("bad worktree state");
+            result[record[(tab + 1)..]] = new Recorded(f[0], f[1] == "-" ? null : f[1], size, mtime);
+        }
+        return result;
+    }
+
+    private static void Save(string path, Dictionary<string, Recorded> state)
+    {
+        var sb = new StringBuilder(Header);
+        foreach (var (p, r) in state)
+            sb.Append(r.Mode).Append(' ').Append(r.Id ?? "-").Append(' ').Append(r.Size).Append(' ').Append(r.MtimeTicks).Append('\t').Append(p).Append('\0');
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, sb.ToString());
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    /// <summary>Every content id some worktree under <paramref name="flockHome"/> holds: what a store collection keeps.</summary>
+    public static HashSet<string> ReferencedIds(string flockHome)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        if (!Directory.Exists(flockHome))
+            return ids;
+        foreach (var repo in Directory.EnumerateDirectories(flockHome))
+            foreach (var file in Directory.EnumerateFiles(repo, "wt-*.state"))
+            {
+                try
+                {
+                    foreach (var r in Parse(File.ReadAllText(file)).Values)
+                        if (r.Id is { } id)
+                            ids.Add(id);
+                }
+                catch (Exception ex) when (ex is IOException or ManifestException) { }
+            }
+        return ids;
+    }
+}

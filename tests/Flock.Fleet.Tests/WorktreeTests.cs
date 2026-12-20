@@ -1,0 +1,133 @@
+using System.Text;
+using CliWrap;
+using CliWrap.Buffered;
+using Flock.Fleet;
+
+namespace Flock.Fleet.Tests;
+
+public sealed class WorktreeTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+    private readonly ContentStore _store;
+
+    public WorktreeTests() => _store = new ContentStore(_dir.Combine("store"));
+
+    public void Dispose() => _dir.Dispose();
+
+    private string Wt => _dir.Combine("repo", "wt-0");
+
+    private ManifestEntry Entry(string path, string content, string mode = ManifestEntry.File)
+    {
+        var data = Encoding.UTF8.GetBytes(content);
+        var id = ContentId.Of(data);
+        _store.Put("t", [ContentChunk.Pack(id, 0, data.Length, data)]);
+        return new ManifestEntry(path, mode, id, data.Length);
+    }
+
+    private Task<MaterializeResult> Apply(params ManifestEntry[] entries) =>
+        Worktree.MaterializeAsync(_store, new Manifest(entries), Wt, CancellationToken.None);
+
+    private string Read(string path) => File.ReadAllText(Path.Combine(Wt, path));
+
+    private static readonly DateTime Old = new(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_fresh_worktree_gets_every_file_with_its_mode_and_symlinks()
+    {
+        var r = await Apply(Entry("src/a.cs", "A"), Entry("run.sh", "#!/bin/sh", ManifestEntry.Executable), Entry("link", "src/a.cs", ManifestEntry.Symlink));
+        Assert.Equal((3, 0, 0), (r.Written, r.Kept, r.Deleted));
+        Assert.Equal("A", Read("src/a.cs"));
+        Assert.Equal("src/a.cs", new FileInfo(Path.Combine(Wt, "link")).LinkTarget);
+        Assert.Equal("A", Read("link"));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal((UnixFileMode)0b111_101_101, File.GetUnixFileMode(Path.Combine(Wt, "run.sh")));
+            Assert.Equal((UnixFileMode)0b110_100_100, File.GetUnixFileMode(Path.Combine(Wt, "src", "a.cs")));
+        }
+        Assert.True(File.Exists(Worktree.StatePath(Wt)));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task The_next_snapshot_rewrites_only_what_changed_and_leaves_build_output_alone()
+    {
+        await Apply(Entry("src/a.cs", "A"), Entry("src/b.cs", "B"), Entry("gone/old.cs", "O"));
+        File.SetLastWriteTimeUtc(Path.Combine(Wt, "src", "b.cs"), Old);
+        Directory.CreateDirectory(Path.Combine(Wt, "src", "bin"));
+        File.WriteAllText(Path.Combine(Wt, "src", "bin", "a.dll"), "built");
+        // The state still records b.cs at its old timestamp: a file flock did not write is looked at by content.
+        var r = await Apply(Entry("src/a.cs", "A2"), Entry("src/b.cs", "B"));
+        Assert.Equal((1, 1, 1), (r.Written, r.Kept, r.Deleted));
+        Assert.Equal("A2", Read("src/a.cs"));
+        Assert.Equal(Old, File.GetLastWriteTimeUtc(Path.Combine(Wt, "src", "b.cs")));
+        Assert.False(Directory.Exists(Path.Combine(Wt, "gone")));
+        Assert.Equal("built", Read("src/bin/a.dll"));
+
+        // Unchanged since flock wrote it: not even read again.
+        r = await Apply(Entry("src/a.cs", "A2"), Entry("src/b.cs", "B"));
+        Assert.Equal((0, 2, 0), (r.Written, r.Kept, r.Deleted));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_file_a_test_changed_is_put_back()
+    {
+        await Apply(Entry("data.json", "{}"));
+        File.WriteAllText(Path.Combine(Wt, "data.json"), "{\"x\":1}");
+        var r = await Apply(Entry("data.json", "{}"));
+        Assert.Equal(1, r.Written);
+        Assert.Equal("{}", Read("data.json"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Files_directories_and_symlinks_can_take_each_others_place()
+    {
+        Directory.CreateDirectory(_dir.Combine("outside"));
+        await Apply(Entry("a", "file"), Entry("b/inner.txt", "x"), Entry("c", _dir.Combine("outside"), ManifestEntry.Symlink));
+        await Apply(Entry("a/now-a-dir.txt", "y"), Entry("b", "now a file"), Entry("c/through-link.txt", "z"));
+        Assert.Equal("y", Read("a/now-a-dir.txt"));
+        Assert.Equal("now a file", Read("b"));
+        // The symlink was replaced by a directory, not written through.
+        Assert.Null(new FileInfo(Path.Combine(Wt, "c")).LinkTarget);
+        Assert.Empty(Directory.GetFileSystemEntries(_dir.Combine("outside")));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_worktree_git_checked_out_keeps_its_files_drops_what_left_and_stops_being_git()
+    {
+        var repo = _dir.Combine("src-repo");
+        Directory.CreateDirectory(repo);
+        async Task Git(string dir, params string[] args) => await Cli.Wrap("git").WithWorkingDirectory(dir).WithArguments(args)
+            .WithEnvironmentVariables(e => e.Set("GIT_AUTHOR_NAME", "t").Set("GIT_AUTHOR_EMAIL", "t@t").Set("GIT_COMMITTER_NAME", "t").Set("GIT_COMMITTER_EMAIL", "t@t"))
+            .ExecuteBufferedAsync();
+        await Git(repo, "init", "-q");
+        File.WriteAllText(Path.Combine(repo, "keep.cs"), "K");
+        File.WriteAllText(Path.Combine(repo, "deleted.cs"), "D");
+        await Git(repo, "add", "-A");
+        await Git(repo, "commit", "-q", "-m", "x");
+        Directory.CreateDirectory(_dir.Combine("repo"));
+        await Git(repo, "worktree", "add", "-q", "--detach", Wt, "HEAD");
+        File.SetLastWriteTimeUtc(Path.Combine(Wt, "keep.cs"), Old);
+        File.WriteAllText(Path.Combine(Wt, "untracked.txt"), "u");
+
+        var r = await Apply(Entry("keep.cs", "K"), Entry("new.cs", "N"));
+        Assert.Equal((1, 1, 1), (r.Written, r.Kept, r.Deleted));
+        Assert.Equal(Old, File.GetLastWriteTimeUtc(Path.Combine(Wt, "keep.cs")));
+        Assert.False(File.Exists(Path.Combine(Wt, "deleted.cs")));
+        Assert.True(File.Exists(Path.Combine(Wt, "untracked.txt")));
+        Assert.False(File.Exists(Path.Combine(Wt, ".git")));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_store_collection_keeps_what_worktrees_hold()
+    {
+        var a = Entry("a", "in a worktree");
+        await Apply(a);
+        var loose = Entry("x", "not in any worktree");
+        foreach (var id in new[] { a.Id, loose.Id })
+            File.SetLastWriteTimeUtc(_store.PathOf(id), Old);
+        var keep = Worktree.ReferencedIds(_dir.Path);
+        Assert.Contains(a.Id, keep);
+        _store.Collect(keep, TimeSpan.FromDays(1));
+        Assert.True(_store.Has(a.Id));
+        Assert.False(_store.Has(loose.Id));
+    }
+}
