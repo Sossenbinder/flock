@@ -49,7 +49,7 @@ public static class MachineRegistry
         list.Add(m with { Repo = m.Repo ?? old?.Repo, Sans = m.Sans is { Count: > 0 } ? m.Sans : old?.Sans });
         var path = PathFor(fleetFile);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var tmp = path + ".tmp";
+        var tmp = $"{path}.{Environment.ProcessId}.tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(list.OrderBy(x => x.Name, StringComparer.Ordinal), Json) + "\n");
         File.Move(tmp, path, overwrite: true);
     }
@@ -64,9 +64,12 @@ public static class FleetUpdate
 {
     public sealed record Outcome(string Name, bool Ok, bool Unreachable, double Seconds, string? Problem);
 
-    /// <summary>Which machines run another build or protocol than this flock, among the online ones.</summary>
+    /// <summary>
+    /// Which machines run another build or protocol than this flock, among the online ones (an agent from before builds
+    /// were reported counts as another build).
+    /// </summary>
     public static IReadOnlyList<string> Stale(IEnumerable<MachineView> machines, IEnumerable<MemberInfo> members, DateTimeOffset now) =>
-        machines.Where(m => m.Online && m.Status.Build is { } b && b != FleetProtocol.FlockBuild).Select(m => m.Status.Name)
+        machines.Where(m => m.Online && m.Status.Build != FleetProtocol.FlockBuild).Select(m => m.Status.Name)
             .Concat(members.Where(m => m.Live(now) && m.Protocol != FleetProtocol.Version).Select(m => m.SiloName))
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
 
@@ -76,8 +79,21 @@ public static class FleetUpdate
         {
             var sw = Stopwatch.StartNew();
             var output = new LineWriter(l => line(m, l));
-            var code = await AddMachine.RunAsync(new AddMachineOptions(m.Name, m.Ssh, m.Sans ?? [], CaDir: caDir, FleetFile: fleetFile,
-                JoinWaitSeconds: joinWaitSeconds, Repo: m.Repo), output, output, ct);
+            int code;
+            try
+            {
+                // A repository that is gone (a deleted worktree) must not keep the machine on its old build.
+                var repo = m.Repo is { } r && Directory.Exists(r) ? r : null;
+                if (m.Repo is not null && repo is null)
+                    output.WriteLine($"[{m.Name}] {m.Repo} is gone; updating without it");
+                code = await AddMachine.RunAsync(new AddMachineOptions(m.Name, m.Ssh, m.Sans ?? [], CaDir: caDir, FleetFile: fleetFile,
+                    JoinWaitSeconds: joinWaitSeconds, Repo: repo), output, output, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                output.WriteLine($"flock: {ex.GetType().Name}: {ex.Message}");
+                code = ExitCodes.Failed;
+            }
             output.Flush();
             var unreachable = output.Lines.Any(l => l.StartsWith($"flock: cannot reach {m.Ssh}", StringComparison.Ordinal));
             return new Outcome(m.Name, code == ExitCodes.Passed, unreachable, sw.Elapsed.TotalSeconds,
@@ -100,7 +116,12 @@ public static class FleetUpdate
             return;
         var (machines, members) = online;
         var stale = Stale(machines, members, DateTimeOffset.UtcNow).ToHashSet(StringComparer.Ordinal);
-        var todo = registry.Where(m => stale.Contains(m.Name)).ToList();
+        // A machine busy with a run (another client's, on its own build) keeps going: restarting it would cost that run its
+        // shards, and two clients on different builds would flip it back and forth. It is updated when it is idle.
+        var busy = Busy(machines);
+        foreach (var name in stale.Where(busy.Contains).Order(StringComparer.Ordinal))
+            log($"[{name}] runs another flock build but is busy with a run; not updated now (flock fleet update once it is idle)");
+        var todo = registry.Where(m => stale.Contains(m.Name) && !busy.Contains(m.Name)).ToList();
         if (todo.Count == 0)
             return;
         log($"updating {string.Join(", ", todo.Select(m => m.Name))} to this flock build ({FleetProtocol.FlockVersion}, {FleetProtocol.FlockBuild}); flock fleet update does the same");
@@ -131,6 +152,9 @@ public static class FleetUpdate
         }
         return (machines, report.Members);
     }
+
+    public static IReadOnlySet<string> Busy(IEnumerable<MachineView> machines) =>
+        machines.Where(m => m.Online && (m.Status.BusySlots > 0 || m.Status.Runs.Length > 0)).Select(m => m.Status.Name).ToHashSet(StringComparer.Ordinal);
 
     /// <summary>Online machines that run exactly this build: nothing to do there (and a restart would cost their running shards).</summary>
     public static IReadOnlySet<string> Current(IEnumerable<MachineView> machines) =>

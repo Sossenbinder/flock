@@ -8,8 +8,15 @@ public sealed class FleetUpdateTests : IDisposable
 
     public void Dispose() => _dir.Dispose();
 
-    private static MachineView View(string name, string? build, bool online = true) =>
-        new(new MachineStatus(name, "s", "v", FleetProtocol.Version, 4, 0, 1, 1, 1, 0, false, null, [], [], DateTimeOffset.UtcNow, Build: build), online);
+    private static MachineView View(string name, string? build, bool online = true, int busy = 0, string[]? runs = null) =>
+        new(new MachineStatus(name, "s", "v", FleetProtocol.Version, 4, 0, 1, 1, 1, busy, false, null, [], runs ?? [], DateTimeOffset.UtcNow, Build: build), online);
+
+    [Fact]
+    public void Machines_busy_with_a_run_are_not_restarted_for_an_update()
+    {
+        Assert.Equal(["coordinating", "running"], FleetUpdate.Busy([View("idle", "x"), View("running", "x", busy: 1), View("coordinating", "x", runs: ["r1"]),
+            View("off", "x", online: false, busy: 1)]).Order());
+    }
 
     [Fact]
     public void Online_agents_on_another_build_or_protocol_are_stale()
@@ -20,14 +27,14 @@ public sealed class FleetUpdateTests : IDisposable
             [new MemberInfo(FleetProtocol.Version - 1, "p-old", "a", MemberInfo.ActiveStatus, now),
              new MemberInfo(FleetProtocol.Version - 1, "p-dead", "a", MemberInfo.ActiveStatus, now - TimeSpan.FromMinutes(5))],
             now);
-        // An agent from before the build was reported (null) is left alone: its protocol says whether it can take part.
-        Assert.Equal(["other", "p-old"], stale);
+        // An agent from before builds were reported (null) is another build too.
+        Assert.Equal(["old-agent", "other", "p-old"], stale);
     }
 
     [Fact]
     public void The_fleet_page_marks_machines_on_another_build()
     {
-        var rows = OrleansFleetSource.Snapshot("home-p3", "s:6390", [View("same", FleetProtocol.FlockBuild), View("other", "000000000000"), View("old", null)],
+        var rows = OrleansFleetSource.Snapshot("home-p3", "s:6390", [View("same", FleetProtocol.FlockBuild), View("other", "000000000000"), View("unknown", null)],
             [], DateTimeOffset.UtcNow).Machines;
         Assert.Equal([false, true, false], rows.Select(r => r.OtherBuild));
     }

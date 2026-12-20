@@ -75,6 +75,24 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void An_empty_IsTestProject_means_no_only_once_the_project_is_restored()
+    {
+        using var tmp = new TempDir();
+        var assets = tmp.Combine("project.assets.json");
+        string Json(string value, string assetsFile) => $$"""{ "Properties": { "IsTestProject": "{{value}}", "ProjectAssetsFile": "{{assetsFile}}" } }""";
+        Assert.True(TestProjectFinder.Evaluated(Json("true", "")));
+        Assert.False(TestProjectFinder.Evaluated(Json("false", "")));
+        Assert.Null(TestProjectFinder.Evaluated(Json("", assets)));
+        File.WriteAllText(assets, "{}");
+        Assert.False(TestProjectFinder.Evaluated(Json("", assets)));
+        Assert.Null(TestProjectFinder.Evaluated("not json"));
+    }
+
+    [Fact]
+    public void Class_names_that_differ_only_in_case_stay_together_too() =>
+        Assert.Single(AutoPlan.ClassGroups(["Ns.Api.X", "Ns.API.X"]));
+
+    [Fact]
     public void The_wall_time_model_fits_start_up_and_rate_and_falls_back_to_a_ratio()
     {
         var (startup, rate) = AutoPlan.Model([new(110, 200), new(210, 400)])!.Value;
@@ -131,20 +149,29 @@ public sealed class AutoPlanTests
         await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
         Directory.CreateDirectory(repo.Combine("A.Tests"));
         Directory.CreateDirectory(repo.Combine("Lib"));
-        // Not restored and not even valid for MSBuild: the file is read.
-        File.WriteAllText(repo.Combine("A.Tests", "A.Tests.csproj"), """<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup>""");
-        File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), "<Project>");
+        Directory.CreateDirectory(repo.Combine("tësts"));
+        // Evaluated by MSBuild: kept until a project file changes.
+        const string sdkProject = """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup></Project>""";
+        File.WriteAllText(repo.Combine("A.Tests", "A.Tests.csproj"), sdkProject);
+        File.WriteAllText(repo.Combine("tësts", "Ü.Tests.csproj"), sdkProject);
+        File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>false</IsTestProject></PropertyGroup></Project>""");
         var snap = await Snapshot.CreateAsync(repo.Path, Ct);
         var logged = new List<string>();
         var flockDir = repo.Combine(".flock");
-        Assert.Equal(["A.Tests/A.Tests.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        string[] both = ["A.Tests/A.Tests.csproj", "tësts/Ü.Tests.csproj"];
+        Assert.Equal(both, await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
         Assert.Single(logged);
-        Assert.Equal(["A.Tests/A.Tests.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Equal(both, await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
         Assert.Single(logged);
+
+        // Not valid for MSBuild: the file is read, and that answer is not kept (a restore can change it).
         File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), """<Project><ItemGroup><PackageReference Include="NUnit" Version="4" /></ItemGroup>""");
         snap = await Snapshot.CreateAsync(repo.Path, Ct);
-        Assert.Equal(["A.Tests/A.Tests.csproj", "Lib/Lib.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
-        Assert.Equal(2, logged.Count);
+        Assert.Equal(["A.Tests/A.Tests.csproj", "Lib/Lib.csproj", "tësts/Ü.Tests.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Contains(logged, l => l.StartsWith("1 project file read rather than evaluated", StringComparison.Ordinal));
+        var count = logged.Count;
+        await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct);
+        Assert.True(logged.Count > count);
     }
 
     [Fact]
@@ -188,6 +215,9 @@ public sealed class AutoPlanTests
 
         var rerun = PlanParser.Parse(PlanParser.Serialize(Results.RerunPlan(plan, schedule)!));
         Assert.Equal(["s1-failed", "s2", "s4"], rerun.Shards.Select(s => s.Id));
+        // An attempt that aborted after a failure: the tests after the crash never ran, so the whole shard goes again.
+        var aborted = schedule with { Attempts = [schedule.Attempts[0] with { Output = "Test Run Aborted." }, .. schedule.Attempts.Skip(1)] };
+        Assert.Equal("s1", Results.RerunPlan(plan, aborted)!.Shards[0].Id);
         Assert.Equal("FullyQualifiedName=Cloud.Tests.Media.UploadTests.Rejects_empty_file", rerun.Shards[0].Filter);
         Assert.Equal(["ffmpeg"], rerun.Shards[0].Requires!);
         Assert.Null(Results.RerunPlan(new TestPlan("Demo", null, [passed]), schedule));
@@ -198,11 +228,13 @@ public sealed class AutoPlanTests
         Assert.Equal(["Cloud.Tests"], store.Projects.Keys);
         Assert.Equal(9, Assert.Single(store.Projects["Cloud.Tests"].Shards).WallSeconds);
 
-        // A rerun (or any plan from elsewhere) adds classes but never drops them or replaces the samples.
+        // A rerun (or any plan from elsewhere) adds classes but never drops or shrinks them, nor replaces the samples.
         store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Gone"] = 1;
+        store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Media.UploadTests"] = 300;
         store.Projects["Cloud.Tests"].Shards = [new(100, 50)];
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule), wholeProjects: false);
         Assert.Contains("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);
+        Assert.Equal(300, store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Media.UploadTests"]);
         Assert.Equal(100, Assert.Single(store.Projects["Cloud.Tests"].Shards).WallSeconds);
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
         Assert.DoesNotContain("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);

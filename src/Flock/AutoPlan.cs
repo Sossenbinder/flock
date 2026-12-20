@@ -188,7 +188,7 @@ public sealed class TimingStore
     {
         Directory.CreateDirectory(flockDir);
         var path = Path.Combine(flockDir, FileName);
-        var tmp = path + ".tmp";
+        var tmp = $"{path}.{Environment.ProcessId}.tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));
         File.Move(tmp, path, overwrite: true);
     }
@@ -209,13 +209,15 @@ public sealed class TimingStore
             var p = Projects.TryGetValue(stem, out var x) ? x : Projects[stem] = new ProjectTimings();
             var shardIds = group.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
             var finals = schedule.Attempts.Where(a => shardIds.Contains(a.Shard.Id)).GroupBy(a => a.Shard.Id).ToList();
+            // A shard whose classes are all gone may pass without a TRX: it is still covered.
             var complete = finals.Count == shardIds.Count &&
-                           finals.All(g => g.Any(a => a.TrxPath is not null && File.Exists(a.TrxPath)));
+                           finals.All(g => g.Any(a => a.Outcome == AttemptOutcome.Passed || (a.TrxPath is not null && File.Exists(a.TrxPath))));
             if (complete && wholeProjects)
                 p.Classes = new SortedDictionary<string, double>(classes, StringComparer.Ordinal);
             else
+                // A partial run (a rerun of failed tests) saw only some of a class's tests: never shrink a class by it.
                 foreach (var (c, sec) in classes)
-                    p.Classes[c] = sec;
+                    p.Classes[c] = Math.Max(p.Classes.GetValueOrDefault(c), sec);
 
             var samples = new List<ShardSample>();
             foreach (var g in finals)
@@ -228,7 +230,7 @@ public sealed class TimingStore
                 if (classSeconds > 0)
                     samples.Add(new ShardSample(Math.Round(first.Duration.TotalSeconds, 1), Math.Round(classSeconds, 3)));
             }
-            if (samples.Count > 0 && wholeProjects)
+            if (samples.Count > 0 && wholeProjects && complete)
                 p.Shards = samples;
         }
     }
@@ -371,7 +373,8 @@ public static class AutoPlan
         int Find(int i) => parent[i] == i ? i : parent[i] = Find(parent[i]);
         for (var i = 0; i < classes.Count; i++)
             for (var j = 0; j < classes.Count; j++)
-                if (i != j && (classes[j] + ".").Contains(classes[i] + ".", StringComparison.Ordinal))
+                // VSTest's ~ compares without case.
+                if (i != j && (classes[j] + ".").Contains(classes[i] + ".", StringComparison.OrdinalIgnoreCase))
                     parent[Find(i)] = Find(j);
         return Enumerable.Range(0, classes.Count).GroupBy(Find)
             .Select(g => (IReadOnlyList<string>)g.Select(i => classes[i]).Order(StringComparer.Ordinal).ToList())
@@ -393,8 +396,9 @@ public static partial class TestProjectFinder
 
     public static async Task<IReadOnlyList<string>> FindAsync(string repoRoot, string commit, string flockDir, Action<string> log, CancellationToken ct)
     {
-        var tree = await Git.RunAsync(repoRoot, ["ls-tree", "-r", "--full-tree", commit], ct);
-        var relevant = tree.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        // -z: paths outside ASCII would otherwise come back C-quoted ("t\303\253sts/...csproj") and not end in .csproj.
+        var tree = await Git.RunAsync(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", commit], ct);
+        var relevant = tree.Split('\0', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Split('\t', 2))
             .Where(p => p.Length == 2 && (p[1].EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith(".props", StringComparison.OrdinalIgnoreCase) ||
@@ -413,18 +417,31 @@ public static partial class TestProjectFinder
         var csprojs = relevant.Select(p => p[1]).Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)).ToList();
         log($"finding the test projects among {csprojs.Count} project files (kept until a project file changes)");
         var found = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var guessed = 0;
         await Parallel.ForEachAsync(csprojs, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
         {
-            if (await IsTestProjectAsync(repoRoot, p, token))
+            var (isTest, evaluated) = await IsTestProjectAsync(repoRoot, p, token);
+            if (isTest)
                 found.Add(p);
+            if (!evaluated)
+                Interlocked.Increment(ref guessed);
         });
         var projects = found.Order(StringComparer.Ordinal).ToList();
-        Directory.CreateDirectory(flockDir);
-        await File.WriteAllTextAsync(cacheFile, JsonSerializer.Serialize(new Cache(key, projects), Results.Json), ct);
+        // An answer read from a project file (no restore yet, or no dotnet) can change without any project file changing,
+        // so only MSBuild's answers are kept.
+        if (guessed == 0)
+        {
+            Directory.CreateDirectory(flockDir);
+            var tmp = $"{cacheFile}.{Environment.ProcessId}.tmp";
+            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new Cache(key, projects), Results.Json), ct);
+            File.Move(tmp, cacheFile, overwrite: true);
+        }
+        else
+            log($"{Scheduler.Plural(guessed, "project file")} read rather than evaluated (restore the solution for an exact answer, kept until a project file changes)");
         return projects;
     }
 
-    private static async Task<bool> IsTestProjectAsync(string repoRoot, string project, CancellationToken ct)
+    private static async Task<(bool IsTest, bool Evaluated)> IsTestProjectAsync(string repoRoot, string project, CancellationToken ct)
     {
         var full = Path.Combine(repoRoot, project);
         try
@@ -432,25 +449,46 @@ public static partial class TestProjectFinder
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             var r = await Cli.Wrap("dotnet")
-                .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject"])
+                .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject", "-getProperty:ProjectAssetsFile"])
                 .WithWorkingDirectory(repoRoot)
                 .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1"))
                 .WithValidation(CommandResultValidation.None)
                 .ExecuteBufferedAsync(timeout.Token);
-            var value = r.StandardOutput.Trim();
-            if (r.ExitCode == 0 && value.Equals("true", StringComparison.OrdinalIgnoreCase))
-                return true;
-            if (r.ExitCode == 0 && value.Equals("false", StringComparison.OrdinalIgnoreCase))
-                return false;
+            if (r.ExitCode == 0 && Evaluated(r.StandardOutput) is { } answer)
+                return (answer, true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // dotnet missing or the evaluation failed: read the file.
         }
-        return File.Exists(full) && IsTestProjectText(await File.ReadAllTextAsync(full, ct));
+        return (File.Exists(full) && IsTestProjectText(await File.ReadAllTextAsync(full, ct)), false);
     }
 
     public static bool IsTestProjectText(string csproj) => TestMarker().IsMatch(csproj);
+
+    /// <summary>
+    /// MSBuild's answer, or null when it cannot be trusted: an empty <c>IsTestProject</c> means "no" only once the project
+    /// is restored (a test SDK referenced through a package sets it only then).
+    /// </summary>
+    public static bool? Evaluated(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var props = doc.RootElement.GetProperty("Properties");
+            var value = props.TryGetProperty("IsTestProject", out var v) ? v.GetString() ?? "" : "";
+            var assets = props.TryGetProperty("ProjectAssetsFile", out var a) ? a.GetString() ?? "" : "";
+            if (value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return assets.Length > 0 && File.Exists(assets) ? false : null;
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
 }
 
 /// <summary><c>flock plan</c>: the plan <c>flock test</c> would make in this repository, printed or written.</summary>

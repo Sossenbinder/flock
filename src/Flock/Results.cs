@@ -258,10 +258,11 @@ public static class Results
             }
             if (final.Outcome == AttemptOutcome.Passed)
                 continue;
-            var results = MergedResults(schedule.Attempts.Where(a => a.Shard.Id == shard.Id));
-            var failed = results?.Failures.Select(t => t.FullyQualifiedName).ToList();
-            shards.Add(failed is { Count: > 0 } && failed.All(n => n is not null)
-                ? shard with { Id = shard.Id + "-failed", Filter = Retry.Filter(failed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList()!), EstimatedSeconds = null }
+            // As for a partial retry: only when the last attempt failed cleanly (not aborted, a readable TRX naming its
+            // failures); after a crash the tests that never ran would be left out.
+            var failed = Retry.FailedTests(final);
+            shards.Add(failed is { Count: > 0 }
+                ? shard with { Id = shard.Id + "-failed", Filter = Retry.Filter(failed), EstimatedSeconds = null }
                 : shard);
         }
         return shards.Count == 0 ? null : plan with { Shards = shards };
