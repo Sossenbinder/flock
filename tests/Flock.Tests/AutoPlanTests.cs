@@ -37,10 +37,11 @@ public sealed class AutoPlanTests
     [Fact]
     public void A_long_project_is_split_by_class_and_the_last_shard_takes_every_class_not_listed()
     {
-        // 600 s of class time at a fitted rate of 0.5 plus 10 s start-up: 300 s of work, 120 s shards, so 3 shards.
+        // 600 s of class time at a fitted rate of 0.5 plus 10 s start-up: 300 s of work; 120 s shards leave 110 s of
+        // work each, so 3 shards.
         var classes = Enumerable.Range(1, 12).ToDictionary(i => $"Ns.C{i:00}", _ => 50.0);
         var timings = Timings("Big.Tests", classes, (110, 200), (210, 400));
-        var r = AutoPlan.Build("Demo", new RepoSettings(Filter: "Category!=Flaky"), ["Big.Tests/Big.Tests.csproj"], timings);
+        var r = AutoPlan.Build("Demo", new RepoSettings(Filter: "Category!=Flaky", ShardSeconds: 120), ["Big.Tests/Big.Tests.csproj"], timings);
         Assert.Equal(["Big.Tests-1", "Big.Tests-2", "Big.Tests-3"], r.Plan.Shards.Select(s => s.Id));
         Assert.All(r.Plan.Shards, s => Assert.Equal(110, s.EstimatedSeconds!.Value, 1));
         var listed = r.Plan.Shards.Take(2).Select(s => s.Filter!).ToList();
@@ -53,6 +54,17 @@ public sealed class AutoPlanTests
         Assert.Equal(8, inListed.Count);
         Assert.Equal(inListed, excluded);
         Assert.Contains("Big.Tests in 3 shards by the class timings of earlier runs", r.Notes);
+    }
+
+    [Fact]
+    public void Start_up_never_outweighs_the_work_of_a_shard()
+    {
+        // NEXT's Cloud.Tests as measured: 49 s start-up, 0.276 s of wall per class second, 4,096 class seconds.
+        var classes = Enumerable.Range(1, 100).ToDictionary(i => $"Ns.C{i:000}", _ => 40.96);
+        var timings = Timings("Cloud.Tests", classes, (334.7, 1018.646), (240.5, 725.397), (357, 1061.899), (393, 1289.95));
+        Assert.Equal(6, AutoPlan.Build("Demo", new RepoSettings(), ["Cloud.Tests.csproj"], timings).Plan.Shards.Count);
+        // A 60 s target with 49 s of start-up: shards still get 49 s of work each, not 11 s.
+        Assert.Equal(24, AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 60), ["Cloud.Tests.csproj"], timings).Plan.Shards.Count);
     }
 
     [Fact]

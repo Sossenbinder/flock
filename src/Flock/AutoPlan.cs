@@ -25,8 +25,11 @@ public sealed record RepoSettings(
 {
     public const string FileName = ".flock.json";
 
-    /// <summary>The wall time a shard aims at: a project whose tests take longer is split by class.</summary>
-    public const double DefaultShardSeconds = 120;
+    /// <summary>
+    /// The wall time a shard aims at, its start-up included: a project whose tests take longer is split by class. (NEXT's
+    /// Cloud.Tests, about 50 s of start-up and 1,130 s of work, gets 6 shards.)
+    /// </summary>
+    public const double DefaultShardSeconds = 240;
 }
 
 /// <summary>Per test project (keyed by the csproj file name without extension) in <c>.flock.json</c>.</summary>
@@ -300,7 +303,9 @@ public static class AutoPlan
             else if (own?.Shards is { } fixedCount)
                 count = fixedCount;
             else if (model is { } m)
-                count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / settings.ShardSeconds - 1e-6);
+                // Work per shard: what the target leaves after start-up, but never less than the start-up itself, so
+                // splitting never spends more on starting shards than on running tests.
+                count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / Math.Max(1, Math.Max(settings.ShardSeconds - m.Startup, m.Startup)) - 1e-6);
             else
             {
                 count = 1;
