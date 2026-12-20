@@ -135,7 +135,9 @@ public static class AddMachine
         }
         // --store: this machine also keeps the fleet's store (Redis). Without a fleet here yet, that is flock fleet init
         // --store-ssh first (CA, this machine's certificate and fleet.json, Redis there): one command less.
-        if (o.Store && (!File.Exists(o.FleetFile ?? FleetConfig.DefaultPath) || !File.Exists(Path.Combine(o.CaDir ?? FleetCommand.DefaultCaDir, FleetCerts.CaKey))))
+        // Only without a fleet.json: a machine that has one but no CA belongs to someone else's fleet, and a new CA here
+        // would lock it out of that one.
+        if (o.Store && !File.Exists(o.FleetFile ?? FleetConfig.DefaultPath))
         {
             stdout.WriteLine($"[{o.Name}] no fleet on this machine yet: setting it up with the store on {o.Name} (as flock fleet init --store-ssh {o.Ssh})");
             var init = await Bootstrap.RunAsync(new InitOptions(o.CaDir, null, StoreSsh: o.Ssh, StorePort: o.StorePort, FleetFile: o.FleetFile, StoreHost: o.Redis?.Split(':')[0]), stdout, log, ct);
@@ -265,7 +267,9 @@ public static class AddMachine
         {
             var check = await remote.RunScriptAsync(remote.NewScript().Var("REQS", string.Join('\n', required)).Line(MissingToolsScript), ct);
             var missing = check.Ok ? check.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
-            Step(missing.Length == 0
+            if (!check.Ok)
+                Step($"tools the tests require: could not check ({check.ErrorText.Split('\n')[0]})");
+            else Step(missing.Length == 0
                 ? $"tools the tests require: all there ({string.Join(", ", required)})"
                 : $"tools the tests require: missing {string.Join(", ", missing)}; it gets no shard that needs them until they are there (no restart needed)");
         }

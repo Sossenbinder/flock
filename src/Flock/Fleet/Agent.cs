@@ -414,7 +414,12 @@ public sealed class AgentWorker(
             // produced), and tell the run what is still missing, before it counts this machine as ready.
             if (joinedMissing.Length > 0 && executor.WorktreeIndex is { } wt)
             {
-                var installed = await ToolInstaller.InstallAsync(Path.Combine(options.FlockHome, plan.RepoName, $"wt-{wt}"), joinedMissing, _tools, ct);
+                ToolInstaller.Result installed;
+                try { installed = await ToolInstaller.InstallAsync(Path.Combine(options.FlockHome, plan.RepoName, $"wt-{wt}"), joinedMissing, _tools, ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    installed = new ToolInstaller.Result([], joinedMissing, [$"installing failed: {AgentCommand.FirstLine(ex)}"]);
+                }
                 if (installed.Installed.Count > 0 || installed.Notes.Count > 0)
                     sink.Append(new RunEvent
                     {
@@ -422,8 +427,14 @@ public sealed class AgentWorker(
                         Reason = (installed.Installed.Count > 0 ? $"installed without root: {string.Join(", ", installed.Installed)}" : "installed nothing") +
                                  (installed.Notes.Count > 0 ? "; " + string.Join("; ", installed.Notes) : ""),
                     });
-                if (installed.Installed.Count > 0)
-                    await CallAsync(async () => { await run.ToolsChanged(Name, SiloId, [.. installed.StillMissing]); return true; }, ct);
+                if (installed.Installed.Count > 0 &&
+                    await CallAsync(async () => { await run.ToolsChanged(Name, SiloId, [.. installed.StillMissing]); return true; }, ct) is null && !ct.IsCancellationRequested)
+                {
+                    // As for a lost Prepared: leave, and join again once the coordinator answers.
+                    logger.LogWarning("run {RunId}: could not report the installed tools; leaving the run", spec.RunId);
+                    _orphaned[spec.RunId] = 1;
+                    return;
+                }
             }
             await sink.FlushAsync();
             if (await CallAsync(async () => { await run.Prepared(Name, SiloId); return true; }, ct) is null && !ct.IsCancellationRequested)
@@ -446,7 +457,18 @@ public sealed class AgentWorker(
         }
     }
 
-    /// <summary>How long an agent in a push run waits for the client's push before it gives up preparing.</summary>
+    private static (long Files, long Bytes) ObjectsSize(string mirror)
+    {
+        try
+        {
+            var files = new DirectoryInfo(Path.Combine(mirror, "objects"))
+                .EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).ToList();
+            return (files.Count, files.Sum(f => f.Length));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return (0, 0); }
+    }
+
+    /// <summary>How long an agent in a push run waits without any sign of the client's push before it gives up preparing.</summary>
     public static readonly TimeSpan PushWait = TimeSpan.FromMinutes(5);
 
     /// <summary>
@@ -459,13 +481,23 @@ public sealed class AgentWorker(
         var sw = System.Diagnostics.Stopwatch.StartNew();
         if (spec.Push)
         {
+            // Waits PushWait from the last sign of a push arriving (git writes new objects first), so a long first push of
+            // a big repository over a slow link is not cut off.
+            var progress = (Files: -1L, Bytes: -1L);
+            var quiet = System.Diagnostics.Stopwatch.StartNew();
             while (true)
             {
                 var have = await Cli.Wrap("git").WithArguments(["-C", mirror, "rev-parse", "-q", "--verify", $"refs/flock/{spec.RunId}^{{commit}}"])
                     .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
                 if (have.ExitCode == 0 && have.StandardOutput.Trim() == spec.Commit)
                     break;
-                if (sw.Elapsed > PushWait)
+                var now = ObjectsSize(mirror);
+                if (now != progress)
+                {
+                    progress = now;
+                    quiet.Restart();
+                }
+                if (quiet.Elapsed > PushWait)
                     return new ScriptResult(1, "", $"the client did not push the snapshot within {PushWait.TotalMinutes:0} minutes " +
                         $"(a push run needs this machine in the client's machines.json and SSH access to it)");
                 await Task.Delay(TimeSpan.FromSeconds(1), ct);

@@ -83,9 +83,11 @@ public sealed class AutoPlanTests
         Assert.Single(r.Plan.Shards, s => s.Project == "b/Tests.csproj");
         Assert.All(r.Plan.Shards.Where(s => s.Project == "a/Tests.csproj"), s => Assert.DoesNotContain("B.Only", s.Filter ?? ""));
 
-        // An old entry under the bare name is not used for either: it is ambiguous.
+        // An old entry under the bare name is not used for either: it is ambiguous, and both say they have no timings.
         var old = new TimingStore { Projects = { ["Tests"] = new() { Classes = new() { ["X.Y"] = 1000 }, Shards = [new(1000, 1000)] } } };
-        Assert.Equal(2, AutoPlan.Build("Demo", new RepoSettings(), ["a/Tests.csproj", "b/Tests.csproj"], old).Plan.Shards.Count);
+        var both = AutoPlan.Build("Demo", new RepoSettings(), ["a/Tests.csproj", "b/Tests.csproj"], old);
+        Assert.Equal(2, both.Plan.Shards.Count);
+        Assert.Equal(2, both.Notes.Count(n => n.EndsWith("no timings yet, one shard (later runs split it when it is long)", StringComparison.Ordinal)));
     }
 
     [Fact]

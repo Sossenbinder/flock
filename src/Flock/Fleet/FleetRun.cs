@@ -83,6 +83,12 @@ public static class FleetRun
             // An agent on this machine (flock fleet install-agent) is reached without SSH.
             if (cfg.Name is { } self && !registry.ContainsKey(self))
                 registry = new Dictionary<string, RegisteredMachine>(registry, StringComparer.Ordinal) { [self] = new RegisteredMachine(self, "") };
+            if (registry.Count == 0)
+            {
+                log($"flock: a push run needs the machines in {MachineRegistry.PathFor(o.FleetFile)} (flock fleet add-machine records them), and it is empty; " +
+                    "pass --client-port for a pull run, or set \"transfer\": \"pull\" in fleet.json");
+                return new FleetRunResult(null, [], ExitCodes.Usage);
+            }
             log($"push run: no inbound port here; the snapshot goes to each agent with git push over SSH and results come back " +
                 $"with scp ({Scheduler.Plural(registry.Count, "machine")} in {MachineRegistry.PathFor(o.FleetFile)})");
         }
@@ -100,47 +106,78 @@ public static class FleetRun
         var spec = new RunSpec(run.RunId, run.Plan.RepoName, run.Commit, planJson, run.BaseRunsettings, run.EnvKey, run.EnvKeyError,
             push ? "" : $"{baseUrl}/git/{run.RunId}", push ? "" : $"{baseUrl}/runs/{run.RunId}/results", FleetProtocol.FlockVersion, FleetProtocol.Version,
             timeout.ShardTimeout.TotalSeconds, timeout.MaxAttempts, timeout.RetryFailedTestsOnly,
-            o.Hosts is { Count: > 0 } only ? only.ToArray() : null, push);
+            // A push run can only reach the machines it can push to: the others are not let in, so they do not sit in the
+            // run waiting for a push that never comes.
+            push ? [.. registry.Keys.Where(k => o.Hosts is not { Count: > 0 } only || only.Contains(k))]
+                 : o.Hosts is { Count: > 0 } only2 ? only2.ToArray() : null, push);
         if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
 
         var pushed = new HashSet<string>(StringComparer.Ordinal);
         var pushes = new List<Task>();
+        var homes = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         async Task PushToAsync(string machine)
+        {
+            // A push that fails (SSH hiccup, a status not published yet) is tried again; the agent waits meanwhile.
+            for (var attempt = 1; attempt <= 3 && !ct.IsCancellationRequested; attempt++)
+            {
+                if (await PushOnceAsync(machine, last: attempt == 3))
+                    return;
+                try { await Task.Delay(TimeSpan.FromSeconds(3 * attempt), ct); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+        async Task<bool> PushOnceAsync(string machine, bool last)
         {
             if (!registry.TryGetValue(machine, out var reg))
             {
                 log($"[{machine}] cannot push the snapshot to it: not in {MachineRegistry.PathFor(o.FleetFile)} (flock fleet add-machine " +
-                    $"records machines there); it leaves the run after {AgentWorker.PushWait.TotalMinutes:0} minutes");
-                return;
+                    $"records machines there)");
+                return true;
             }
             try
             {
                 var home = (await fleetGrain.GetMachines()).FirstOrDefault(x => x.Status.Name == machine)?.Status.FlockHome;
                 if (home is null)
                 {
-                    log($"[{machine}] cannot push the snapshot to it: its agent does not say where its flock home is (update it: flock fleet update)");
-                    return;
+                    if (last)
+                        log($"[{machine}] cannot push the snapshot to it: its agent does not say where its flock home is (update it: flock fleet update)");
+                    return false;
                 }
+                homes[machine] = home;
                 var sw = Stopwatch.StartNew();
                 var r = await PushTransfer.PushAsync(reg, home, run.Plan.RepoName, run.RepoRoot, run.Commit, run.RunId, ct);
                 if (r.Ok)
                 {
                     log($"[{machine}] git push over SSH: {sw.Elapsed.TotalSeconds:0.0} s");
                     events.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = machine, DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2) });
+                    return true;
                 }
-                else
-                    log($"[{machine}] git push over SSH failed: {r.ErrorText.Split('\n')[0]}");
+                log($"[{machine}] git push over SSH failed{(last ? "" : ", trying again")}: {r.ErrorText.Split('\n')[0]}");
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { log($"[{machine}] git push over SSH failed: {ex.Message}"); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log($"[{machine}] git push over SSH failed{(last ? "" : ", trying again")}: {ex.Message}"); }
+            catch (OperationCanceledException) { return true; }
+            return false;
         }
         async Task<string?> CopyResultAsync(string machine, string remotePath)
         {
             var name = Path.GetFileName(remotePath);
-            if (registry.TryGetValue(machine, out var reg) && PlanParser.SafeName().IsMatch(name) && PlanParser.SafeName().IsMatch(machine)
-                && await PushTransfer.FetchFileAsync(reg.Ssh, remotePath, Path.Combine(run.LocalRunDir, machine, name), ct))
-                return name;
-            log($"[{machine}] could not copy {name} from it over SSH");
+            try
+            {
+                // Only a TRX file of this run under the agent's own flock home: the path comes from the agent.
+                var home = homes.GetValueOrDefault(machine);
+                var allowed = home is not null && PushTransfer.IsResultPath(remotePath, home, run.RunId);
+                if (allowed && registry.TryGetValue(machine, out var reg) && PlanParser.SafeName().IsMatch(name) && PlanParser.SafeName().IsMatch(machine)
+                    && await PushTransfer.FetchFileAsync(reg.Ssh, remotePath, Path.Combine(run.LocalRunDir, machine, name), ct))
+                    return name;
+                log($"[{machine}] could not copy {name} from it{(allowed ? " over SSH" : ": not a TRX file of this run under its flock home")}");
+            }
+            catch (Exception ex)
+            {
+                // Ctrl+C (the loop's cancel path takes over), no scp, a full disk: the attempt counts without its TRX.
+                if (!ct.IsCancellationRequested)
+                    log($"[{machine}] could not copy {name} from it: {ex.Message}");
+            }
             return null;
         }
 

@@ -281,8 +281,9 @@ public sealed class TimingStore
             var stem = group.First().ProjectStem;
             if (!Results.ClassTimingsFrom([.. group], schedule).Projects.TryGetValue(stem, out var classes) || classes.Count == 0)
                 continue;
-            // An entry under the bare name (from before, or seeded from old runs) moves to the path.
-            if (!Projects.ContainsKey(key) && Projects.Remove(stem, out var old))
+            // An entry under the bare name (from before, or seeded from old runs) moves to the path, when only one project
+            // of the plan has that name; shared by several, it belongs to none of them and goes.
+            if (!Projects.ContainsKey(key) && Projects.Remove(stem, out var old) && plan.Select(s => s.Project).Distinct().Count(p => AutoPlan.StemOf(p) == stem) == 1)
                 Projects[key] = old;
             var p = Projects.TryGetValue(key, out var x) ? x : Projects[key] = new ProjectTimings();
             var shardIds = group.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
@@ -452,7 +453,8 @@ public static class AutoPlan
             notes.Add($"{Label(project)} in {count} shards by the class timings of earlier runs");
         }
 
-        foreach (var p in projects.Where(p => !timings.Projects.ContainsKey(p) && !timings.Projects.ContainsKey(StemOf(p))).Order(StringComparer.Ordinal))
+        foreach (var p in projects.Where(p => !timings.Projects.ContainsKey(p) &&
+                                              !(timings.Projects.ContainsKey(StemOf(p)) && projects.Count(q => StemOf(q) == StemOf(p)) == 1)).Order(StringComparer.Ordinal))
             notes.Add($"{Label(p)}: no timings yet, one shard (later runs split it when it is long)");
         return new Result(new TestPlan(repoName, settings.Runsettings, shards, settings.Environment), notes);
     }

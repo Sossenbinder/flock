@@ -29,6 +29,16 @@ public static class PushTransfer
         return ([], $"{rest}:{absolutePath}");
     }
 
+    /// <summary>
+    /// Whether an agent-reported result path may be copied: a <c>.trx</c> file of this run under the agent's flock home,
+    /// without <c>..</c>.
+    /// </summary>
+    public static bool IsResultPath(string path, string flockHome, string runId) =>
+        path.StartsWith(flockHome.TrimEnd('/') + "/", StringComparison.Ordinal)
+        && path.EndsWith(".trx", StringComparison.OrdinalIgnoreCase)
+        && !path.Split('/').Contains("..")
+        && path.Split('/').Contains(runId);
+
     private static string SshCommand => "ssh " + string.Join(' ', Remote.SshOptions(Remote.DefaultConnectTimeoutSeconds));
 
     /// <summary>

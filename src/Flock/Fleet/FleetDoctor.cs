@@ -132,7 +132,13 @@ public static class FleetDoctor
         var probe = MachineProbe.Parse(probeRun.StdOut);
         Dictionary<string, JsonElement>? remoteCfg = null;
         try { remoteCfg = probe.FleetJson is { } fj ? Bootstrap.ReadJsonObject(fj) : null; }
-        catch (JsonException) { }
+        catch (JsonException ex)
+        {
+            checks.Add(new Check("fleet.json", false, $"{AddMachine.RemoteFleetFile} there is not valid JSON ({ex.Message}); its ports below are the defaults",
+                $"flock fleet add-machine {m.Name} --ssh {m.Ssh} (writes it again, keeping what it can read)"));
+        }
+        if (probe.FleetJson is null)
+            checks.Add(new Check("fleet.json", false, $"no {AddMachine.RemoteFleetFile} there", $"flock fleet add-machine {m.Name} --ssh {m.Ssh}"));
         var set = MachineSettings.Resolve(new AddMachineOptions(m.Name, m.Ssh, m.Sans ?? []), cfg, remoteCfg);
         var update = $"flock fleet update {m.Name}";
         var addAgain = $"flock fleet add-machine {m.Name} --ssh {m.Ssh}" + (repoRoot is not null ? $" --repo {repoRoot}" : "");
@@ -170,7 +176,9 @@ public static class FleetDoctor
                 var tools = await remote.RunScriptAsync(remote.NewScript().Var("REQS", string.Join('\n', requires)).Line(AddMachine.MissingToolsScript), ct);
                 var missing = tools.Ok ? tools.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
                 var commands = missing.Where(t => !ToolCheck.IsPath(t)).ToArray();
-                checks.Add(missing.Length == 0
+                if (!tools.Ok)
+                    checks.Add(new Check("tools", false, $"could not check them: {tools.ErrorText.Split('\n')[0]}"));
+                else checks.Add(missing.Length == 0
                     ? new Check("tools", true, string.Join(", ", requires))
                     : new Check("tools", false, $"missing {string.Join(", ", missing)}; it gets no shard that needs them",
                         commands.Length > 0 ? HostSetup.InstallCommand(inv.PackageManager, commands)
@@ -200,7 +208,8 @@ public static class FleetDoctor
                     : new Check(what, false, $"{set.Advertise}:{port} does not answer from here although the agent runs: a firewall", fw ?? "open the port in the machine's firewall", Root: fw is not null));
         }
 
-        // Disk and clock.
+        // Disk and clock: the span for the clock is this one call's, nothing before it.
+        sent = DateTimeOffset.UtcNow;
         var extra = await remote.RunScriptAsync(remote.NewScript().Line(ExtraScript), ct);
         var received = DateTimeOffset.UtcNow;
         var kv = extra.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split('=', 2)).Where(p => p.Length == 2)

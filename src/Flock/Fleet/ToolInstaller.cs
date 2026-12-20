@@ -50,6 +50,17 @@ public static class ToolInstaller
         }
     }
 
+    /// <summary>The version in the CLI's package.json (one per Playwright release), or null.</summary>
+    public static string? PlaywrightVersion(string cli)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(cli)!, "package.json")));
+            return doc.RootElement.TryGetProperty("version", out var v) ? v.GetString() : null;
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or UnauthorizedAccessException) { return null; }
+    }
+
     /// <summary>Installs what it can of <paramref name="missing"/>, then checks again with <paramref name="tools"/>.</summary>
     public static async Task<Result> InstallAsync(string worktree, IReadOnlyList<string> missing, ToolCheck tools, CancellationToken ct,
         IReadOnlyDictionary<string, string?>? env = null)
@@ -58,10 +69,11 @@ public static class ToolInstaller
         var browsers = missing.Select(r => (Requirement: r, Browser: PlaywrightBrowser(r))).Where(x => x.Browser is not null).ToList();
         if (browsers.Count > 0)
         {
-            var cli = PlaywrightClis(worktree).FirstOrDefault();
-            if (cli == default)
+            // Every CLI found: test projects on different Playwright versions want different browser builds.
+            var clis = PlaywrightClis(worktree).DistinctBy(c => PlaywrightVersion(c.Cli) ?? c.Cli).ToList();
+            if (clis.Count == 0)
                 notes.Add($"{string.Join(", ", browsers.Select(b => b.Requirement))}: no Playwright CLI in the build output to install it with");
-            else
+            foreach (var cli in clis)
                 foreach (var name in browsers.Select(b => b.Browser!).Distinct(StringComparer.Ordinal))
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -69,9 +81,16 @@ public static class ToolInstaller
                     var cmd = Cli.Wrap(cli.Node).WithArguments([cli.Cli, "install", name]).WithValidation(CommandResultValidation.None);
                     if (env is not null)
                         cmd = cmd.WithEnvironmentVariables(env);
-                    var r = await cmd.ExecuteBufferedAsync(timeout.Token);
-                    if (r.ExitCode != 0)
-                        notes.Add($"playwright install {name} failed: {(r.StandardError + r.StandardOutput).Trim().Split('\n').LastOrDefault()}");
+                    try
+                    {
+                        var r = await cmd.ExecuteBufferedAsync(timeout.Token);
+                        if (r.ExitCode != 0)
+                            notes.Add($"playwright install {name} failed: {(r.StandardError + r.StandardOutput).Trim().Split('\n').LastOrDefault()}");
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        notes.Add($"playwright install {name} failed: {(ex is OperationCanceledException ? "no result in 10 minutes" : ex.Message)}");
+                    }
                 }
         }
         tools.Forget(missing);
