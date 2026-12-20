@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join peers kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -85,6 +85,25 @@ scenario_join() {
   mark "start agent-3"
   "$F" start agent-3 | tee -a "$log"
   finish_run
+}
+
+scenario_peers() {
+  begin peers
+  # A machine that joins late with an empty store gets the run's code from the machines already in it, not from the
+  # client; the client sends only the manifest and what nobody has. One uncommitted change makes a blob nobody has.
+  ensure redis client agent-1 agent-2
+  ensure_down agent-3
+  rm -rf "$state/agent-3/flock-home/store" "$state/agent-3/flock-home/FlockSample"
+  local work="$state/client/work/sample"
+  echo "// peers $(date +%s)" >> "$work/Sample.Tests/AccountsTests.cs"
+  start_run plan-12.json
+  wait_for "started" 120
+  mark "start agent-3 (empty store)"
+  "$F" start agent-3 | tee -a "$log"
+  finish_run
+  git -C "$work" checkout -q -- Sample.Tests/AccountsTests.cs
+  grep -hE "\] code:|code transfer:" "$log" | tee -a "$log.summary"
+  docker logs --since 5m flock-fleet-agent-3 2>&1 | grep -E "wt-[0-9]:" | tail -2 | tee -a "$log"
 }
 
 scenario_kill() {
@@ -703,7 +722,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
+all=(normal ssh-compare join peers kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

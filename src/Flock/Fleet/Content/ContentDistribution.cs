@@ -127,7 +127,9 @@ public sealed class ContentDistribution
                     .Select(h => h.Key).Order(StringComparer.Ordinal).FirstOrDefault();
                 if (holder is not null)
                     (peers.TryGetValue(holder, out var list) ? list : peers[holder] = []).Add(id);
-                else if (_uploading.TryGetValue(id, out var other) && other != machine && !_gone.Contains(other) && !badPeers.Contains(other))
+                // On its way to another machine, or to this one from an earlier transfer (the machine joined again):
+                // wait for it rather than send it twice.
+                else if (_uploading.TryGetValue(id, out var other) && !_gone.Contains(other) && !badPeers.Contains(other))
                     continue;
                 else
                 {
