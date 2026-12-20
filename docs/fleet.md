@@ -9,7 +9,14 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 8 (latest, 2 hours 45 minutes): **no inbound port, a doctor, tools agents install themselves, and one step
+Round 9 (latest): the owner's steps are now one copy-paste block for the real machines ("What's left"), and the
+ports and security text now matches push fleets. A Bootstrap test had written a test certificate into this user's
+`~/.config/flock/fleet` on every run since round 5; `fleet init` now puts certificates next to the fleet.json it
+writes, and the stray files are gone. A push run logs what it sent per machine. Not run: NEXT on a push fleet. A
+bare push fleet was ready (.NET 11, ffmpeg, Chromium's libraries), but the laptop's 1-minute load stayed between 57
+and 111 from 13:30 to 14:45 (other sessions), never under 25.
+
+Round 8 (2 hours 45 minutes): **no inbound port, a doctor, tools agents install themselves, and one step
 fewer.**
 - **No inbound port on the laptop.** A push fleet sends the snapshot to each agent with `git push` over SSH and
   copies results back with `scp`; the laptop opens no port. New fleets push by default. Proven with an unroutable
