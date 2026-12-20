@@ -216,7 +216,16 @@ public sealed class RunEventLog : IRunEventSink, IDisposable
     public static RunEventLog Create(string stateDir, string runId, string repo, string repoName, Action<string>? warn = null) =>
         new(StateDir.RunDir(stateDir, runId), new RunMeta(runId, repo, repoName, null, DateTimeOffset.Now, RunStates.Running, Environment.ProcessId), warn);
 
+    /// <summary>Called with every event after it is written (the terminal's progress line reads them).</summary>
+    public Action<RunEvent>? Observer { get; set; }
+
     public void Append(RunEvent e)
+    {
+        try { AppendCore(e); }
+        finally { Observer?.Invoke(e); }
+    }
+
+    private void AppendCore(RunEvent e)
     {
         lock (_gate)
         {

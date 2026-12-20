@@ -239,4 +239,20 @@ public sealed class AutoPlanTests
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
         Assert.DoesNotContain("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);
     }
+
+    [Fact]
+    public void The_progress_line_counts_shards_done_failed_and_running()
+    {
+        var p = new RunProgress(4);
+        p.Observe(new RunEvent { Type = EventTypes.ShardStarted, Shard = "a", Host = "desktop" });
+        p.Observe(new RunEvent { Type = EventTypes.ShardStarted, Shard = "b", Host = "server" });
+        p.Observe(new RunEvent { Type = EventTypes.ShardFinished, Shard = "a", Outcome = "passed" });
+        p.Observe(new RunEvent { Type = EventTypes.ShardFinished, Shard = "b", Outcome = "failed" });
+        p.Observe(new RunEvent { Type = EventTypes.ShardRetried, Shard = "b" });
+        p.Observe(new RunEvent { Type = EventTypes.ShardStarted, Shard = "b", Host = "desktop" });
+        p.Observe(new RunEvent { Type = EventTypes.ShardStarted, Shard = "c", Host = "server" });
+        Assert.Equal("progress: 1 of 4 shards done, 2 running (b on desktop, c on server), 2:05 so far", p.Line(TimeSpan.FromSeconds(125)));
+        p.Observe(new RunEvent { Type = EventTypes.ShardFinished, Shard = "c", Outcome = "failed" });
+        Assert.StartsWith("progress: 2 of 4 shards done (1 failed), 1 running", p.Line(TimeSpan.Zero));
+    }
 }

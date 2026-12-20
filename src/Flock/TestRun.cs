@@ -254,6 +254,54 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 }
 
 /// <summary>Turns scheduler callbacks into events.jsonl lines. Never throws into the scheduler.</summary>
+/// <summary>Where a run stands, from its events: for the progress line in the terminal.</summary>
+public sealed class RunProgress(int total)
+{
+    /// <summary>30 s; FLOCK_PROGRESS_SECONDS changes it (sandbox scenarios, whose shards are short).</summary>
+    public static readonly TimeSpan QuietFor = TimeSpan.FromSeconds(
+        int.TryParse(Environment.GetEnvironmentVariable("FLOCK_PROGRESS_SECONDS"), out var s) && s > 0 ? s : 30);
+
+    private readonly object _gate = new();
+    private readonly Dictionary<string, string> _running = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _done = new(StringComparer.Ordinal);
+
+    public void Observe(RunEvent e)
+    {
+        if (e.Shard is not { } shard)
+            return;
+        lock (_gate)
+        {
+            switch (e.Type)
+            {
+                case EventTypes.ShardStarted:
+                    _running[shard] = e.Host ?? "?";
+                    _done.Remove(shard);
+                    break;
+                case EventTypes.ShardFinished:
+                    _running.Remove(shard);
+                    _done[shard] = e.Outcome == "passed";
+                    break;
+                case EventTypes.ShardRetried:
+                case EventTypes.ShardQueued:
+                    _done.Remove(shard);
+                    break;
+            }
+        }
+    }
+
+    public string Line(TimeSpan elapsed)
+    {
+        lock (_gate)
+        {
+            var failed = _done.Count(d => !d.Value);
+            var running = _running.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => $"{r.Key} on {r.Value}").ToList();
+            return $"progress: {_done.Count} of {total} shards done" + (failed > 0 ? $" ({failed} failed)" : "") +
+                   $", {running.Count} running" + (running.Count > 0 ? $" ({string.Join(", ", running.Take(4))}{(running.Count > 4 ? ", …" : "")})" : "") +
+                   $", {(int)elapsed.TotalMinutes}:{elapsed.Seconds:00} so far";
+        }
+    }
+}
+
 public sealed class RunRecorder(IRunEventSink events) : ISchedulerObserver
 {
     private const int MaxErrorChars = 4000;
@@ -332,7 +380,12 @@ public static class TestCommand
 {
     public static async Task<int> RunAsync(TestRunOptions o, TextWriter stdout, TextWriter log, CancellationToken ct)
     {
-        void Log(string m) => log.WriteLine($"{DateTime.Now:HH:mm:ss} {m}");
+        var quiet = Stopwatch.StartNew();
+        void Log(string m)
+        {
+            log.WriteLine($"{DateTime.Now:HH:mm:ss} {m}");
+            quiet.Restart();
+        }
 
         TestPlan? plan = null;
         IReadOnlyList<HostConfig> hosts = [];
@@ -465,6 +518,24 @@ public static class TestCommand
         });
         Log($"live view: {UiCommand.RunUrl(runId)} (while `flock ui` runs)");
 
+        // After 30 s without a line: where the run stands, so a long shard does not look like a hang.
+        var progress = new RunProgress(plan.Shards.Count);
+        events.Observer = progress.Observe;
+        using var progressStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var progressLoop = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(5, RunProgress.QuietFor.TotalSeconds)), progressStop.Token);
+                    if (quiet.Elapsed > RunProgress.QuietFor)
+                        Log(progress.Line(started.Elapsed));
+                }
+            }
+            catch (OperationCanceledException) { }
+        }, CancellationToken.None);
+
         var exitCode = ExitCodes.Failed;
         RunSummary? summary = null;
         try
@@ -474,6 +545,8 @@ public static class TestCommand
         }
         finally
         {
+            await progressStop.CancelAsync();
+            await progressLoop;
             var state = exitCode switch
             {
                 ExitCodes.Passed => RunStates.Passed,
