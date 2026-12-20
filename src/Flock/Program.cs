@@ -87,7 +87,7 @@ envDown.SetAction((parse, ct) =>
 var env = new Command("env", "Manage the warm test environments flock keeps on each host (docs/warm-env.md)") { envStatus, envDown };
 
 var setupHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
-var setupPlanOption = new Option<string?>("--plan") { Description = "Shard plan: also install the runtimes its test projects target" };
+var setupPlanOption = new Option<string?>("--plan") { Description = "Shard plan whose test projects' runtimes to install (default: the repository's test projects, as flock test finds them)" };
 var hostsSetup = new Command("setup",
     "Make hosts ready without root: install the global.json SDK and the test projects' runtimes into ~/.dotnet, " +
     "check git, util-linux and docker, and print the commands that need root. Safe to run again.") { setupHostOption, setupPlanOption };

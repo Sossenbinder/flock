@@ -94,11 +94,24 @@ public static partial class HostSetup
             return ExitCodes.Usage;
         }
 
+        if (plan is null)
+        {
+            // The plan flock test would make here: its test projects decide the runtimes too.
+            try
+            {
+                var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
+                plan = (await AutoPlan.CreateAsync(repoRoot, head, m => stdout.WriteLine(m), ct)).Plan;
+            }
+            catch (Exception ex) when (ex is PlanException or GitException)
+            {
+                stdout.WriteLine($"no test projects to read runtimes from ({ex.Message})");
+            }
+        }
         var clientDotnet = all.FirstOrDefault(h => h.IsLocal)?.Dotnet;
         var req = await DiscoverAsync(repoRoot, plan, clientDotnet, ct);
         stdout.WriteLine($"needs: {req.DescribeSdk()}" +
                          (req.RuntimeMajors.Count > 0 ? $"; runtimes {string.Join(", ", req.RuntimeMajors.Select(m => $"{m}.0"))} (test projects)" : "") +
-                         (plan is null ? "; pass --plan to include the test projects' runtimes" : ""));
+                         (plan is null ? "; no test projects found, so no runtimes of theirs" : ""));
         foreach (var s in req.Sources)
             stdout.WriteLine($"  {s}");
         stdout.WriteLine();
