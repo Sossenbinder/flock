@@ -68,6 +68,27 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Test_projects_of_one_name_in_different_folders_keep_their_own_timings()
+    {
+        var timings = new TimingStore
+        {
+            Projects =
+            {
+                ["a/Tests.csproj"] = new() { Classes = new(Enumerable.Range(1, 10).ToDictionary(i => $"A.C{i}", _ => 100.0)), Shards = [new(1000, 1000)] },
+                ["b/Tests.csproj"] = new() { Classes = new() { ["B.Only"] = 1 }, Shards = [new(5, 1)] },
+            },
+        };
+        var r = AutoPlan.Build("Demo", new RepoSettings(), ["a/Tests.csproj", "b/Tests.csproj"], timings);
+        Assert.Equal(5, r.Plan.Shards.Count(s => s.Project == "a/Tests.csproj"));
+        Assert.Single(r.Plan.Shards, s => s.Project == "b/Tests.csproj");
+        Assert.All(r.Plan.Shards.Where(s => s.Project == "a/Tests.csproj"), s => Assert.DoesNotContain("B.Only", s.Filter ?? ""));
+
+        // An old entry under the bare name is not used for either: it is ambiguous.
+        var old = new TimingStore { Projects = { ["Tests"] = new() { Classes = new() { ["X.Y"] = 1000 }, Shards = [new(1000, 1000)] } } };
+        Assert.Equal(2, AutoPlan.Build("Demo", new RepoSettings(), ["a/Tests.csproj", "b/Tests.csproj"], old).Plan.Shards.Count);
+    }
+
+    [Fact]
     public void A_fixed_shard_count_wins_and_is_capped_by_the_number_of_classes()
     {
         var timings = Timings("Big.Tests", new() { ["A.X"] = 1, ["A.Y"] = 1 }, (5, 2));
@@ -256,19 +277,19 @@ public sealed class AutoPlanTests
         // Only s1 left timings: Cloud.Tests gets its classes and one wall-time sample; Other.Tests nothing.
         var store = new TimingStore();
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
-        Assert.Equal(["Cloud.Tests"], store.Projects.Keys);
-        Assert.Equal(9, Assert.Single(store.Projects["Cloud.Tests"].Shards).WallSeconds);
+        Assert.Equal(["src/Cloud.Tests/Cloud.Tests.csproj"], store.Projects.Keys);
+        Assert.Equal(9, Assert.Single(store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Shards).WallSeconds);
 
         // A rerun (or any plan from elsewhere) adds classes but never drops or shrinks them, nor replaces the samples.
-        store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Gone"] = 1;
-        store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Media.UploadTests"] = 300;
-        store.Projects["Cloud.Tests"].Shards = [new(100, 50)];
+        store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes["Cloud.Tests.Gone"] = 1;
+        store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes["Cloud.Tests.Media.UploadTests"] = 300;
+        store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Shards = [new(100, 50)];
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule), wholeProjects: false);
-        Assert.Contains("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);
-        Assert.Equal(300, store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Media.UploadTests"]);
-        Assert.Equal(100, Assert.Single(store.Projects["Cloud.Tests"].Shards).WallSeconds);
+        Assert.Contains("Cloud.Tests.Gone", store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes.Keys);
+        Assert.Equal(300, store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes["Cloud.Tests.Media.UploadTests"]);
+        Assert.Equal(100, Assert.Single(store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Shards).WallSeconds);
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
-        Assert.DoesNotContain("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);
+        Assert.DoesNotContain("Cloud.Tests.Gone", store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes.Keys);
     }
 
     [Fact]

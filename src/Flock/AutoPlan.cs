@@ -273,12 +273,18 @@ public sealed class TimingStore
     /// </summary>
     public void Record(IReadOnlyList<Shard> plan, ScheduleResult schedule, ClassTimings run, bool wholeProjects = true)
     {
-        foreach (var group in plan.GroupBy(s => s.ProjectStem))
+        // Keyed by the project's path: two test projects of one name in different folders keep their own timings.
+        // (class-timings.json, the planner cache format, is keyed by name, so it is computed per project here.)
+        foreach (var group in plan.GroupBy(s => s.Project))
         {
-            var stem = group.Key;
-            if (!run.Projects.TryGetValue(stem, out var classes) || classes.Count == 0)
+            var key = group.Key;
+            var stem = group.First().ProjectStem;
+            if (!Results.ClassTimingsFrom([.. group], schedule).Projects.TryGetValue(stem, out var classes) || classes.Count == 0)
                 continue;
-            var p = Projects.TryGetValue(stem, out var x) ? x : Projects[stem] = new ProjectTimings();
+            // An entry under the bare name (from before, or seeded from old runs) moves to the path.
+            if (!Projects.ContainsKey(key) && Projects.Remove(stem, out var old))
+                Projects[key] = old;
+            var p = Projects.TryGetValue(key, out var x) ? x : Projects[key] = new ProjectTimings();
             var shardIds = group.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
             var finals = schedule.Attempts.Where(a => shardIds.Contains(a.Shard.Id)).GroupBy(a => a.Shard.Id).ToList();
             // A shard whose classes are all gone may pass without a TRX: it is still covered.
@@ -368,13 +374,17 @@ public static class AutoPlan
     {
         var notes = new List<string>();
         var shards = new List<Shard>();
+        // A project's name, or its path when another test project has the same name.
+        string Label(string project) => projects.Count(p => StemOf(p) == StemOf(project)) == 1 ? StemOf(project) : project;
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var project in projects.Order(StringComparer.Ordinal))
         {
             var stem = StemOf(project);
-            var own = settings.Projects?.GetValueOrDefault(stem);
+            var own = settings.Projects?.GetValueOrDefault(project) ?? settings.Projects?.GetValueOrDefault(stem);
             var requires = (settings.Requires ?? []).Concat(own?.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
-            var known = timings.Projects.GetValueOrDefault(stem);
+            // By path; by name only when no other test project has that name (old stores and seeded timings are by name).
+            var known = timings.Projects.GetValueOrDefault(project)
+                        ?? (projects.Count(p => StemOf(p) == stem) == 1 ? timings.Projects.GetValueOrDefault(stem) : null);
             var classes = known?.Classes.Where(c => c.Value >= 0).ToList() ?? [];
             var model = known is null ? null : Model(known.Shards);
 
@@ -390,7 +400,7 @@ public static class AutoPlan
             else
             {
                 count = 1;
-                notes.Add($"{stem}: class timings but no shard wall times yet (they come from runs of flock's own plans); one shard this time");
+                notes.Add($"{Label(project)}: class timings but no shard wall times yet (they come from runs of flock's own plans); one shard this time");
             }
             var groups = ClassGroups(classes.Select(c => c.Key).ToList());
             count = Math.Clamp(count, 1, Math.Max(1, groups.Count));
@@ -439,11 +449,11 @@ public static class AutoPlan
             shards.Add(new Shard(NewId($"{stem}-{++n}"), project,
                 Combine(settings.Filter, string.Join("&", listed.SelectMany(b => b.classes).Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName!~{Retry.Escape(c + ".")}"))),
                 Estimate(rest.seconds), requires.Count == 0 ? null : requires));
-            notes.Add($"{stem} in {count} shards by the class timings of earlier runs");
+            notes.Add($"{Label(project)} in {count} shards by the class timings of earlier runs");
         }
 
-        foreach (var p in projects.Select(StemOf).Where(s => !timings.Projects.ContainsKey(s)).Order(StringComparer.Ordinal))
-            notes.Add($"{p}: no timings yet, one shard (later runs split it when it is long)");
+        foreach (var p in projects.Where(p => !timings.Projects.ContainsKey(p) && !timings.Projects.ContainsKey(StemOf(p))).Order(StringComparer.Ordinal))
+            notes.Add($"{Label(p)}: no timings yet, one shard (later runs split it when it is long)");
         return new Result(new TestPlan(repoName, settings.Runsettings, shards, settings.Environment), notes);
     }
 

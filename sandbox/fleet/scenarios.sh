@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent firstrun update push doctor (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -640,6 +640,49 @@ scenario_doctor() {
   "${lapx[@]}" flock fleet doctor 2>&1 | tail -n 1 | tee -a "$log" || true
 }
 
+scenario_tools() {
+  begin tools
+  # After `firstrun`: a repository whose every shard requires Playwright's Chromium (headless shell), which the bare
+  # machines lack. Each agent builds, installs the browser without root with the Playwright CLI from its own build
+  # output, tells the run, and gets the shards. The bare laptop runs `flock test` with no flags.
+  local lap="$state/client/bare-laptop" w="$state/client/work/tools" src t0
+  [ -f "$lap/.config/flock/machines.json" ] || { say "run scenarios.sh firstrun first"; return 1; }
+  src="$(cd "$here/../sample" && pwd)"
+  rm -rf "$w"; mkdir -p "$w"; cp -r "$src/Sample.Tests" "$w/"
+  sed -i 's|<PackageReference Include="xunit.v3"|<PackageReference Include="Microsoft.Playwright" Version="1.56.0" />\n    <PackageReference Include="xunit.v3"|' "$w/Sample.Tests/Sample.Tests.csproj"
+  printf '{ "repoName": "FlockTools", "requires": ["~/.cache/ms-playwright/chromium_headless_shell-*"] }\n' > "$w/.flock.json"
+  git -C "$w" init -q -b main && git -C "$w" add -A && git -C "$w" -c user.email=s@x -c user.name=s commit -qm tools
+  for n in server desktop; do docker exec -u dev "flock-fleet-bare-$n" bash -c 'rm -rf "$HOME/.cache/ms-playwright"'; done
+  rm -f "$state/shared/planted-failure"
+  t0=$SECONDS; say "flock test in a repository that requires Playwright's Chromium, which no machine has"
+  docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$w" flock-fleet-client \
+    env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test 2>&1 | grep -E "joins|installed|install|lacks|PASSED|FAILED" | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  for n in server desktop; do say "$n: $(docker exec -u dev "flock-fleet-bare-$n" bash -c 'ls "$HOME/.cache/ms-playwright" 2>&1 | tr "\n" " "')"; done
+}
+
+scenario_samename() {
+  begin samename
+  # Two test projects named Tests.csproj in different folders: a/ with the sample's six classes (about 65 s of tests),
+  # b/ with one short class. Run twice on the client alone (--local): the second plan splits a/ by its own timings
+  # (shardSeconds 15) and leaves b/ whole, and timings.json keeps one entry per path.
+  ensure client
+  local w="$state/client/work/samename" src i
+  src="$(cd "$here/../sample" && pwd)"
+  rm -rf "$w"; mkdir -p "$w/a" "$w/b"
+  cp -r "$src/Sample.Tests/." "$w/a/"; mv "$w/a/Sample.Tests.csproj" "$w/a/Tests.csproj"
+  cp "$w/a/Tests.csproj" "$w/b/"; cp "$w/a/EmailsTests.cs" "$w/b/"
+  sed -i 's/namespace Sample.Tests/namespace Other.Tests/' "$w/b/EmailsTests.cs"
+  printf '{ "repoName": "FlockSameName", "shardSeconds": 15 }\n' > "$w/.flock.json"
+  git -C "$w" init -q -b main && git -C "$w" add -A && git -C "$w" -c user.email=s@x -c user.name=s commit -qm samename
+  for i in 1 2; do
+    rm -f "$state/shared/planted-failure"
+    say "run $i: flock test --local"
+    FLOCK_REPO=samename "$F" fl test --local 2>&1 | grep -E "plan:|  |PASSED|FAILED" | tee -a "$log" || true
+  done
+  say "timings.json keys: $(python3 -c "import json,sys;print(' '.join(json.load(open(sys.argv[1]))['projects']))" "$w/.flock/timings.json")"
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -663,7 +706,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do
