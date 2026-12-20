@@ -163,16 +163,23 @@ tests (message and stack trace) of a failed shard on click. Event format and API
 Instead of SSH, every machine can run `flock agent`: an Orleans silo that publishes the machine's live resources
 (CPUs, load, free memory, slots, docker, dotnet, warm environments) and pulls shards while it has capacity, so
 machines can join and leave mid-run and a run survives a machine dying mid-shard. `flock test` (on its own when an agent
-is online, or with `--fleet`) connects as an Orleans client, serves the snapshot to the agents over git's smart HTTP (only missing objects travel) and receives
-their TRX files; events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
+is online, or with `--fleet`) connects as an Orleans client. A new fleet pushes the snapshot to each agent with
+`git push` over SSH and copies the TRX files back with `scp`, so the laptop opens no port (`"transfer": "push"` in
+fleet.json, or `--push`). An older fleet's agents fetch over git's smart HTTP from the laptop's port 7480 and upload
+their TRX files there. Either way only missing objects travel. Agents install a required Playwright browser
+themselves, without root. events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
 connection is mutual TLS with a CA that `flock fleet init` creates. Design, decisions and measured scenarios:
 [docs/fleet.md](docs/fleet.md). SSH mode (`hosts.json`) is unchanged.
 
 ```sh
-flock fleet init --store-ssh stefan@server        # CA, this machine's cert + fleet.json, Redis on the server
+flock fleet add-machine server --ssh stefan@server --store --repo ~/src/NEXT
+                                                  # the first machine: sets the fleet up (CA, this machine's cert and
+                                                  # fleet.json, Redis on server), then server as an agent
 flock fleet add-machine desktop --ssh stefan@192.168.178.71 --transient --repo ~/src/NEXT
                                                   # a machine over SSH: cert, flock, .NET (also what the repo needs),
                                                   # agent unit, no root; prints the root steps, also as one ssh -t line
+flock fleet doctor                                # every machine checked, read-only, with the exact fixes
+flock fleet init --store-ssh stefan@server        # (or the fleet alone first: CA, cert + fleet.json, Redis)
 flock fleet update [desktop]                      # every machine add-machine set up (machines.json) to this flock build;
                                                   # flock test does it by itself for online agents on another build
 flock fleet init                                  # (manual way) the fleet's CA only, in ~/.config/flock/fleet-ca
@@ -181,7 +188,7 @@ flock agent                                       # on each machine (~/.config/f
 flock fleet install-agent --start                 # or: run it as a systemd user unit (no root; samples/flock-agent.service)
 flock fleet status                                # machines, resources, warm environments, active runs
 flock fleet drain desktop [--off]                 # finish current shards, take no new ones
-flock test [--fleet] [--host a,b] [--agent-wait 120]
+flock test [--fleet] [--host a,b] [--agent-wait 120] [--push]
 ```
 
 A simulated fleet (Redis, three agents with different CPU and memory limits, a client) runs on one machine:

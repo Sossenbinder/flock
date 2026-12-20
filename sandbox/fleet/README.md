@@ -26,8 +26,11 @@ sandbox/fleet/scenarios.sh all                    # every scenario, logs and num
 container with flock installed as a .NET tool. It runs `fleet init`, `add-machine` (once without ICU, to see the root
 step), the ICU install as root, `add-machine` again, `fleet status` and the sample repositories.
 
-`scenarios.sh firstrun` is round 7's flow on the same bare machines: `fleet init --store-ssh` without `--advertise`,
-`add-machine --repo`, the root step as one `ssh -t` line, and `flock test` with no flags and no plan file.
+`scenarios.sh firstrun` is the owner's flow on the same bare machines: `add-machine server --store` (which sets the
+fleet up), `add-machine --repo`, the root step as one `ssh -t` line, a push fleet, and `flock test` with no flags and
+no plan file. After it: `push` (a run with no listening socket and an unroutable advertise address), `doctor`
+(healthy, then broken, then fixed), `tools` (agents install Playwright's Chromium without root).
+`scenarios.sh samename` checks that two `Tests.csproj` in different folders keep separate timings.
 `scenarios.sh update` (after `bare` or `firstrun`) installs a new build on the laptop and checks that `flock test`
 updates both agents first. `scenarios.sh auto` runs `flock test` with no flags on the sandbox agents, twice, then
 with every agent stopped (it falls back to the client alone).

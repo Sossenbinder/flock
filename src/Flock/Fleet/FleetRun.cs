@@ -80,6 +80,7 @@ public static class FleetRun
         {
             try { registry = MachineRegistry.Load(o.FleetFile).ToDictionary(m => m.Name, StringComparer.Ordinal); }
             catch (FleetConfigException ex) { log($"warning: {ex.Message}"); }
+            var registered = registry.Count;
             // An agent on this machine (flock fleet install-agent) is reached without SSH.
             if (cfg.Name is { } self && !registry.ContainsKey(self))
                 registry = new Dictionary<string, RegisteredMachine>(registry, StringComparer.Ordinal) { [self] = new RegisteredMachine(self, "") };
@@ -90,7 +91,8 @@ public static class FleetRun
                 return new FleetRunResult(null, [], ExitCodes.Usage);
             }
             log($"push run: no inbound port here; the snapshot goes to each agent with git push over SSH and results come back " +
-                $"with scp ({Scheduler.Plural(registry.Count, "machine")} in {MachineRegistry.PathFor(o.FleetFile)})");
+                $"with scp ({Scheduler.Plural(registered, "machine")} in {MachineRegistry.PathFor(o.FleetFile)}" +
+                (registry.Count > registered ? ", and this machine's own agent)" : ")"));
         }
         else
             log($"serving the snapshot and receiving results at {baseUrl} (mutual TLS)");

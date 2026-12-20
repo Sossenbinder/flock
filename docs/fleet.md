@@ -9,7 +9,31 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 7 (latest, 4 hours): **`flock test`, with nothing else, in a .NET repository.**
+Round 8 (latest, 2 hours 45 minutes): **no inbound port, a doctor, tools agents install themselves, and one step
+fewer.**
+- **No inbound port on the laptop.** A push fleet sends the snapshot to each agent with `git push` over SSH and
+  copies results back with `scp`; the laptop opens no port. New fleets push by default. Proven with an unroutable
+  advertise address and no listening socket in the client process. Both samples passed; the git push took 0.4 s per
+  machine, and a run took about as long as a pulling one (26 s against 24 to 32 s for the sample).
+- **`flock fleet doctor`.** It checks every machine from here, read-only, in 4 s for two machines: the store, SSH,
+  the agent's protocol and build, .NET and the tools the repository requires, Docker, linger, the agent's ports, disk
+  and clock. It prints the exact fix for each problem, and a machine's root fixes as one `ssh -t` line. In the
+  sandbox it reported "all good". With an agent stopped and a tool missing it found 5 problems, and after the printed
+  fix it was "all good" again.
+- **Agents install what they can.** A required Playwright browser is installed without root after the build, with the
+  Playwright CLI from the repository's own build output, so it is exactly the build that repository wants. Both bare
+  sandbox machines installed `chromium_headless_shell-1194` (about 18 s after joining) and ran the shards; before
+  this they were turned away. A tool that needs root (ffmpeg) stays missing with the reason, in the run output and the
+  UI.
+- **Timings per project path.** Two `Tests.csproj` in different folders keep their own timings: `a/` split in two from
+  its own, `b/` stayed whole.
+- **Fewer owner steps.** `add-machine server --store` sets the fleet up, so there is no separate `fleet init`. A push
+  fleet needs no firewall step on the laptop. The first run is now 6 commands and one file (the root lines included),
+  against 8 in round 7 (171 s in the sandbox from bare machines).
+- Fable's review of the round's code found 10 problems; all are fixed, with tests where there is logic (see "Review
+  of round 8").
+
+Round 7 (4 hours): **`flock test`, with nothing else, in a .NET repository.**
 - It plans by itself (no plan file, no `--shard-project`). It finds the test projects and splits long ones by test
   class from earlier runs' timings, with a remainder shard so new classes still run. A repository keeps its defaults in
   a checked-in `.flock.json`.
@@ -353,6 +377,24 @@ Each decision with its reason. "Verified" means checked in this session against 
     firewall can only reach ports the owner opened. A fixed, small range can be opened once, and covers the several
     agents (Orca workers) that may run `flock test` on one laptop at the same time. `--client-port` still pins one.
 
+30. **Push over SSH, not a relay agent** (round 8). A relay agent would accept the client's `git push` and serve its
+    fetches and results. That is a new server on one agent, a new port to open on it, and a new failure case: the
+    relay dying mid-run. Pushing to every agent over SSH uses access the owner has already, adds no port anywhere, and
+    an agent that dies takes nothing with it. It costs one SSH connection per agent per run (0.4 s for the sample) and
+    one `scp` per TRX file. It needs the machines in machines.json, which `add-machine` writes. A machine set up by
+    hand cannot take part in a push run: it waits 5 minutes for a push and leaves.
+31. **New fleets push by default; existing ones keep pulling** (round 8). Push removes the laptop's firewall step
+    and works behind any firewall, but it needs SSH to every agent, which a hand-made fleet may not have. So
+    `fleet init` writes `"transfer": "push"` into a new fleet.json, and an existing file without the key keeps pulling.
+    The fleet protocol went to 4, because an older agent would try to fetch from an empty URL; `flock test` updates
+    registered agents before the run anyway.
+32. **Agents install only what needs no root and has one right version** (round 8). Playwright's browsers qualify: the
+    CLI in the repository's build output names the exact build. SDKs do not: an agent installing a newer SDK would not
+    use it unless its fleet.json names that dotnet, which `add-machine --repo` already arranges. System packages
+    (ffmpeg, Chromium's shared libraries) need root and stay with `flock fleet doctor`, which prints the command.
+33. **`flock fleet doctor` reads, never writes** (round 8). Every fix is printed. `flock fleet update` remains the
+    command that changes machines. It is safe to run any time, also during a run.
+
 ## Scenario results
 
 All on the sandbox: one laptop (24 CPUs, 61 GB) also running other workloads, Redis plus three agents (4 CPUs/6 GB/2
@@ -598,14 +640,17 @@ Agents fetch the snapshot from the machine that runs `flock test` and send their
 both per run without editing `fleet.json` (tested: served on 7481, agents fetched from it, 16 tests passed). That
 covers, for example, another free port or an SSH tunnel whose far end the agents can reach.
 
-Not built: a client with no inbound port at all. That would take:
-- a relay agent that accepts the client's `git push` (receive-pack behind the same certificate check, instead of
-  upload-pack on the client), and that the other agents fetch from;
-- results stored on the relay, or sent through the run grain, and downloaded by the client, instead of uploaded to it;
-- a way to choose the relay and to clean up its refs.
+Since round 8 a fleet does not need that port at all. With `"transfer": "push"` in the laptop's fleet.json (what
+`flock fleet init` writes for a new fleet) or `flock test --push`, the client opens no port. It pushes the snapshot
+into each agent's mirror with `git push` over SSH, using the SSH access `add-machine` needed anyway (machines.json).
+It copies each TRX file back with `scp`. The agent waits for the pushed ref instead of fetching. An agent on the
+laptop itself gets a local push. Every connection goes out from the laptop: SSH to the agents, the Orleans gateway,
+Redis. `scenarios.sh push` proves it. The client advertises 192.0.2.1, an address nothing can reach, and while it
+runs its process listens on no TCP port; both samples pass (16 and 4 tests). git negotiates over SSH as it does over
+HTTPS, so only the missing objects travel: 0.4 s per machine for the sample.
 
-That is a new transfer path with its own failure cases (the relay dies mid-run), not a small change, and the laptop and
-desktop sit on one LAN where a single port is enough.
+A relay agent was the other way (see decision 30). Existing fleets keep pulling until their fleet.json says
+`"transfer": "push"`.
 
 ## One command per machine: `flock fleet add-machine`
 
@@ -1003,16 +1048,14 @@ What protects what, and what does not.
 
 ## What's left before the real laptop and desktop
 
-The exact steps, all from the laptop (it keeps the CA and runs `flock test`). `<server>` is the always-on machine that
-gets Redis; it can be one of the agents too. `~/NEXT` stands for the laptop's NEXT checkout.
+The exact steps, all from the laptop (it keeps the CA and runs `flock test`). `<server>` is the always-on machine; it
+gets Redis and runs an agent. `~/NEXT` stands for the laptop's NEXT checkout.
 
-1. In this branch's checkout: `./install.sh`, then open a new shell (it builds, installs the tool with a version of its
-   own, and puts `~/.dotnet/tools` before util-linux's `flock` in fish). SSH keys to the desktop and the server must
+1. In this branch's checkout: `./install.sh`, then open a new shell. It builds, installs the tool with a version of
+   its own, and puts `~/.dotnet/tools` before util-linux's `flock` in fish. SSH keys to the desktop and the server must
    work without prompts, as for SSH mode. The laptop's round-2 agent speaks fleet protocol 2: stop it
-   (`systemctl --user stop flock-agent`), or run `flock fleet install-agent --start` again after step 2 to keep one.
-2. `flock fleet init --store-ssh stefan@<server>`: the CA, the laptop's certificate and `fleet.json` (its address is
-   found from the route to the server; `--advertise` overrides it), and Redis on the server.
-3. In NEXT, add this `.flock.json` (NEXT's own defaults; committing it is your call):
+   (`systemctl --user stop flock-agent`).
+2. In NEXT, add this `.flock.json` (NEXT's own defaults; committing it is your call):
    ```json
    {
      "repoName": "NEXT",
@@ -1024,25 +1067,27 @@ gets Redis; it can be one of the agents too. `~/NEXT` stands for the laptop's NE
      }
    }
    ```
-   Name the exact browser build NEXT's Playwright wants: a `-*` glob also matches another build, which then fails the
-   video tests.
-4. Each machine (`--repo` installs the SDK and runtimes NEXT needs, .NET 11, and names the tools it lacks):
-   - `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --repo ~/NEXT`;
-   - `flock fleet add-machine server --ssh stefan@<server> --slots 2 --repo ~/NEXT`.
-5. Paste the `ssh -t …` line each add-machine prints (sudo asks once per machine), and the laptop's own line (port
-   7480 to 7483). What it can contain: ICU on a bare Ubuntu (add-machine stops there; run it again afterwards), linger, the
-   firewall ports (11311/30311 on agents, 6390 on the server), docker group membership. For machines that should run
-   Cloud.Tests, also ffmpeg and Playwright's Chromium with its libraries (`apt-get install ffmpeg` and
-   `playwright install --with-deps chromium`, or the libraries Playwright lists); those machines need 8 to 12 GB per
-   Cloud.Tests shard. A machine without them never gets a Cloud.Tests shard.
-6. In `~/NEXT`: `flock test`. The first line says "mode: fleet (desktop, server online)". Cloud.Tests is split by
-   class from the first run when the checkout has runs from earlier flock versions (their TRX files give the timings);
-   otherwise the first run takes it whole and the second splits it. `flock plan` shows what a run would do.
+3. `flock fleet add-machine server --ssh stefan@<server> --slots 2 --store --repo ~/NEXT`. With no fleet on the laptop
+   yet, this creates one first: the CA, the laptop's certificate and fleet.json (a push fleet: no port on the laptop),
+   and Redis on the server. Then it sets the server up as an agent with the SDK NEXT needs (.NET 11).
+4. `flock fleet add-machine desktop --ssh stefan@192.168.178.71 --slots 2 --transient --repo ~/NEXT`.
+5. Paste the `ssh -t …` line each add-machine prints (sudo asks once per machine). It can contain:
+   - ICU on a bare Ubuntu (add-machine stops there; run it again afterwards);
+   - linger;
+   - the agent ports (11311/30311, and 6390 on the server);
+   - docker group membership.
+
+   Cloud.Tests machines also need ffmpeg and Chromium's shared libraries, both root, with 8 to 12 GB per Cloud.Tests
+   shard. The browser itself the agents now install without root, at the build NEXT's Playwright wants. In `~/NEXT`,
+   `flock fleet doctor` checks all of it and prints what is still missing.
+6. In `~/NEXT`: `flock test`. The first line says "mode: fleet (desktop, server online)". Cloud.Tests is split by class
+   from the first run when the checkout has runs from earlier flock versions; otherwise from the second.
 7. Watch one desktop evening: it joins mid-run when it boots and leaves when it shuts down. Because it is transient,
    it never holds the run's coordinator. If it was off while flock was updated, the first `flock test` after it boots
    updates it.
 
-After a change to flock: `./install.sh`, then `flock test` (it updates the agents first).
+After a change to flock: `./install.sh`, then `flock test` (it updates the agents first). When something is off:
+`flock fleet doctor`.
 
 Rehearsal: round 4 ran step 1 literally (two fixes); round 5 ran all of it from bare machines (above, and
 `scenarios.sh bare` repeats it); round 7's flow is `scenarios.sh firstrun` (see "Round 7: flock test with nothing
@@ -1055,7 +1100,9 @@ Open points, none blocking:
   stays on its old build while it is in another client's run (its own protocol still decides whether it can take part).
 - In a repository without earlier flock runs, the first `flock test` runs each project as one shard (no timings yet).
 - Machines without systemd run the agent detached; it does not survive a reboot there.
-- The client's inbound port (see above).
+- A push run reaches only machines in machines.json (set up by add-machine) and the laptop's own agent; any other
+  agent waits 5 minutes for a push and leaves the run.
+- Agents install Playwright's browsers only; SDKs come from `add-machine --repo`, system packages from root.
 - Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
   (round 6: the sandbox cannot partition one machine from another).
 - On the laptop, three of NEXT's video and media tests failed once and passed on retry on another machine (round 6);
@@ -1126,6 +1173,52 @@ and ReSharper tools), so the times are not comparable with earlier rounds; the c
 | --- | --- | --- |
 | 1 | `flock plan` found NEXT's 5 test projects (the same 5 as `test-projects.py`, 9.7 s the first time, then cached). Cloud.Tests was split into 4 by `"shards": 4` and the class timings of earlier runs; the remainder shard's filter was 54 KB | **5,862 passed, 0 failed, 12 skipped, 779 s.** Cloud.Tests shards: 1,277 + 1,124 + 1,165 + 1,511 tests (the remainder), 241 to 393 s each. The run recorded per-shard samples: 49 s start-up, 0.276 s of wall time per class second |
 | 2 | No shard count given. From run 1's timings: Cloud.Tests in 6 (`flock plan` before the formula fix said 10, see decision 25) | **5,862 passed, 0 failed, 12 skipped, 898 s.** Cloud.Tests shards 191, 218, 229, 242, 245 and 440 s, 747 to 957 tests each. Slower than run 1 on this one 2-slot agent, because each extra shard pays start-up again; the split pays off with more slots. Progress lines appeared during the long shards |
+
+## Round 8: no inbound port, doctor, tools, timings per path, fewer steps
+
+All in the sandbox's bare machines (two Ubuntu machines set up from nothing by `scenarios.sh firstrun`) unless said
+otherwise.
+
+| Scenario | Result |
+| --- | --- |
+| `push`: `flock test --push --advertise 192.0.2.1` (nothing can reach that address) | The client process listened on **0** TCP ports during the run. `git push` over SSH 0.4 s per machine. Sample 16 passed in 26 s (pull: 24 to 32 s); aspire-env 4 passed in 6 s. The first try showed 0 tests: the final summary still read the agent-side TRX path from the coordinator's records. Fixed, with a test |
+| `firstrun` with push as the default | `fleet.json` says `"transfer": "push"`; no port-7480 step printed; 121 s from bare machines, both samples passed |
+| `firstrun` with `add-machine server --store` (no `fleet init`) | The first add-machine set the fleet up ("no fleet on this machine yet: setting it up with the store on server"), started Redis, then stopped at ICU with the `ssh -t` line. After the root step: server 10 s, desktop 30 s; sample 16 passed, aspire-env 4 passed; **171 s** in all (the laptop was shared) |
+| `doctor` | All up: "all good", 2 machines in 4 s. Desktop's agent stopped and a tool `no-such-tool-xyz` required: 5 problems: agent not online (fix: `flock fleet update desktop`), the tool on both machines (fix: `sudo apt-get update && sudo apt-get install -y no-such-tool-xyz`), desktop's two ports (agent not running). After the printed fix: "all good" |
+| `tools`: every shard requires `~/.cache/ms-playwright/chromium_headless_shell-*`, which neither machine had | Both joined ("lacks …"), built, and 18 s later: "installed without root: ~/.cache/ms-playwright/chromium_headless_shell-*" (build 1194, what Playwright 1.56 wants). 16 passed in 48 s. The first try ended after 19 s: the client counted machines that were still building as unable to take the shards. Fixed, with a test |
+| All of the round's scenarios again on the final head (`10f5093`) | firstrun 235 s (the laptop was shared; both samples passed); push 0 listening sockets, `git push` 0.7 s per machine, 16 and 4 passed; doctor "all good", 5 problems, "all good"; tools: both machines installed the browser, 16 passed in 68 s |
+| `samename`: `a/Tests.csproj` (6 classes) and `b/Tests.csproj` (1 class), `"shardSeconds": 15`, `--local` twice | Run 2: `a/` in 2 shards by its own timings, `b/` whole; `timings.json` keys `a/Tests.csproj` and `b/Tests.csproj`. 18 passed both times |
+
+The owner's steps, counted for two machines:
+
+| | Round 7 | Round 8 |
+| --- | --- | --- |
+| Commands | install, `fleet init`, 2 x add-machine, 2 machine root lines, the laptop's firewall line, `flock test`: 8 | install, 2 x add-machine (the first with `--store`), 2 machine root lines, `flock test`: 6 |
+| Root steps on the laptop | open 7480 to 7483 | none |
+| Chromium for Cloud.Tests | by hand, at the exact build | the agents install it; only its shared libraries need root |
+
+## Review of round 8 (Fable, on `bdc439e..c9f022f`, code only)
+
+Ten findings, all fixed in `10f5093`, with tests where there is logic:
+1. Ctrl+C, or a failure, while a TRX was being copied escaped the run loop. The coordinator then got no cancel, and
+   the run printed no summary.
+2. `add-machine --store` on a machine that had a fleet.json but not the CA would have started a second fleet there,
+   with a new CA, and locked the machine out of its own. Now only a machine without a fleet.json gets one.
+3. Doctor timed the clock over all its checks, not over the one call that reads the clock, so a 15 s skew could
+   pass.
+4. A failed push was never retried, and machines it could not push to sat in the run for 5 minutes. A push run now
+   lets in only the machines in machines.json, fails at once when that file is empty, and retries a push three times.
+5. The agent's 5-minute wait for a push counted from the start, so a slow first push of a big repository would be
+   cut off. It now counts from the last sign of objects arriving.
+6. The client copied any path an agent named, which mattered most for the laptop's own agent (a local copy). Now only
+   a `.trx` of this run under that agent's flock home is copied.
+7. Doctor said "ok" when it could not read a machine's fleet.json or run the tools check. Both are now problems, and
+   add-machine says so too.
+8. Only the first Playwright CLI in the build output installed browsers. Test projects on different Playwright
+   versions each get theirs now.
+9. An installer that hung or crashed, or a lost `ToolsChanged` call, left no reason in the run. Both are reported
+   now, and a lost call makes the agent leave and join again.
+10. An old timings entry under a name shared by two projects went to whichever project ran first. It is now dropped.
 
 ## Review of round 7 (Fable, on `023dc14..53369af`, code only, then on `023dc14..09dd628`)
 
