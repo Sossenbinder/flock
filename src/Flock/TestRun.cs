@@ -570,7 +570,7 @@ public static class TestCommand
             {
                 // What the next plan is made from (flock test without --plan).
                 var store = TimingStore.Load(flockDir);
-                store.Record(plan.Shards, schedule, timings);
+                store.Record(plan.Shards, schedule, timings, wholeProjects: o.PlanPath is null);
                 store.Save(flockDir);
             }
             catch (IOException ex)
@@ -587,6 +587,17 @@ public static class TestCommand
             else
             {
                 Results.PrintTable(summary, stdout);
+            }
+
+            if (!summary.Success && !schedule.Cancelled && Results.RerunPlan(plan, schedule) is { } rerun)
+            {
+                var rerunPath = Path.Combine(localRunDir, "rerun.json");
+                await File.WriteAllTextAsync(rerunPath, PlanParser.Serialize(rerun), CancellationToken.None);
+                var whole = rerun.Shards.Count(x => !x.Id.EndsWith("-failed", StringComparison.Ordinal));
+                var tests = summary.FailedTests.Select(t => t.Name).Distinct().Count();
+                (o.Json ? log : stdout).WriteLine(
+                    $"next: flock test --plan {Path.GetRelativePath(Environment.CurrentDirectory, rerunPath)}   " +
+                    $"(runs again only {string.Join(" and ", new[] { tests > 0 ? Scheduler.Plural(tests, "failed test") : null, whole > 0 ? Scheduler.Plural(whole, "unfinished shard") : null }.OfType<string>())})");
             }
 
             return schedule.Cancelled ? ExitCodes.Cancelled : summary.ExitCode;

@@ -194,10 +194,12 @@ public sealed class TimingStore
     }
 
     /// <summary>
-    /// Takes in one run: a project every shard of which left results gets this run's class list (classes that are gone
-    /// drop out); otherwise its classes are merged. Shards whose first attempt ran in full become the wall-time samples.
+    /// Takes in one run. With <paramref name="wholeProjects"/> (a plan flock made, whose shards cover each project), a
+    /// project every shard of which left results gets this run's class list (classes that are gone drop out), and shards
+    /// whose first attempt ran in full become its wall-time samples. Otherwise (a plan from elsewhere, a rerun of failed
+    /// tests) the classes are only merged in and the samples kept.
     /// </summary>
-    public void Record(IReadOnlyList<Shard> plan, ScheduleResult schedule, ClassTimings run)
+    public void Record(IReadOnlyList<Shard> plan, ScheduleResult schedule, ClassTimings run, bool wholeProjects = true)
     {
         foreach (var group in plan.GroupBy(s => s.ProjectStem))
         {
@@ -209,7 +211,7 @@ public sealed class TimingStore
             var finals = schedule.Attempts.Where(a => shardIds.Contains(a.Shard.Id)).GroupBy(a => a.Shard.Id).ToList();
             var complete = finals.Count == shardIds.Count &&
                            finals.All(g => g.Any(a => a.TrxPath is not null && File.Exists(a.TrxPath)));
-            if (complete)
+            if (complete && wholeProjects)
                 p.Classes = new SortedDictionary<string, double>(classes, StringComparer.Ordinal);
             else
                 foreach (var (c, sec) in classes)
@@ -226,7 +228,7 @@ public sealed class TimingStore
                 if (classSeconds > 0)
                     samples.Add(new ShardSample(Math.Round(first.Duration.TotalSeconds, 1), Math.Round(classSeconds, 3)));
             }
-            if (samples.Count > 0)
+            if (samples.Count > 0 && wholeProjects)
                 p.Shards = samples;
         }
     }

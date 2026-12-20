@@ -166,4 +166,45 @@ public sealed class AutoPlanTests
         Assert.StartsWith("fleet: ", Assert.Single(lines));
         Assert.EndsWith($"running on the SSH hosts of {tmp.Combine("hosts.json")}", lines[0]);
     }
+
+    [Fact]
+    public void A_failed_run_leaves_a_plan_of_only_its_failed_tests_and_unfinished_shards_and_its_timings()
+    {
+        using var tmp = new TempDir();
+        var trx = tmp.Combine("s1.trx");
+        File.Copy(TestPaths.TestData("sample.trx"), trx);
+        var s1 = new Shard("s1", "src/Cloud.Tests/Cloud.Tests.csproj", "A=1", 10, ["ffmpeg"]);
+        var crashed = new Shard("s2", "src/Other.Tests/Other.Tests.csproj", "A=2", 5);
+        var passed = new Shard("s3", "src/Other.Tests/Other.Tests.csproj", "A=3", 5);
+        var notRun = new Shard("s4", "src/Other.Tests/Other.Tests.csproj", "A=4", 5);
+        var plan = new TestPlan("Demo", null, [s1, crashed, passed, notRun]);
+        var schedule = new ScheduleResult(
+            [
+                new ShardAttempt(s1, "a", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(9), 1, trx, null),
+                new ShardAttempt(crashed, "a", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(1), 1, null, "crash"),
+                new ShardAttempt(passed, "a", 1, AttemptOutcome.Passed, TimeSpan.FromSeconds(1), 0, null, null),
+            ],
+            [new HostRunStatus("a", true, null)], [notRun], false);
+
+        var rerun = PlanParser.Parse(PlanParser.Serialize(Results.RerunPlan(plan, schedule)!));
+        Assert.Equal(["s1-failed", "s2", "s4"], rerun.Shards.Select(s => s.Id));
+        Assert.Equal("FullyQualifiedName=Cloud.Tests.Media.UploadTests.Rejects_empty_file", rerun.Shards[0].Filter);
+        Assert.Equal(["ffmpeg"], rerun.Shards[0].Requires!);
+        Assert.Null(Results.RerunPlan(new TestPlan("Demo", null, [passed]), schedule));
+
+        // Only s1 left timings: Cloud.Tests gets its classes and one wall-time sample; Other.Tests nothing.
+        var store = new TimingStore();
+        store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
+        Assert.Equal(["Cloud.Tests"], store.Projects.Keys);
+        Assert.Equal(9, Assert.Single(store.Projects["Cloud.Tests"].Shards).WallSeconds);
+
+        // A rerun (or any plan from elsewhere) adds classes but never drops them or replaces the samples.
+        store.Projects["Cloud.Tests"].Classes["Cloud.Tests.Gone"] = 1;
+        store.Projects["Cloud.Tests"].Shards = [new(100, 50)];
+        store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule), wholeProjects: false);
+        Assert.Contains("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);
+        Assert.Equal(100, Assert.Single(store.Projects["Cloud.Tests"].Shards).WallSeconds);
+        store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
+        Assert.DoesNotContain("Cloud.Tests.Gone", store.Projects["Cloud.Tests"].Classes.Keys);
+    }
 }

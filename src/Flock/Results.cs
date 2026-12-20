@@ -241,6 +241,32 @@ public static class Results
         return new ClassTimings(1, projects);
     }
 
+    /// <summary>
+    /// A plan that runs again only what did not pass: the failed tests of each failed shard (by fully qualified name), and
+    /// whole shards that crashed, timed out or never ran. Null when everything passed.
+    /// </summary>
+    public static TestPlan? RerunPlan(TestPlan plan, ScheduleResult schedule)
+    {
+        var shards = new List<Shard>();
+        var finals = schedule.FinalAttempts(plan.Shards).ToDictionary(a => a.Shard.Id, StringComparer.Ordinal);
+        foreach (var shard in plan.Shards)
+        {
+            if (!finals.TryGetValue(shard.Id, out var final))
+            {
+                shards.Add(shard);
+                continue;
+            }
+            if (final.Outcome == AttemptOutcome.Passed)
+                continue;
+            var results = MergedResults(schedule.Attempts.Where(a => a.Shard.Id == shard.Id));
+            var failed = results?.Failures.Select(t => t.FullyQualifiedName).ToList();
+            shards.Add(failed is { Count: > 0 } && failed.All(n => n is not null)
+                ? shard with { Id = shard.Id + "-failed", Filter = Retry.Filter(failed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList()!), EstimatedSeconds = null }
+                : shard);
+        }
+        return shards.Count == 0 ? null : plan with { Shards = shards };
+    }
+
     public static void PrintTable(RunSummary s, TextWriter w)
     {
         var rows = s.Shards.Select(x => new[]
