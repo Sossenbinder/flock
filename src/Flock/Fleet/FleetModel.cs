@@ -10,12 +10,13 @@ public static class FleetProtocol
     /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
 #if FLEET_PROTOCOL_NEXT
     // Only for the sandbox's version-skew scenario: dotnet publish -p:FleetProtocolNext=true.
-    public const int Version = 5;
+    public const int Version = 6;
 #else
     // 2: shards carry required tools; Join reports what a machine lacks.
     // 3: run and fleet grains carry a placement filter on silo metadata (transient machines); an older silo has neither.
     // 4: a run may push its code over SSH (RunSpec.Push): the agent then waits for the pushed ref instead of fetching.
-    public const int Version = 4;
+    // 5: code travels through the machines' content grains (RunSpec.ManifestId), not git.
+    public const int Version = 5;
 #endif
 
     /// <summary>
@@ -87,11 +88,12 @@ public sealed record FleetShard(string Id, string Project, string? Filter, doubl
 
 /// <summary>Everything an agent needs to take part in a run. Sent once by the client to <see cref="IRunGrain.Start"/>.</summary>
 /// <param name="PlanJson">The plan file as the client read it; agents parse it with <see cref="PlanParser"/>.</param>
-/// <param name="GitUrl">Smart-HTTP URL of the client's repository for this run (<c>https://host:port/git/&lt;runId&gt;</c>).</param>
-/// <param name="ResultsUrl">Where agents <c>PUT</c> result files (<c>https://host:port/runs/&lt;runId&gt;</c>).</param>
+/// <param name="GitUrl">Unused since protocol 5 (was where agents fetched the snapshot); kept for the field layout.</param>
+/// <param name="ResultsUrl">Unused since protocol 5 (was where agents sent results); kept for the field layout.</param>
 /// <param name="Machines">Only these machines may join (<c>--host</c>); null: any.</param>
-/// <param name="Push">The client accepts no connections: it pushes the snapshot over SSH and copies results back
-/// (<see cref="PushTransfer"/>); <see cref="GitUrl"/> and <see cref="ResultsUrl"/> are empty.</param>
+/// <param name="Push">Unused since protocol 5; kept for the field layout.</param>
+/// <param name="ManifestId">The snapshot's <see cref="Manifest"/>, as a blob the client sends each machine's
+/// <see cref="IContentGrain"/> (protocol 5); <see cref="GitUrl"/> is no longer used.</param>
 [GenerateSerializer, Immutable]
 public sealed record RunSpec(
     string RunId,
@@ -109,7 +111,8 @@ public sealed record RunSpec(
     int MaxAttempts,
     bool RetryFailedTestsOnly,
     string[]? Machines,
-    bool Push = false);
+    bool Push = false,
+    string? ManifestId = null);
 
 /// <summary>A shard attempt handed to an agent. <see cref="Tests"/>: a partial retry's tests; null runs the whole shard.</summary>
 [GenerateSerializer, Immutable]
@@ -117,10 +120,12 @@ public sealed record ShardLease(string LeaseId, FleetShard Shard, int Attempt, s
 
 /// <summary>What an agent reports when an attempt ends.</summary>
 /// <param name="Outcome"><c>passed</c>, <c>failed</c>, <c>timedOut</c> or <c>cancelled</c>.</param>
-/// <param name="TrxFile">The TRX file name the agent uploaded to the client, or, in a push run, its path on the agent; null when there is none.</param>
+/// <param name="TrxFile">The TRX file's name; null when there is none.</param>
 /// <param name="FailedTests">The failed tests' fully qualified names when a partial retry is possible (<see cref="Retry.FailedTests"/>).</param>
+/// <param name="TrxId">The TRX file's id in the agent's content store, where the client reads it from (protocol 5).</param>
 [GenerateSerializer, Immutable]
-public sealed record AttemptReport(string Outcome, double DurationSeconds, int? ExitCode, string? TrxFile, string? Output, string[]? FailedTests);
+public sealed record AttemptReport(string Outcome, double DurationSeconds, int? ExitCode, string? TrxFile, string? Output, string[]? FailedTests,
+    string? TrxId = null);
 
 /// <summary>One finished attempt, as recorded by the run.</summary>
 [GenerateSerializer, Immutable]
@@ -134,7 +139,8 @@ public sealed record AttemptRecord(
     string? TrxFile,
     string? Output,
     string[]? RetriedTests,
-    int Slot);
+    int Slot,
+    string? TrxId = null);
 
 public static class Outcomes
 {

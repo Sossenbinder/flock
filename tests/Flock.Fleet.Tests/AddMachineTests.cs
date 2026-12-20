@@ -41,19 +41,6 @@ public sealed class AddMachineTests : IDisposable
     }
 
     [Fact]
-    public void The_client_port_is_opened_on_this_machine_when_a_firewall_is_active()
-    {
-        Assert.Equal("sudo ufw allow 7480,7481,7482,7483/tcp", Assert.Single(AddMachine.ClientRootSteps("ufw", 7480)).Command);
-        Assert.Contains("--add-port=7480/tcp", Assert.Single(AddMachine.ClientRootSteps("firewalld", 7480)).Command);
-        Assert.Empty(AddMachine.ClientRootSteps(null, 7480));
-        // Installed, but unreadable without root (ufw status needs it): both commands, marked as conditional.
-        var unknown = Assert.Single(AddMachine.ClientRootSteps("unknown", 7480));
-        Assert.Contains("sudo ufw allow 7480,7481,7482,7483/tcp", unknown.Command);
-        Assert.Contains("--add-port=7480/tcp", unknown.Command);
-        Assert.Contains("unreadable without root", unknown.Reason);
-    }
-
-    [Fact]
     public void A_certificate_is_kept_only_when_it_is_from_this_ca_for_this_name_and_has_every_address()
     {
         FleetCerts.CreateCa(_dir.Combine("ca"), "t");
@@ -72,7 +59,7 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void The_machines_fleet_json_takes_cluster_and_store_from_this_one()
     {
-        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91", ClientPort: 7480);
+        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
         var set = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@192.168.178.71", [], Slots: 2, Transient: true), local, null);
         var json = AddMachine.RemoteFleetJson(local, "desktop", set, "/home/s/.dotnet/dotnet");
         var path = _dir.Combine("fleet.json");

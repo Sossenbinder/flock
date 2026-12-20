@@ -166,9 +166,10 @@ PY
     git -C "$work" add -A && git -C "$work" -c user.name=sandbox -c user.email=sandbox@localhost commit -qm "payload"
   fi
   du -sh "$work/.git" | tee -a "$log"
-  say "resetting every agent's mirror, so the first run starts from nothing"
-  for n in agent-1 agent-2 agent-3; do rm -rf "$state/$n/flock-home/FlockSample"; done
-  say "run 1: fresh mirrors"
+  say "emptying every agent's content store and worktrees, so the first run starts from nothing"
+  for n in agent-1 agent-2 agent-3; do rm -rf "$state/$n/flock-home/FlockSample" "$state/$n/flock-home/store"; done
+  "$F" restart agent-1 agent-2 agent-3 >/dev/null; sleep 15
+  say "run 1: empty stores (each file should leave the client once; the other agents copy from the first)"
   start_run plan.json
   finish_run
   say "run 2: one line changed in one file (uncommitted; flock snapshots the working tree)"
@@ -179,7 +180,7 @@ PY
   start_run plan.json
   finish_run
   git -C "$work" checkout -q -- payload
-  grep -h "code transfer:" "$log" | tee -a "$log.summary"
+  grep -hE "snapshot:|\] code:|code transfer:|wt-[0-9]:" "$log" | tee -a "$log.summary"
 }
 
 scenario_redis_restart() {
@@ -397,7 +398,7 @@ scenario_bootstrap() {
   say "a run on the new fleet"
   rm -f "$state/shared/planted-failure"
   docker exec -e "HOME=$b" -e "FLOCK_FLEET_FILE=$b/.config/flock/fleet.json" -w "$state/client/work/sample" flock-fleet-client \
-    dotnet /opt/flock/Flock.dll test --plan plan.json --fleet 2>&1 | grep -E "fleet boot|joins|git fetch|PASSED|FAILED" | tee -a "$log" || true
+    dotnet /opt/flock/Flock.dll test --plan plan.json --fleet 2>&1 | grep -E "fleet boot|joins|\] code:|PASSED|FAILED" | tee -a "$log" || true
   docker rm -f flock-fleet-ssh-target flock-redis >/dev/null 2>&1 || true
 }
 
@@ -470,7 +471,7 @@ scenario_bare() {
     rm -f "$state/shared/planted-failure"
     t0=$SECONDS; say "a run: $w"
     docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/$w" flock-fleet-client \
-      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test --plan plan.json --fleet 2>&1 | grep -E "joins|git fetch|environment|PASSED|FAILED" | tee -a "$log" || true
+      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test --plan plan.json --fleet 2>&1 | grep -E "joins|\] code:|environment|PASSED|FAILED" | tee -a "$log" || true
     say "took $((SECONDS - t0)) s"
   done
 }
@@ -577,7 +578,7 @@ scenario_update() {
 
 scenario_concurrent() {
   begin concurrent
-  # Two `flock test` runs at once from one client (two repositories): the second finds 7480 taken and uses 7481.
+  # Two `flock test` runs at once from one client (two repositories), sharing the agents and their content stores.
   ensure redis client agent-1 agent-2
   [ -d "$state/client/work/auto/.git" ] || { say "run scenarios.sh auto first (it makes the second repository)"; return 1; }
   rm -f "$state/shared/planted-failure"
@@ -588,28 +589,27 @@ scenario_concurrent() {
   sleep 2
   FLOCK_REPO=auto "$F" fl test > "$log.b" 2>&1 || true
   wait "$a" || true
-  grep -hE "port|serving|PASSED|FAILED" "$log.a" "$log.b" | tee -a "$log"
+  grep -hE "\] code:|PASSED|FAILED" "$log.a" "$log.b" | tee -a "$log"
   say "both done in $((SECONDS - t0)) s"
 }
 
 scenario_push() {
   begin push
-  # After `firstrun`: flock test --push from the bare laptop, advertising an address nothing can reach (192.0.2.1,
-  # TEST-NET-1), so an agent that tried to connect back would fail. While it runs, the client process must listen on no
-  # TCP port at all; the code goes out with git push over SSH and the results come back with scp.
+  # After `firstrun`: plain flock test from the bare laptop. While it runs, the client process must listen on no TCP
+  # port at all; code and results travel over its own Orleans connections, and no SSH is needed for the run.
   local lap="$state/client/bare-laptop" t0 x pid
-  [ -f "$lap/.config/flock/machines.json" ] || { say "no machines.json in the bare laptop: run scenarios.sh firstrun first"; return 1; }
+  [ -f "$lap/.config/flock/fleet.json" ] || { say "no fleet.json in the bare laptop: run scenarios.sh firstrun first"; return 1; }
   for x in sample aspire-env; do
     rm -f "$state/shared/planted-failure"
-    t0=$SECONDS; say "flock test --push --advertise 192.0.2.1 in $x"
+    t0=$SECONDS; say "flock test in $x (SSH_AUTH_SOCK unset, so no SSH could be used)"
     docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/$x" flock-fleet-client \
-      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test --push --advertise 192.0.2.1 > "$log.$x" 2>&1 &
+      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME -u SSH_AUTH_SOCK flock test > "$log.$x" 2>&1 &
     local run=$!
     sleep 6
-    pid="$(pgrep -n -f "test --push --advertise 192.0.2.1" || true)"
+    pid="$(pgrep -n -f "Flock.dll test\$|flock test\$" || true)"
     say "listening TCP sockets of the client process (pid ${pid:-?}): $(ss -ltnpH 2>/dev/null | grep -c "pid=${pid:-x}," || true)"
     wait "$run" || true
-    grep -E "push run|git push|could not copy|PASSED|FAILED" "$log.$x" | tee -a "$log"
+    grep -E "snapshot:|\] code:|code transfer|could not get|PASSED|FAILED" "$log.$x" | tee -a "$log"
     say "took $((SECONDS - t0)) s"
   done
 }
@@ -683,12 +683,12 @@ scenario_samename() {
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
-  # The client's git/results port is open only while a run is in flight.
+  # Every port of the fleet, while a run is in flight (the client itself listens on none).
   start_run plan.json
-  wait_for "serving the snapshot" 60
+  wait_for "snapshot:" 60
   local port name probe
-  for port in 6390 11111 30001 7480; do
-    case "$port" in 6390) name=redis ;; 11111) name="agent-1 silo" ;; 30001) name="agent-1 gateway" ;; 7480) name="client git/results" ;; esac
+  for port in 6390 11111 30001; do
+    case "$port" in 6390) name=redis ;; 11111) name="agent-1 silo" ;; 30001) name="agent-1 gateway" ;; esac
     for who in none rogue client; do
       local args=(-connect "127.0.0.1:$port" -servername flock-fleet -CAfile "$state/ca/ca.crt")
       [ "$who" = rogue ] && args+=(-cert "$state/rogue/tls/node.crt" -key "$state/rogue/tls/node.key")

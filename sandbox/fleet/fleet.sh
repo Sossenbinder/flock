@@ -29,7 +29,6 @@ out="$repo/sandbox/.out/flock"
 image=flock-fleet-node
 redis_image=redis:8.0.2-alpine
 redis_port=6390
-client_port=7480
 ui_port=5191
 uid="$(id -u)"
 gid="$(id -g)"
@@ -66,8 +65,7 @@ write_config() { # name dir slots silo gateway
   "name": "$1",
   "slots": $3,
   "siloPort": $4,
-  "gatewayPort": $5,
-  "clientPort": $client_port,$dotnet_line$transient_line
+  "gatewayPort": $5,$dotnet_line$transient_line
   "flockHome": "$2/flock-home"
 }
 EOF

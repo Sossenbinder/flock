@@ -21,10 +21,8 @@ public sealed class FleetConfigException(string message) : Exception(message);
 /// <param name="ClusterId">Names the fleet. The Orleans cluster id is <c>&lt;clusterId&gt;-p&lt;protocol&gt;</c>, so builds that cannot talk to each other never share a cluster.</param>
 /// <param name="Redis">Membership and run-state store, <c>host:port</c> (TLS).</param>
 /// <param name="TlsDir">Holds <c>ca.crt</c>, <c>node.crt</c>, <c>node.key</c>.</param>
-/// <param name="Advertise">The address other machines reach this one at (silo endpoint; the client's git/results URL).</param>
+/// <param name="Advertise">The address other machines reach this one at (its silo endpoint).</param>
 /// <param name="Name">Machine name (default: the node certificate's common name).</param>
-/// <param name="Transfer">For flock test: <c>pull</c> (default; agents fetch from this machine's client port) or <c>push</c>
-/// (no inbound port; code and results over SSH to the machines in machines.json).</param>
 public sealed record FleetConfig(
     string ClusterId,
     string Redis,
@@ -34,12 +32,10 @@ public sealed record FleetConfig(
     int Slots = 1,
     int SiloPort = FleetConfig.DefaultSiloPort,
     int GatewayPort = FleetConfig.DefaultGatewayPort,
-    int ClientPort = 7480,
     string? Dotnet = null,
     string? FlockHome = null,
     double ProbeTimeoutSeconds = 3,
-    bool Transient = false,
-    string? Transfer = null)
+    bool Transient = false)
 {
     /// <summary>
     /// Not Orleans' own defaults (11111, 30000): those are what <c>UseLocalhostClustering()</c> binds, so a repository

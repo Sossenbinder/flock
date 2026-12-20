@@ -320,10 +320,8 @@ public static class AddMachine
         var startedAt = StartedAt(start.StdOut);
 
         // 7. Root steps, printed before the wait: a closed firewall is the usual reason for the wait to fail.
+        // This machine needs no inbound port: code and results travel over the cluster's connections, which it opens.
         rootSteps.AddRange(RootStepsFor(probe, set));
-        // A push fleet needs no inbound port on this machine: code and results go out over SSH.
-        if (!string.Equals(local.Transfer, "push", StringComparison.OrdinalIgnoreCase))
-            rootSteps.AddRange(ClientRootSteps(await LocalFirewallAsync(ct), local.ClientPort));
         PrintRootSteps(stdout, o.Name, rootSteps, o.Ssh);
         var noLinger = probe.UserSystemd && probe.Linger != true;
 
@@ -457,7 +455,6 @@ public static class AddMachine
             ["slots"] = set.Slots,
             ["siloPort"] = set.SiloPort,
             ["gatewayPort"] = set.GatewayPort,
-            ["clientPort"] = local.ClientPort,
             ["dotnet"] = dotnet ?? "~/.dotnet/dotnet",
             ["transient"] = set.Transient,
         };
@@ -542,28 +539,6 @@ public static class AddMachine
               sleep 3; kill -0 "$(cat "$s/agent.pid")" 2>/dev/null || { tail -n 20 "$s/agent.log" >&2; exit 1; }
             fi
             """);
-    }
-
-    /// <summary>On the machine that runs <c>flock test</c>: agents fetch the snapshot from it and send results to its client port.</summary>
-    public static IReadOnlyList<RootStep> ClientRootSteps(string? firewall, int clientPort) =>
-        Bootstrap.FirewallSteps(firewall, "let agents fetch the snapshot and send results while a run is in flight",
-            Enumerable.Range(clientPort, FleetRun.ClientPorts).ToList(),
-            "on this machine (it runs flock test; agents fetch from it)");
-
-    public static async Task<string?> LocalFirewallAsync(CancellationToken ct)
-    {
-        try
-        {
-            var r = await new Remote(new HostConfig("local", null, 1)).RunScriptAsync(new BashScript().Line("""
-                if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewalld
-                elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo ufw
-                elif command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1; then echo unknown
-                fi
-                exit 0
-                """), ct);
-            return r.StdOut.Trim() is { Length: > 0 } f ? f : null;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
     }
 
     public static IReadOnlyList<RootStep> RootStepsFor(MachineProbe p, MachineSettings set)

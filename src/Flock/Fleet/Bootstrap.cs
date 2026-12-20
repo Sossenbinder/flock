@@ -143,13 +143,10 @@ public static class Bootstrap
             };
             // A new file names its ports, so that a later change of flock's defaults never moves a running agent
             // (and its firewall rules) to other ports.
-            // A new fleet pushes its code over SSH (no inbound port here, so no firewall step on this machine); an existing
-            // file without "transfer" keeps pulling.
             if (existing is null)
             {
                 cfg["siloPort"] = FleetConfig.DefaultSiloPort;
                 cfg["gatewayPort"] = FleetConfig.DefaultGatewayPort;
-                cfg["transfer"] = "push";
             }
             // Keep what the owner tuned (slots, ports, dotnet, transient, ...).
             foreach (var (k, v) in existing ?? [])
@@ -165,8 +162,6 @@ public static class Bootstrap
                                  (existing is null ? ")" : "; other settings kept, comments dropped)"));
             }
             var config = FleetConfig.Load(fleetFile);
-            if (!string.Equals(config.Transfer, "push", StringComparison.OrdinalIgnoreCase))
-                root.AddRange(AddMachine.ClientRootSteps(await AddMachine.LocalFirewallAsync(ct), config.ClientPort));
             if (store is not null)
             {
                 using var tls = FleetTls.Load(config.TlsDir);

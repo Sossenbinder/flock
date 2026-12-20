@@ -29,12 +29,10 @@ var agentWaitOption = new Option<int>("--agent-wait")
     Description = "Fleet: give up when no agent has been in the run for this many seconds",
     DefaultValueFactory = _ => 120,
 };
-var clientAdvertiseOption = new Option<string?>("--advertise")
-{
-    Description = "Fleet: the address agents reach this machine at for the snapshot and results (default: fleet.json advertise)",
-};
-var pushOption = new Option<bool>("--push") { Description = "Fleet: open no port here; push the code to the agents and copy results back over SSH (machines.json); fleet.json \"transfer\": \"push\" makes it the default" };
-var clientPortOption = new Option<int?>("--client-port") { Description = "Fleet: the port for the snapshot and results (default: fleet.json clientPort, 7480)" };
+// Before fleet protocol 5 these chose how agents got the code; they are accepted, hidden, and say so.
+var clientAdvertiseOption = new Option<string?>("--advertise") { Hidden = true };
+var pushOption = new Option<bool>("--push") { Hidden = true };
+var clientPortOption = new Option<int?>("--client-port") { Hidden = true };
 var test = new Command("test", "Run the repository's tests across the fleet, the SSH hosts or this machine")
 {
     planOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption, clientAdvertiseOption, clientPortOption, pushOption,
@@ -47,6 +45,8 @@ test.Validators.Add(r =>
 test.SetAction((parse, ct) =>
 {
     var hostNames = HostNames(parse.GetValue(hostOption));
+    if (parse.GetValue(pushOption) || parse.GetValue(clientPortOption) is not null || parse.GetValue(clientAdvertiseOption) is not null)
+        Console.Error.WriteLine("flock: note: --push, --client-port and --advertise no longer do anything: code and results travel over the fleet's own connections");
     var options = new TestRunOptions(
         parse.GetValue(planOption),
         parse.GetValue(jsonOption),
@@ -58,10 +58,7 @@ test.SetAction((parse, ct) =>
             : parse.GetValue(localOption) ? RunMode.Local
             : RunMode.Auto,
         FleetFile: parse.GetValue(fleetFileOption),
-        AgentWaitSeconds: parse.GetValue(agentWaitOption),
-        ClientAdvertise: parse.GetValue(clientAdvertiseOption),
-        ClientPort: parse.GetValue(clientPortOption),
-        Push: parse.GetValue(pushOption));
+        AgentWaitSeconds: parse.GetValue(agentWaitOption));
     return TestCommand.RunAsync(options, Console.Out, Console.Error, ct);
 });
 

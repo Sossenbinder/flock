@@ -16,10 +16,7 @@ public sealed record TestRunOptions(
     string? StateDir = null,
     RunMode Mode = RunMode.Auto,
     string? FleetFile = null,
-    int AgentWaitSeconds = 120,
-    string? ClientAdvertise = null,
-    int? ClientPort = null,
-    bool Push = false);
+    int AgentWaitSeconds = 120);
 
 /// <summary>Everything a host needs to know about the current run.</summary>
 public sealed record RunContext(
@@ -41,13 +38,14 @@ public static class ExitCodes
 }
 
 /// <summary>Host-side work for one run: worktree lock, push, checkout, build, and shard attempts.</summary>
-/// <param name="transfer">
-/// Gets <c>run.Commit</c> into the host's mirror as <c>refs/flock/&lt;runId&gt;</c>. Default: <c>git push</c> from the
-/// client's repository (SSH mode); a fleet agent fetches from the client instead.
+/// <param name="prepareWorktree">
+/// Fills worktree <c>wt-&lt;index&gt;</c> with the run's files. Default (SSH mode): <c>git push</c> from the client's
+/// repository into the host's mirror, then a checkout; a fleet agent builds it from its content store instead
+/// (<see cref="Flock.Fleet.Worktree"/>).
 /// </param>
 /// <param name="extraEnvironment">Exported to every shard and to the warm environment's AppHost (fleet: <c>FLOCK_AGENT</c>).</param>
 public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<string> log, IRunEventSink? events = null,
-    Func<CancellationToken, Task<ScriptResult>>? transfer = null, IReadOnlyDictionary<string, string>? extraEnvironment = null)
+    Func<int, CancellationToken, Task<ScriptResult>>? prepareWorktree = null, IReadOnlyDictionary<string, string>? extraEnvironment = null)
     : IHostExecutor, IAsyncDisposable
 {
     public const int WorktreePoolSize = 2;
@@ -69,23 +67,35 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 
     public async Task<bool> PrepareAsync(CancellationToken ct)
     {
-        var mirror = await remote.EnsureMirrorAsync(Repo, ct);
-        if (!mirror.Ok)
-            throw new InvalidOperationException($"could not create the mirror: {mirror.ErrorText}");
+        if (prepareWorktree is null)
+        {
+            var mirror = await remote.EnsureMirrorAsync(Repo, ct);
+            if (!mirror.Ok)
+                throw new InvalidOperationException($"could not create the mirror: {mirror.ErrorText}");
+        }
 
         _lease = await remote.AcquireWorktreeAsync(Repo, WorktreePoolSize, ct);
         if (_lease is null)
             throw new InvalidOperationException($"no free worktree (all {WorktreePoolSize} locked by other runs)");
         log($"[{Name}] locked wt-{_lease.Index}");
 
-        _refPushed = true; // set first: a push that dies halfway may still have created the ref
-        var push = transfer is not null ? await transfer(ct) : await remote.PushAsync(run.RepoRoot, Repo, run.Commit, run.RunId, ct);
-        if (!push.Ok)
-            throw new InvalidOperationException($"{(transfer is null ? "git push" : "code transfer")} failed: {push.ErrorText}");
+        if (prepareWorktree is not null)
+        {
+            var prepared = await prepareWorktree(_lease.Index, ct);
+            if (!prepared.Ok)
+                throw new InvalidOperationException($"code transfer failed: {prepared.ErrorText}");
+        }
+        else
+        {
+            _refPushed = true; // set first: a push that dies halfway may still have created the ref
+            var push = await remote.PushAsync(run.RepoRoot, Repo, run.Commit, run.RunId, ct);
+            if (!push.Ok)
+                throw new InvalidOperationException($"git push failed: {push.ErrorText}");
 
-        var checkout = await remote.CheckoutAsync(Repo, _lease.Index, run.Commit, ct);
-        if (!checkout.Ok)
-            throw new InvalidOperationException($"checkout failed: {checkout.ErrorText}");
+            var checkout = await remote.CheckoutAsync(Repo, _lease.Index, run.Commit, ct);
+            if (!checkout.Ok)
+                throw new InvalidOperationException($"checkout failed: {checkout.ErrorText}");
+        }
 
         // The warm environment comes up alongside the test build (docs/warm-env.md).
         using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

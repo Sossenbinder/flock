@@ -259,11 +259,12 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var outcome = report.Outcome is Outcomes.Passed or Outcomes.Failed or Outcomes.TimedOut ? report.Outcome
             : state.Cancelled ? Outcomes.Cancelled
             : Outcomes.HostLost;
-        Finish(l, outcome, report.DurationSeconds, report.ExitCode, report.TrxFile, report.Output, report.FailedTests);
+        Finish(l, outcome, report.DurationSeconds, report.ExitCode, report.TrxFile, report.Output, report.FailedTests, report.TrxId);
         return true;
     }
 
-    private void Finish(LeaseState l, string outcome, double seconds, int? exitCode, string? trx, string? output, string[]? failedTests)
+    private void Finish(LeaseState l, string outcome, double seconds, int? exitCode, string? trx, string? output, string[]? failedTests,
+        string? trxId = null)
     {
         var item = l.Item;
         var hostLost = outcome == Outcomes.HostLost;
@@ -276,7 +277,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var next = new WorkItem(item.Shard, item.Attempt + 1, l.Machine, item.Failures + (failed ? 1 : 0), nextTests, item.Lost + (hostLost ? 1 : 0));
 
         var record = new AttemptRecord(item.Shard.Id, l.Machine, item.Attempt, outcome, Math.Round(seconds, 1), exitCode, trx, output,
-            item.Tests, l.Lease.Slot);
+            item.Tests, l.Lease.Slot, trxId);
         state.Attempts.Add(record);
         Emit(new FleetEvent(0, FleetEventKind.Finished, ShardId: item.Shard.Id, Attempt: item.Attempt, Machine: l.Machine,
             Slot: l.Lease.Slot, Finished: record, RetryAttempt: retry ? next.Attempt : null, RetryTests: retry ? next.Tests : null));

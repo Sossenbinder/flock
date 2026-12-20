@@ -196,15 +196,15 @@ public static class FleetLogging
 
 /// <summary>
 /// The agent's work: publish the machine's status to its <see cref="IMachineGrain"/> every 2 s, find runs in the
-/// <see cref="IFleetGrain"/>, join them, prepare (git fetch from the client, worktree, build, warm environment, all
+/// <see cref="IFleetGrain"/>, join them, prepare (the run's files from the content store, worktree, build, warm environment, all
 /// through the same host-side code as SSH mode), and pull shards while it has free slots.
 /// </summary>
 public sealed class AgentWorker(
     IGrainFactory grains,
     ILocalSiloDetails silo,
     AgentOptions options,
-    FleetTls tls,
     ResourceMonitor monitor,
+    ContentStore store,
     ILogger<AgentWorker> logger) : BackgroundService
 {
     private readonly SemaphoreSlim _slots = new(options.Slots, options.Slots);
@@ -213,7 +213,6 @@ public sealed class AgentWorker(
     // Runs this agent left because their coordinator stayed unreachable: it joins them again once they answer.
     private readonly ConcurrentDictionary<string, byte> _orphaned = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _joined = new(StringComparer.Ordinal);
-    private readonly HttpClient _http = CreateHttpClient(tls);
     private readonly ToolCheck _tools = new();
     private int _busy;
     private readonly Queue<DateTimeOffset> _ended = new();
@@ -237,18 +236,6 @@ public sealed class AgentWorker(
 
     private string Name => options.Name;
     private string SiloId => silo.SiloAddress.ToParsableString();
-
-    public static HttpClient CreateHttpClient(FleetTls tls) => new(new SocketsHttpHandler
-    {
-        SslOptions = new SslClientAuthenticationOptions
-        {
-            ClientCertificates = new X509CertificateCollection { tls.Node },
-            RemoteCertificateValidationCallback = (_, cert, _, errors) => tls.ValidateRemote(cert, errors),
-        },
-        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        ConnectTimeout = TimeSpan.FromSeconds(10),
-    })
-    { Timeout = TimeSpan.FromMinutes(5) };
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -395,7 +382,7 @@ public sealed class AgentWorker(
         await using var sink = new GrainEventSink(run, logger);
         var extra = new Dictionary<string, string>(StringComparer.Ordinal) { ["FLOCK_AGENT"] = Name };
         var executor = new RemoteHostExecutor(remote, context, m => logger.LogInformation("{Message}", m), sink,
-            c => FetchAsync(spec, plan.RepoName, c), extra);
+            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, c), extra);
         _joined[spec.RunId] = 1;
         try
         {
@@ -461,74 +448,72 @@ public sealed class AgentWorker(
         }
     }
 
-    private static (long Files, long Bytes) ObjectsSize(string mirror)
-    {
-        try
-        {
-            var files = new DirectoryInfo(Path.Combine(mirror, "objects"))
-                .EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).ToList();
-            return (files.Count, files.Sum(f => f.Length));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return (0, 0); }
-    }
+    /// <summary>How long an agent waits without receiving anything before it gives up on a run's content.</summary>
+    public static readonly TimeSpan ContentWait = TimeSpan.FromMinutes(5);
 
-    /// <summary>How long an agent in a push run waits without any sign of the client's push before it gives up preparing.</summary>
-    public static readonly TimeSpan PushWait = TimeSpan.FromMinutes(5);
+    private long _lastCollectTicks;
 
     /// <summary>
-    /// Fetches the run's snapshot from the client's smart-HTTP endpoint into the mirror (only missing objects travel), or,
-    /// in a push run, waits for the client to push it there over SSH.
+    /// Waits until the run's manifest and every blob it names are in this machine's store (the client and peers send
+    /// them, <see cref="ContentDistribution"/>), then builds the worktree from them. Gives up after
+    /// <see cref="ContentWait"/> without a byte arriving, so a slow first transfer of a big repository is not cut off.
     /// </summary>
-    private async Task<ScriptResult> FetchAsync(RunSpec spec, string repo, CancellationToken ct)
+    private async Task<ScriptResult> PrepareWorktreeAsync(RunSpec spec, string repo, int wt, CancellationToken ct)
     {
-        var mirror = Path.Combine(options.FlockHome, repo, "mirror.git");
+        if (spec.ManifestId is not { } manifestId || !ContentId.IsValid(manifestId))
+            return new ScriptResult(1, "", "the run names no manifest (its client is older than fleet protocol 5)");
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        if (spec.Push)
+        var started = DateTimeOffset.UtcNow;
+        Manifest? manifest = null;
+        List<string> waiting = [manifestId];
+        var total = 0;
+        while (true)
         {
-            // Waits PushWait from the last sign of a push arriving (git writes new objects first), so a long first push of
-            // a big repository over a slow link is not cut off.
-            var progress = (Files: -1L, Bytes: -1L);
-            var quiet = System.Diagnostics.Stopwatch.StartNew();
-            while (true)
+            waiting = waiting.Where(id => !store.Has(id)).ToList();
+            if (manifest is null && waiting.Count == 0)
             {
-                var have = await Cli.Wrap("git").WithArguments(["-C", mirror, "rev-parse", "-q", "--verify", $"refs/flock/{spec.RunId}^{{commit}}"])
-                    .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
-                if (have.ExitCode == 0 && have.StandardOutput.Trim() == spec.Commit)
-                    break;
-                var now = ObjectsSize(mirror);
-                if (now != progress)
-                {
-                    progress = now;
-                    quiet.Restart();
-                }
-                if (quiet.Elapsed > PushWait)
-                    return new ScriptResult(1, "", $"the client did not push the snapshot within {PushWait.TotalMinutes:0} minutes " +
-                        $"(a push run needs this machine in the client's machines.json and SSH access to it)");
-                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                try { manifest = Manifest.Parse(store.ReadAll(manifestId)); }
+                catch (ManifestException ex) { return new ScriptResult(1, "", $"the run's manifest is unusable: {ex.Message}"); }
+                waiting = [.. store.Missing(manifest.Ids)];
+                total = manifest.Entries.Count;
+                continue;
             }
-            await Cli.Wrap("git").WithArguments(["-C", mirror, "update-ref", "refs/flock/last", spec.Commit])
-                .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
-            logger.LogInformation("[{Name}] the client pushed {Commit} after {Seconds:0.0} s", Name, spec.Commit[..12], sw.Elapsed.TotalSeconds);
-            return new ScriptResult(0, "", "");
+            if (manifest is not null && waiting.Count == 0)
+                break;
+            var lastSign = store.LastWrite > started ? store.LastWrite : started;
+            if (DateTimeOffset.UtcNow - lastSign > ContentWait)
+                return new ScriptResult(1, "", $"nothing arrived from the client for {ContentWait.TotalMinutes:0} minutes " +
+                    (manifest is null ? "(not even the run's manifest)" : $"({waiting.Count} of {total} files still missing)"));
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
         }
-        var r = await Cli.Wrap("git")
-            .WithArguments([
-                "-C", mirror,
-                "-c", $"http.sslCAInfo={tls.CaPath}", "-c", $"http.sslCert={tls.CertPath}", "-c", $"http.sslKey={tls.KeyPath}",
-                "-c", "http.sslVerify=true", "-c", "protocol.version=2",
-                "fetch", "--no-tags", "--no-write-fetch-head", "--quiet", spec.GitUrl, $"+{spec.Commit}:refs/flock/{spec.RunId}",
-            ])
-            .WithEnvironmentVariables(e => e.Set("GIT_TERMINAL_PROMPT", "0"))
-            .WithValidation(CommandResultValidation.None)
-            .ExecuteBufferedAsync(ct);
-        if (r.ExitCode == 0)
+        var received = sw.Elapsed;
+        var dir = Path.Combine(options.FlockHome, repo, $"wt-{wt}");
+        MaterializeResult r;
+        try { r = await Worktree.MaterializeAsync(store, manifest, dir, ct); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ManifestException)
         {
-            // The next fetch negotiates from here, so it only brings the objects that changed.
-            await Cli.Wrap("git").WithArguments(["-C", mirror, "update-ref", "refs/flock/last", spec.Commit])
-                .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
-            logger.LogInformation("[{Name}] fetched {Commit} from the client in {Seconds:0.0} s", Name, spec.Commit[..12], sw.Elapsed.TotalSeconds);
+            return new ScriptResult(1, "", $"could not write wt-{wt}: {ex.Message}");
         }
-        return new ScriptResult(r.ExitCode, r.StandardOutput, r.StandardError);
+        logger.LogInformation("[{Name}] wt-{Wt}: {Written} file(s) written ({Bytes}), {Kept} unchanged, {Deleted} deleted; content complete after {Wait:0.0} s",
+            Name, wt, r.Written, FleetRun.FormatBytes(r.BytesWritten), r.Kept, r.Deleted, received.TotalSeconds);
+
+        // At most hourly: drop what no worktree holds and nobody used for a day.
+        var now = DateTimeOffset.UtcNow.UtcTicks;
+        var last = Interlocked.Read(ref _lastCollectTicks);
+        if (now - last > TimeSpan.FromHours(1).Ticks && Interlocked.CompareExchange(ref _lastCollectTicks, now, last) == last)
+        {
+            try
+            {
+                var deleted = store.Collect(Worktree.ReferencedIds(options.FlockHome), TimeSpan.FromDays(1));
+                if (deleted > 0)
+                    logger.LogInformation("[{Name}] content store: {Deleted} unused blob(s) deleted", Name, deleted);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning("[{Name}] content store collection failed: {Error}", Name, ex.Message);
+            }
+        }
+        return new ScriptResult(0, "", "");
     }
 
     // ------------------------------------------------------------------ slots
@@ -772,14 +757,19 @@ public sealed class AgentWorker(
         {
             var attempt = new ShardAttempt(shard, Name, lease.Attempt, Outcomes.ToAttemptOutcome(outcome), sw.Elapsed, exitCode, trx, output, tests);
             var failedTests = Retry.FailedTests(attempt)?.ToArray();
-            string? trxName = null;
-            if (!revoked && trx is not null && File.Exists(trx) && spec.Push)
-                trxName = Path.GetFullPath(trx); // the client copies it from here
-            else if (!revoked && trx is not null && File.Exists(trx) && await UploadAsync(spec, trx, ct.IsCancellationRequested ? 1 : 3))
-                trxName = Path.GetFileName(trx);
+            // The result goes into this machine's content store; the client reads it from there.
+            string? trxName = null, trxId = null;
+            if (!revoked && trx is not null && File.Exists(trx))
+            {
+                try { (trxId, trxName) = (store.Add(trx), Path.GetFileName(trx)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning("[{Name}] could not keep {File} for the client: {Error}", Name, Path.GetFileName(trx), ex.Message);
+                }
+            }
             if (output is { Length: > 4000 })
                 output = "…" + output[^4000..];
-            var report = new AttemptReport(outcome, sw.Elapsed.TotalSeconds, exitCode, trxName, output, failedTests);
+            var report = new AttemptReport(outcome, sw.Elapsed.TotalSeconds, exitCode, trxName, output, failedTests, trxId);
             // While the agent stops (its silo is going away) one quick try; the coordinator requeues it otherwise.
             accepted = ct.IsCancellationRequested
                 ? await OnceAsync(() => run.Complete(lease.LeaseId, report), TimeSpan.FromSeconds(5))
@@ -804,30 +794,6 @@ public sealed class AgentWorker(
         }
     }
 
-    private async Task<bool> UploadAsync(RunSpec spec, string path, int tries)
-    {
-        var ct = CancellationToken.None;
-        var url = $"{spec.ResultsUrl}/{Uri.EscapeDataString(Name)}/{Uri.EscapeDataString(Path.GetFileName(path))}";
-        for (var i = 1; i <= tries; i++)
-        {
-            try
-            {
-                await using var file = File.OpenRead(path);
-                using var r = await _http.PutAsync(url, new StreamContent(file), ct);
-                if (r.IsSuccessStatusCode)
-                    return true;
-                logger.LogWarning("[{Name}] upload of {File} failed: HTTP {Status}", Name, Path.GetFileName(path), (int)r.StatusCode);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning("[{Name}] upload of {File} failed: {Error}", Name, Path.GetFileName(path), ex.Message);
-            }
-            if (i < tries)
-                await Task.Delay(TimeSpan.FromSeconds(i), ct);
-        }
-        return false;
-    }
-
     /// <summary>Calls the coordinator until it answers or the orphan timeout passes. Returns null when it gave up.</summary>
     private async Task<T?> CallAsync<T>(Func<Task<T>> call, CancellationToken ct) where T : struct
     {
@@ -850,11 +816,6 @@ public sealed class AgentWorker(
 
     private Task CallAsync(Func<Task> call, CancellationToken ct) => CallAsync(async () => { await call(); return true; }, ct);
 
-    public override void Dispose()
-    {
-        _http.Dispose();
-        base.Dispose();
-    }
 }
 
 /// <summary>Buffers the events host-side code records and sends them to the run grain in batches.</summary>

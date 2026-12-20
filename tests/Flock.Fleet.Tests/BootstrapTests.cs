@@ -30,13 +30,13 @@ public sealed class BootstrapTests : IDisposable
               "advertise": "192.168.178.91",
               "name": "desktop",
               "slots": 3,
-              "clientPort": 7481,
+              "gatewayPort": 30312,
             }
             """);
         var (code, stdout, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.168.178.91", FleetFile: fleetFile));
         Assert.True(code == ExitCodes.Passed, stderr);
         var cfg = FleetConfig.Load(fleetFile);
-        Assert.Equal(("work", "desktop", tlsDir, 3, 7481, "store.lan:6390"), (cfg.ClusterId, cfg.Name, cfg.TlsDir, cfg.Slots, cfg.ClientPort, cfg.Redis));
+        Assert.Equal(("work", "desktop", tlsDir, 3, 30312, "store.lan:6390"), (cfg.ClusterId, cfg.Name, cfg.TlsDir, cfg.Slots, cfg.GatewayPort, cfg.Redis));
         Assert.True(File.Exists(Path.Combine(tlsDir, FleetCerts.NodeKey)));
         Assert.Contains("issued for desktop", stdout);
 
@@ -99,8 +99,9 @@ public sealed class BootstrapTests : IDisposable
         // Its certificate goes next to it, not into this user's ~/.config/flock/fleet.
         Assert.Equal(_dir.Combine("new", "fleet"), cfg.TlsDir);
         Assert.True(File.Exists(_dir.Combine("new", "fleet", FleetCerts.NodeKey)));
-        // A new fleet pushes its code, so this machine needs no inbound port.
-        Assert.Equal("push", cfg.Transfer);
+        // Code travels over the cluster's connections: nothing in the file is about how.
+        Assert.DoesNotContain("transfer", File.ReadAllText(fleetFile));
+        Assert.DoesNotContain("clientPort", File.ReadAllText(fleetFile));
     }
 
     [Fact]
