@@ -10,11 +10,12 @@ public static class FleetProtocol
     /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
 #if FLEET_PROTOCOL_NEXT
     // Only for the sandbox's version-skew scenario: dotnet publish -p:FleetProtocolNext=true.
-    public const int Version = 4;
+    public const int Version = 5;
 #else
     // 2: shards carry required tools; Join reports what a machine lacks.
     // 3: run and fleet grains carry a placement filter on silo metadata (transient machines); an older silo has neither.
-    public const int Version = 3;
+    // 4: a run may push its code over SSH (RunSpec.Push): the agent then waits for the pushed ref instead of fetching.
+    public const int Version = 4;
 #endif
 
     /// <summary>
@@ -66,7 +67,8 @@ public sealed record MachineStatus(
     string[]? Tools = null,
     string[]? MissingTools = null,
     bool Transient = false,
-    string? Build = null);
+    string? Build = null,
+    string? FlockHome = null);
 
 /// <summary>A machine as the fleet sees it: its last status and whether its silo is still a cluster member.</summary>
 [GenerateSerializer, Immutable]
@@ -86,6 +88,8 @@ public sealed record FleetShard(string Id, string Project, string? Filter, doubl
 /// <param name="GitUrl">Smart-HTTP URL of the client's repository for this run (<c>https://host:port/git/&lt;runId&gt;</c>).</param>
 /// <param name="ResultsUrl">Where agents <c>PUT</c> result files (<c>https://host:port/runs/&lt;runId&gt;</c>).</param>
 /// <param name="Machines">Only these machines may join (<c>--host</c>); null: any.</param>
+/// <param name="Push">The client accepts no connections: it pushes the snapshot over SSH and copies results back
+/// (<see cref="PushTransfer"/>); <see cref="GitUrl"/> and <see cref="ResultsUrl"/> are empty.</param>
 [GenerateSerializer, Immutable]
 public sealed record RunSpec(
     string RunId,
@@ -102,7 +106,8 @@ public sealed record RunSpec(
     double ShardTimeoutSeconds,
     int MaxAttempts,
     bool RetryFailedTestsOnly,
-    string[]? Machines);
+    string[]? Machines,
+    bool Push = false);
 
 /// <summary>A shard attempt handed to an agent. <see cref="Tests"/>: a partial retry's tests; null runs the whole shard.</summary>
 [GenerateSerializer, Immutable]
@@ -110,7 +115,7 @@ public sealed record ShardLease(string LeaseId, FleetShard Shard, int Attempt, s
 
 /// <summary>What an agent reports when an attempt ends.</summary>
 /// <param name="Outcome"><c>passed</c>, <c>failed</c>, <c>timedOut</c> or <c>cancelled</c>.</param>
-/// <param name="TrxFile">The TRX file name the agent uploaded to the client, or null.</param>
+/// <param name="TrxFile">The TRX file name the agent uploaded to the client, or, in a push run, its path on the agent; null when there is none.</param>
 /// <param name="FailedTests">The failed tests' fully qualified names when a partial retry is possible (<see cref="Retry.FailedTests"/>).</param>
 [GenerateSerializer, Immutable]
 public sealed record AttemptReport(string Outcome, double DurationSeconds, int? ExitCode, string? TrxFile, string? Output, string[]? FailedTests);

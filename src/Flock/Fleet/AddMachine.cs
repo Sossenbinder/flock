@@ -304,7 +304,9 @@ public static class AddMachine
 
         // 7. Root steps, printed before the wait: a closed firewall is the usual reason for the wait to fail.
         rootSteps.AddRange(RootStepsFor(probe, set));
-        rootSteps.AddRange(ClientRootSteps(await LocalFirewallAsync(ct), local.ClientPort));
+        // A push fleet needs no inbound port on this machine: code and results go out over SSH.
+        if (!string.Equals(local.Transfer, "push", StringComparison.OrdinalIgnoreCase))
+            rootSteps.AddRange(ClientRootSteps(await LocalFirewallAsync(ct), local.ClientPort));
         PrintRootSteps(stdout, o.Name, rootSteps, o.Ssh);
         var noLinger = probe.UserSystemd && probe.Linger != true;
 

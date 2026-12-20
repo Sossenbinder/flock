@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent firstrun update (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent firstrun update push (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -595,6 +595,28 @@ scenario_concurrent() {
   say "both done in $((SECONDS - t0)) s"
 }
 
+scenario_push() {
+  begin push
+  # After `firstrun`: flock test --push from the bare laptop, advertising an address nothing can reach (192.0.2.1,
+  # TEST-NET-1), so an agent that tried to connect back would fail. While it runs, the client process must listen on no
+  # TCP port at all; the code goes out with git push over SSH and the results come back with scp.
+  local lap="$state/client/bare-laptop" t0 x pid
+  [ -f "$lap/.config/flock/machines.json" ] || { say "no machines.json in the bare laptop: run scenarios.sh firstrun first"; return 1; }
+  for x in sample aspire-env; do
+    rm -f "$state/shared/planted-failure"
+    t0=$SECONDS; say "flock test --push --advertise 192.0.2.1 in $x"
+    docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/$x" flock-fleet-client \
+      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test --push --advertise 192.0.2.1 > "$log.$x" 2>&1 &
+    local run=$!
+    sleep 6
+    pid="$(pgrep -n -f "test --push --advertise 192.0.2.1" || true)"
+    say "listening TCP sockets of the client process (pid ${pid:-?}): $(ss -ltnpH 2>/dev/null | grep -c "pid=${pid:-x}," || true)"
+    wait "$run" || true
+    grep -E "push run|git push|could not copy|PASSED|FAILED" "$log.$x" | tee -a "$log"
+    say "took $((SECONDS - t0)) s"
+  done
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -618,7 +640,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

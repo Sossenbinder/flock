@@ -311,7 +311,7 @@ public sealed class AgentWorker(
         options.Slots, Volatile.Read(ref _busy), _docker, _dotnet, _envs, _joined.Keys.ToArray(), DateTimeOffset.UtcNow,
         _tools.Known.Where(t => t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
         _tools.Known.Where(t => !t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
-        options.Transient, FleetProtocol.FlockBuild);
+        options.Transient, FleetProtocol.FlockBuild, options.FlockHome);
 
     private async Task ProbeToolsAsync(CancellationToken ct)
     {
@@ -430,11 +430,35 @@ public sealed class AgentWorker(
         }
     }
 
-    /// <summary>Fetches the run's snapshot from the client's smart-HTTP endpoint into the mirror (only missing objects travel).</summary>
+    /// <summary>How long an agent in a push run waits for the client's push before it gives up preparing.</summary>
+    public static readonly TimeSpan PushWait = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Fetches the run's snapshot from the client's smart-HTTP endpoint into the mirror (only missing objects travel), or,
+    /// in a push run, waits for the client to push it there over SSH.
+    /// </summary>
     private async Task<ScriptResult> FetchAsync(RunSpec spec, string repo, CancellationToken ct)
     {
         var mirror = Path.Combine(options.FlockHome, repo, "mirror.git");
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        if (spec.Push)
+        {
+            while (true)
+            {
+                var have = await Cli.Wrap("git").WithArguments(["-C", mirror, "rev-parse", "-q", "--verify", $"refs/flock/{spec.RunId}^{{commit}}"])
+                    .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
+                if (have.ExitCode == 0 && have.StandardOutput.Trim() == spec.Commit)
+                    break;
+                if (sw.Elapsed > PushWait)
+                    return new ScriptResult(1, "", $"the client did not push the snapshot within {PushWait.TotalMinutes:0} minutes " +
+                        $"(a push run needs this machine in the client's machines.json and SSH access to it)");
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            }
+            await Cli.Wrap("git").WithArguments(["-C", mirror, "update-ref", "refs/flock/last", spec.Commit])
+                .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
+            logger.LogInformation("[{Name}] the client pushed {Commit} after {Seconds:0.0} s", Name, spec.Commit[..12], sw.Elapsed.TotalSeconds);
+            return new ScriptResult(0, "", "");
+        }
         var r = await Cli.Wrap("git")
             .WithArguments([
                 "-C", mirror,
@@ -697,7 +721,9 @@ public sealed class AgentWorker(
             var attempt = new ShardAttempt(shard, Name, lease.Attempt, Outcomes.ToAttemptOutcome(outcome), sw.Elapsed, exitCode, trx, output, tests);
             var failedTests = Retry.FailedTests(attempt)?.ToArray();
             string? trxName = null;
-            if (!revoked && trx is not null && File.Exists(trx) && await UploadAsync(spec, trx, ct.IsCancellationRequested ? 1 : 3))
+            if (!revoked && trx is not null && File.Exists(trx) && spec.Push)
+                trxName = Path.GetFullPath(trx); // the client copies it from here
+            else if (!revoked && trx is not null && File.Exists(trx) && await UploadAsync(spec, trx, ct.IsCancellationRequested ? 1 : 3))
                 trxName = Path.GetFileName(trx);
             if (output is { Length: > 4000 })
                 output = "…" + output[^4000..];

@@ -38,11 +38,13 @@ public static class FleetRun
         // Per run, without editing fleet.json: which address and port agents fetch from and send results to.
         cfg = cfg with { Advertise = o.ClientAdvertise ?? cfg.Advertise, ClientPort = o.ClientPort ?? cfg.ClientPort };
         var gitDir = await Git.RunAsync(run.RepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
+        // A push run (fleet.json "transfer": "push", or --push) opens no port: code and results go over SSH, out from here.
+        var push = o.Push || string.Equals(cfg.Transfer, "push", StringComparison.OrdinalIgnoreCase);
         // Without --client-port, the next ports are tried, so concurrent runs from one machine each get one; add-machine's
         // firewall step opens all of them.
         FleetServer? started = null;
         var tries = o.ClientPort is null ? ClientPorts : 1;
-        for (var i = 0; started is null; i++)
+        for (var i = 0; !push && started is null; i++)
         {
             try { started = await FleetServer.StartAsync(tls, cfg.ClientPort + i, log, ct); }
             catch (IOException ex) when (IsAddressInUse(ex))
@@ -63,7 +65,7 @@ public static class FleetRun
         }
         await using var server = started;
         var transfers = new Dictionary<string, (long Bytes, double Seconds)>(StringComparer.Ordinal);
-        server.Serve(new ServedRun(run.RunId, gitDir, run.LocalRunDir, (machine, bytes, seconds) =>
+        server?.Serve(new ServedRun(run.RunId, gitDir, run.LocalRunDir, (machine, bytes, seconds) =>
         {
             if (machine.EndsWith(":error", StringComparison.Ordinal))
                 return;
@@ -72,8 +74,17 @@ public static class FleetRun
             log($"[{machine}] git fetch: sent {FormatBytes(bytes)} in {seconds:0.0} s");
             events.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = machine, Bytes = bytes, DurationSeconds = Math.Round(seconds, 2) });
         }));
-        var baseUrl = $"https://{cfg.Advertise}:{cfg.ClientPort}";
-        log($"serving the snapshot and receiving results at {baseUrl} (mutual TLS)");
+        var baseUrl = push ? "" : $"https://{cfg.Advertise}:{cfg.ClientPort}";
+        IReadOnlyDictionary<string, RegisteredMachine> registry = new Dictionary<string, RegisteredMachine>();
+        if (push)
+        {
+            try { registry = MachineRegistry.Load(o.FleetFile).ToDictionary(m => m.Name, StringComparer.Ordinal); }
+            catch (FleetConfigException ex) { log($"warning: {ex.Message}"); }
+            log($"push run: no inbound port here; the snapshot goes to each agent with git push over SSH and results come back " +
+                $"with scp ({Scheduler.Plural(registry.Count, "machine")} in {MachineRegistry.PathFor(o.FleetFile)})");
+        }
+        else
+            log($"serving the snapshot and receiving results at {baseUrl} (mutual TLS)");
 
         using var host = await ConnectAsync(cfg, tls, log, ct);
         if (host is null)
@@ -84,11 +95,51 @@ public static class FleetRun
 
         var timeout = new SchedulerOptions();
         var spec = new RunSpec(run.RunId, run.Plan.RepoName, run.Commit, planJson, run.BaseRunsettings, run.EnvKey, run.EnvKeyError,
-            $"{baseUrl}/git/{run.RunId}", $"{baseUrl}/runs/{run.RunId}/results", FleetProtocol.FlockVersion, FleetProtocol.Version,
+            push ? "" : $"{baseUrl}/git/{run.RunId}", push ? "" : $"{baseUrl}/runs/{run.RunId}/results", FleetProtocol.FlockVersion, FleetProtocol.Version,
             timeout.ShardTimeout.TotalSeconds, timeout.MaxAttempts, timeout.RetryFailedTestsOnly,
-            o.Hosts is { Count: > 0 } only ? only.ToArray() : null);
+            o.Hosts is { Count: > 0 } only ? only.ToArray() : null, push);
         if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
+
+        var pushed = new HashSet<string>(StringComparer.Ordinal);
+        var pushes = new List<Task>();
+        async Task PushToAsync(string machine)
+        {
+            if (!registry.TryGetValue(machine, out var reg))
+            {
+                log($"[{machine}] cannot push the snapshot to it: not in {MachineRegistry.PathFor(o.FleetFile)} (flock fleet add-machine " +
+                    $"records machines there); it leaves the run after {AgentWorker.PushWait.TotalMinutes:0} minutes");
+                return;
+            }
+            try
+            {
+                var home = (await fleetGrain.GetMachines()).FirstOrDefault(x => x.Status.Name == machine)?.Status.FlockHome;
+                if (home is null)
+                {
+                    log($"[{machine}] cannot push the snapshot to it: its agent does not say where its flock home is (update it: flock fleet update)");
+                    return;
+                }
+                var sw = Stopwatch.StartNew();
+                var r = await PushTransfer.PushAsync(reg, home, run.Plan.RepoName, run.RepoRoot, run.Commit, run.RunId, ct);
+                if (r.Ok)
+                {
+                    log($"[{machine}] git push over SSH: {sw.Elapsed.TotalSeconds:0.0} s");
+                    events.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = machine, DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2) });
+                }
+                else
+                    log($"[{machine}] git push over SSH failed: {r.ErrorText.Split('\n')[0]}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log($"[{machine}] git push over SSH failed: {ex.Message}"); }
+        }
+        async Task<string?> CopyResultAsync(string machine, string remotePath)
+        {
+            var name = Path.GetFileName(remotePath);
+            if (registry.TryGetValue(machine, out var reg) && PlanParser.SafeName().IsMatch(name) && PlanParser.SafeName().IsMatch(machine)
+                && await PushTransfer.FetchFileAsync(reg.Ssh, remotePath, Path.Combine(run.LocalRunDir, machine, name), ct))
+                return name;
+            log($"[{machine}] could not copy {name} from it over SSH");
+            return null;
+        }
 
         string? noAgentReason = null;
         try
@@ -155,10 +206,16 @@ public static class FleetRun
                 continue;
             }
 
-            foreach (var e in page.Events)
+            foreach (var pageEvent in page.Events)
             {
+                var e = pageEvent;
                 since = e.Seq;
+                if (push && e is { Kind: FleetEventKind.Finished, Finished: { TrxFile: { } remoteTrx } f } && remoteTrx.StartsWith('/'))
+                    e = e with { Finished = f with { TrxFile = await CopyResultAsync(f.Machine, remoteTrx) } };
                 Apply(e, shards, recorder, events, inRun, lost, run.LocalRunDir, log);
+                if (push)
+                    foreach (var m in inRun.Where(pushed.Add).ToList())
+                        pushes.Add(PushToAsync(m));
             }
 
             if (lastMachines.Elapsed > TimeSpan.FromSeconds(5) || page.Events.Any(e => e.Kind == FleetEventKind.Raw))
@@ -208,7 +265,7 @@ public static class FleetRun
         await RetryAsync(async () => outcome = await grain.Collect(), "collect the run's outcome", log, CancellationToken.None);
         if (outcome is null)
             return new FleetRunResult(null, [], ExitCodes.Failed);
-        server.Stop(run.RunId);
+        server?.Stop(run.RunId);
         lock (transfers)
             if (transfers.Count > 0)
                 log("code transfer: " + string.Join(", ", transfers.Select(t => $"{t.Key} {FormatBytes(t.Value.Bytes)}")));
@@ -385,12 +442,14 @@ public static class FleetRun
         catch (Exception) { /* status is best effort */ }
     }
 
-    internal static ShardAttempt ToShardAttempt(AttemptRecord a, IReadOnlyDictionary<string, Shard> shards, string localRunDir)
+    public static ShardAttempt ToShardAttempt(AttemptRecord a, IReadOnlyDictionary<string, Shard> shards, string localRunDir)
     {
-        // Names come from agents: only plain file and machine names are used as paths.
-        var trx = a.TrxFile is null || !PlanParser.SafeName().IsMatch(a.TrxFile) || !PlanParser.SafeName().IsMatch(a.Machine)
+        // Names come from agents: only plain file and machine names are used as paths. A push run's record holds the path
+        // on the agent; the client copied the file under its name.
+        var file = a.TrxFile is { } t && t.StartsWith('/') ? Path.GetFileName(t) : a.TrxFile;
+        var trx = file is null || !PlanParser.SafeName().IsMatch(file) || !PlanParser.SafeName().IsMatch(a.Machine)
             ? null
-            : Path.Combine(localRunDir, a.Machine, a.TrxFile);
+            : Path.Combine(localRunDir, a.Machine, file);
         return new ShardAttempt(shards[a.ShardId], a.Machine, a.Attempt, Outcomes.ToAttemptOutcome(a.Outcome), TimeSpan.FromSeconds(a.DurationSeconds),
             a.ExitCode, trx is not null && File.Exists(trx) ? trx : null, a.Output, a.RetriedTests);
     }

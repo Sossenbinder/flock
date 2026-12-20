@@ -33,10 +33,11 @@ var clientAdvertiseOption = new Option<string?>("--advertise")
 {
     Description = "Fleet: the address agents reach this machine at for the snapshot and results (default: fleet.json advertise)",
 };
+var pushOption = new Option<bool>("--push") { Description = "Fleet: open no port here; push the code to the agents and copy results back over SSH (machines.json); fleet.json \"transfer\": \"push\" makes it the default" };
 var clientPortOption = new Option<int?>("--client-port") { Description = "Fleet: the port for the snapshot and results (default: fleet.json clientPort, 7480)" };
 var test = new Command("test", "Run the repository's tests across the fleet, the SSH hosts or this machine")
 {
-    planOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption, clientAdvertiseOption, clientPortOption,
+    planOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption, clientAdvertiseOption, clientPortOption, pushOption,
 };
 test.Validators.Add(r =>
 {
@@ -59,7 +60,8 @@ test.SetAction((parse, ct) =>
         FleetFile: parse.GetValue(fleetFileOption),
         AgentWaitSeconds: parse.GetValue(agentWaitOption),
         ClientAdvertise: parse.GetValue(clientAdvertiseOption),
-        ClientPort: parse.GetValue(clientPortOption));
+        ClientPort: parse.GetValue(clientPortOption),
+        Push: parse.GetValue(pushOption));
     return TestCommand.RunAsync(options, Console.Out, Console.Error, ct);
 });
 
