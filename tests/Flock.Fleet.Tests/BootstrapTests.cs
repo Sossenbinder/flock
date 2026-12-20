@@ -98,6 +98,17 @@ public sealed class BootstrapTests : IDisposable
         Assert.Contains("\"siloPort\": 11311", File.ReadAllText(fleetFile));
     }
 
+    [Fact]
+    public async Task Without_advertise_init_takes_the_address_toward_the_store()
+    {
+        Assert.Equal("127.0.0.1", Bootstrap.LocalAddressToward("127.0.0.1"));
+        Assert.Null(Bootstrap.LocalAddressToward("name-that-does-not-resolve.invalid"));
+        var (code, _, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, StoreSsh: "u@name-that-does-not-resolve.invalid", FleetFile: _dir.Combine("fleet.json")));
+        Assert.Equal(ExitCodes.Usage, code);
+        Assert.Contains("pass --advertise", stderr);
+        Assert.False(Directory.Exists(_dir.Combine("ca")));
+    }
+
     [Theory]
     [InlineData("192.168.178.10", 6390, "192.168.178.10:6390")]
     [InlineData("store.lan", 6390, "store.lan:6390")]

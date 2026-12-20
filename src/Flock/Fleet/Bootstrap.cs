@@ -29,8 +29,36 @@ public static class Bootstrap
 
     public const string DefaultClusterId = "home";
 
+    /// <summary>
+    /// The address this machine reaches <paramref name="host"/> from (the source address of the route to it), or null when
+    /// the name does not resolve or there is no route.
+    /// </summary>
+    public static string? LocalAddressToward(string host)
+    {
+        try
+        {
+            var target = System.Net.IPAddress.TryParse(host.Trim('[', ']'), out var ip) ? ip
+                : System.Net.Dns.GetHostAddresses(host).OrderBy(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 0 : 1).First();
+            using var s = new System.Net.Sockets.Socket(target.AddressFamily, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
+            s.Connect(target, 9); // UDP: no packet is sent; the kernel only picks the route and source address.
+            return (s.LocalEndPoint as System.Net.IPEndPoint)?.Address.ToString();
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or InvalidOperationException or ArgumentException) { return null; }
+    }
+
     public static async Task<int> RunAsync(InitOptions o, TextWriter stdout, TextWriter log, CancellationToken ct)
     {
+        if (o.Advertise is null && o.StoreSsh is not null)
+        {
+            var storeHost = o.StoreHost ?? AddMachine.SshHost(o.StoreSsh);
+            if (LocalAddressToward(storeHost) is not { } detected)
+            {
+                log.WriteLine($"flock: cannot tell this machine's address toward {storeHost}; pass --advertise <this machine's LAN address>");
+                return ExitCodes.Usage;
+            }
+            stdout.WriteLine($"advertise: {detected} (this machine's address toward {storeHost}; --advertise sets another)");
+            o = o with { Advertise = detected };
+        }
         // Read what is there before changing anything: a re-run keeps what the owner set up.
         var fleetFile = o.FleetFile ?? FleetConfig.DefaultPath;
         Dictionary<string, JsonElement>? existing = null;

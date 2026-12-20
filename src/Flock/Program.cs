@@ -111,7 +111,7 @@ agent.SetAction((parse, ct) => Flock.Fleet.AgentCommand.RunAsync(new Flock.Fleet
 
 var caDirOption = new Option<string?>("--dir") { Description = $"CA directory (default: {Flock.Fleet.FleetCommand.DefaultCaDir})" };
 var clusterIdOption = new Option<string?>("--cluster-id") { Description = "Fleet name, recorded in the CA (default: this machine's fleet.json, else home)" };
-var initAdvertiseOption = new Option<string?>("--advertise") { Description = "This machine's LAN address: also give it a certificate and fleet.json" };
+var initAdvertiseOption = new Option<string?>("--advertise") { Description = "This machine's LAN address: also give it a certificate and fleet.json (default with --store-ssh: its address toward the store)" };
 var initNameOption = new Option<string?>("--name") { Description = "This machine's name in the fleet (default: its host name)" };
 var initStoreSshOption = new Option<string?>("--store-ssh") { Description = "The always-on machine for Redis (user@host): start it there in Docker over SSH" };
 var initStoreHostOption = new Option<string?>("--store-host") { Description = "The store's address as the fleet reaches it (default: the --store-ssh host)" };
