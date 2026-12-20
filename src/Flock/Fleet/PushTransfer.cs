@@ -31,11 +31,27 @@ public static class PushTransfer
 
     private static string SshCommand => "ssh " + string.Join(' ', Remote.SshOptions(Remote.DefaultConnectTimeoutSeconds));
 
-    /// <summary>Makes sure the agent's mirror exists, then pushes <paramref name="sha"/> to <c>refs/flock/&lt;runId&gt;</c> there.</summary>
+    /// <summary>
+    /// Makes sure the agent's mirror exists, then pushes <paramref name="sha"/> to <c>refs/flock/&lt;runId&gt;</c> there. A
+    /// machine without <see cref="RegisteredMachine.Ssh"/> is this one (an agent on the client's machine): a local push.
+    /// </summary>
     public static async Task<ScriptResult> PushAsync(RegisteredMachine machine, string flockHome, string repo, string repoRoot, string sha,
         string runId, CancellationToken ct)
     {
         var mirror = $"{flockHome.TrimEnd('/')}/{repo}/mirror.git";
+        if (string.IsNullOrEmpty(machine.Ssh))
+        {
+            if (!Directory.Exists(mirror))
+            {
+                var made = await Cli.Wrap("git").WithArguments(["init", "-q", "--bare", mirror]).WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
+                if (made.ExitCode != 0)
+                    return new ScriptResult(made.ExitCode, made.StandardOutput, made.StandardError);
+            }
+            var local = await Cli.Wrap("git").WithWorkingDirectory(repoRoot)
+                .WithArguments(["push", "--quiet", "--no-verify", mirror, $"{sha}:refs/flock/{runId}"])
+                .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
+            return new ScriptResult(local.ExitCode, local.StandardOutput, local.StandardError);
+        }
         var remote = new Remote(new HostConfig(machine.Name, machine.Ssh, 1));
         var init = await remote.RunScriptAsync(remote.NewScript().Var("M", mirror).Line("""
             mkdir -p "$(dirname "$M")" && { [ -d "$M" ] || git init -q --bare "$M"; }
@@ -52,9 +68,16 @@ public static class PushTransfer
     }
 
     /// <summary>Copies <paramref name="remotePath"/> from the machine to <paramref name="localPath"/>; false when it failed.</summary>
-    public static async Task<bool> FetchFileAsync(string ssh, string remotePath, string localPath, CancellationToken ct)
+    public static async Task<bool> FetchFileAsync(string? ssh, string remotePath, string localPath, CancellationToken ct)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        if (string.IsNullOrEmpty(ssh))
+        {
+            if (!File.Exists(remotePath))
+                return false;
+            File.Copy(remotePath, localPath, overwrite: true);
+            return true;
+        }
         var (port, source) = ScpSource(ssh, remotePath);
         var r = await Cli.Wrap("scp")
             .WithArguments(["-q", .. Remote.SshOptions(Remote.DefaultConnectTimeoutSeconds), .. port, source, localPath])

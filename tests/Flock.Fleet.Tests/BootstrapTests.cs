@@ -96,6 +96,8 @@ public sealed class BootstrapTests : IDisposable
         var cfg = FleetConfig.Load(fleetFile);
         Assert.Equal((11311, 30311), (cfg.SiloPort, cfg.GatewayPort));
         Assert.Contains("\"siloPort\": 11311", File.ReadAllText(fleetFile));
+        // A new fleet pushes its code, so this machine needs no inbound port.
+        Assert.Equal("push", cfg.Transfer);
     }
 
     [Fact]

@@ -63,3 +63,32 @@ public sealed class PushResultTests : IDisposable
         Assert.Null(FleetRun.ToShardAttempt(record with { TrxFile = "../x.trx" }, new Dictionary<string, Shard> { ["s1"] = shard }, _dir.Path).TrxPath);
     }
 }
+
+public sealed class LocalPushTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task An_agent_on_the_clients_machine_gets_a_local_push_and_its_results_are_copied()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var repo = _dir.Combine("repo");
+        Directory.CreateDirectory(repo);
+        await Git.RunAsync(repo, ["init", "-q", "-b", "main"], ct);
+        File.WriteAllText(Path.Combine(repo, "a.txt"), "a");
+        await Git.RunAsync(repo, ["add", "-A"], ct);
+        await Git.RunAsync(repo, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "a"], ct);
+        var sha = await Git.RunAsync(repo, ["rev-parse", "HEAD"], ct);
+
+        var home = _dir.Combine("flock-home");
+        var r = await PushTransfer.PushAsync(new RegisteredMachine("laptop", ""), home, "R", repo, sha, "run1", ct);
+        Assert.True(r.Ok, r.ErrorText);
+        Assert.Equal(sha, await Git.RunAsync(Path.Combine(home, "R", "mirror.git"), ["rev-parse", "refs/flock/run1"], ct));
+
+        File.WriteAllText(_dir.Combine("s1.trx"), "<TestRun />");
+        Assert.True(await PushTransfer.FetchFileAsync(null, _dir.Combine("s1.trx"), _dir.Combine("out", "laptop", "s1.trx"), ct));
+        Assert.False(await PushTransfer.FetchFileAsync("", _dir.Combine("gone.trx"), _dir.Combine("out", "laptop", "gone.trx"), ct));
+    }
+}
