@@ -1,0 +1,4 @@
+{
+  "repoName": "FlockAspireEnv",
+  "environment": { "appHost": "AppHost/AspireEnv.AppHost.csproj" }
+}

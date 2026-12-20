@@ -1,0 +1,4 @@
+{
+  "repoName": "FlockAspireTesting",
+  "requires": ["docker"]
+}
