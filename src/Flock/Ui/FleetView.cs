@@ -21,7 +21,8 @@ public sealed record FleetMachineRow(
     IReadOnlyList<string> MissingTools,
     IReadOnlyList<string> Environments,
     IReadOnlyList<string> Runs,
-    DateTimeOffset At);
+    DateTimeOffset At,
+    bool OtherBuild = false);
 
 public sealed record FleetRunRow(string RunId, string RepoName, DateTimeOffset StartedAt);
 
@@ -101,7 +102,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 m.Status.CpuLoad, m.Status.MemoryTotalMb, m.Status.MemoryAvailableMb, m.Status.Docker, m.Status.Dotnet, m.Status.Version,
                 m.Status.Tools ?? [], m.Status.MissingTools ?? [],
                 m.Status.Environments.Select(e => $"{e.Repo}/{e.EnvKey}: {(e.Ready ? "warm" : e.Alive ? "starting" : "down")}").ToList(),
-                m.Status.Runs, m.Status.At)).ToList(),
+                m.Status.Runs, m.Status.At, m.Status.Build is { } b && b != FleetProtocol.FlockBuild)).ToList(),
             runs.Select(r => new FleetRunRow(r.RunId, r.RepoName, r.StartedAt)).ToList());
 
     public async ValueTask DisposeAsync()

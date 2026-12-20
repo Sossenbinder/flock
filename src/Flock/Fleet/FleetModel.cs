@@ -17,6 +17,22 @@ public static class FleetProtocol
     public const int Version = 3;
 #endif
 
+    /// <summary>
+    /// The first 12 hex digits of the running Flock.dll's SHA-256: two builds of one version differ here, so a client
+    /// can tell an agent that runs another build (and bring it up to date, <see cref="FleetUpdate"/>).
+    /// </summary>
+    public static string FlockBuild => _build.Value;
+
+    private static readonly Lazy<string> _build = new(() =>
+    {
+        try
+        {
+            using var f = File.OpenRead(typeof(FleetProtocol).Assembly.Location is { Length: > 0 } l ? l : Path.Combine(AppContext.BaseDirectory, "Flock.dll"));
+            return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(f))[..12];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "?"; }
+    });
+
     /// <summary>The flock build, as reported by agents and clients.</summary>
     public static string FlockVersion { get; } =
         typeof(FleetProtocol).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
@@ -49,7 +65,8 @@ public sealed record MachineStatus(
     DateTimeOffset At,
     string[]? Tools = null,
     string[]? MissingTools = null,
-    bool Transient = false);
+    bool Transient = false,
+    string? Build = null);
 
 /// <summary>A machine as the fleet sees it: its last status and whether its silo is still a cluster member.</summary>
 [GenerateSerializer, Immutable]

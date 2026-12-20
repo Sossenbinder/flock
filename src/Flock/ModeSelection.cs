@@ -53,6 +53,16 @@ public static class ModeSelection
             log($"mode: fleet ({string.Join(", ", online)} online)");
             return RunMode.Fleet;
         }
+        // Agents on another protocol that add-machine set up from here: the fleet run updates them first.
+        HashSet<string> registered;
+        try { registered = MachineRegistry.Load(fleetFile).Select(m => m.Name).ToHashSet(StringComparer.Ordinal); }
+        catch (FleetConfigException) { registered = []; }
+        var updatable = report.Members.Where(m => m.Live(now) && registered.Contains(m.SiloName)).Select(m => m.SiloName).Distinct().ToList();
+        if (updatable.Count > 0 && File.Exists(Path.Combine(FleetCommand.DefaultCaDir, FleetCerts.CaKey)))
+        {
+            log($"mode: fleet ({string.Join(", ", updatable)} online on another flock protocol; updating them first)");
+            return RunMode.Fleet;
+        }
         log($"fleet: {FleetDiagnostics.Explain(report.Members, FleetProtocol.Version, now)}; {instead}");
         return fallback;
     }

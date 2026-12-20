@@ -300,7 +300,10 @@ public static class AutoPlan
             else if (model is { } m)
                 count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / settings.ShardSeconds - 1e-6);
             else
+            {
                 count = 1;
+                notes.Add($"{stem}: class timings but no shard wall times yet (they come from runs of flock's own plans); one shard this time");
+            }
             var groups = ClassGroups(classes.Select(c => c.Key).ToList());
             count = Math.Clamp(count, 1, Math.Max(1, groups.Count));
 
@@ -448,4 +451,39 @@ public static partial class TestProjectFinder
     }
 
     public static bool IsTestProjectText(string csproj) => TestMarker().IsMatch(csproj);
+}
+
+/// <summary><c>flock plan</c>: the plan <c>flock test</c> would make in this repository, printed or written.</summary>
+public static class PlanCommand
+{
+    public static async Task<int> RunAsync(string? outPath, TextWriter stdout, TextWriter log, CancellationToken ct)
+    {
+        try
+        {
+            var repoRoot = await Git.TopLevelAsync(Environment.CurrentDirectory, ct);
+            var snapshot = await Snapshot.CreateAsync(repoRoot, ct);
+            var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, m => log.WriteLine(m), ct);
+            var p = auto.Plan;
+            log.WriteLine($"{Scheduler.Plural(p.Shards.Count, "shard")} from {Scheduler.Plural(p.Shards.Select(x => x.Project).Distinct().Count(), "test project")}" +
+                          (p.Shards.All(x => x.EstimatedSeconds is null) ? "" : $", about {p.Shards.Sum(x => x.EstimatedSeconds ?? 0):0} s of shard time"));
+            foreach (var n in auto.Notes)
+                log.WriteLine($"  {n}");
+            var json = PlanParser.Serialize(p);
+            if (outPath is null)
+                await stdout.WriteAsync(json);
+            else
+                await File.WriteAllTextAsync(outPath, json, ct);
+            return ExitCodes.Passed;
+        }
+        catch (GitException ex)
+        {
+            log.WriteLine($"flock: {(ex.Message.Contains("rev-parse", StringComparison.Ordinal) ? "not inside a git repository" : ex.Message)}");
+            return ExitCodes.Usage;
+        }
+        catch (PlanException ex)
+        {
+            log.WriteLine($"flock: {ex.Message}");
+            return ExitCodes.Usage;
+        }
+    }
 }

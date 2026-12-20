@@ -497,6 +497,7 @@ public static class TestCommand
         {
             if (fleet is not null)
             {
+                await Fleet.FleetUpdate.BeforeRunAsync(fleet, fleetTls!, o.FleetFile, Log, ct);
                 var r = await Fleet.FleetRun.ExecuteAsync(run, File.ReadAllText(planPath), events, fleet, fleetTls!, o, Log, ct);
                 if (r.Schedule is null)
                     return r.ErrorExit ?? ExitCodes.Failed;

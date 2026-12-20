@@ -30,7 +30,8 @@ public sealed record AddMachineOptions(
     string? CaDir = null,
     string? FleetFile = null,
     int JoinWaitSeconds = 90,
-    string? PlanPath = null);
+    string? PlanPath = null,
+    string? Repo = null);
 
 /// <summary>What the target machine said about itself before any change.</summary>
 /// <param name="NodeKey">Its node.key is there (not empty).</param>
@@ -95,6 +96,26 @@ public static class AddMachine
         // --plan: the SDK and runtimes a repository's tests need (global.json, test projects), as flock hosts setup
         // installs them for SSH hosts; read here, before anything on the machine changes.
         SetupRequirements? planReq = null;
+        string? repoFor = null;
+        IReadOnlyList<string> required = [];
+        if (o.Repo is not null && o.PlanPath is null)
+        {
+            // --repo: the plan flock test would make there (its test projects and .flock.json), for the same discovery.
+            try
+            {
+                var repoRoot = await Git.TopLevelAsync(Path.GetFullPath(o.Repo), ct);
+                var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
+                var plan = (await AutoPlan.CreateAsync(repoRoot, head, _ => { }, ct)).Plan;
+                planReq = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
+                repoFor = repoRoot;
+                required = plan.Shards.SelectMany(x => x.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
+            }
+            catch (Exception ex) when (ex is PlanException or GitException)
+            {
+                log.WriteLine($"flock: --repo {o.Repo}: {ex.Message}");
+                return ExitCodes.Usage;
+            }
+        }
         if (o.PlanPath is not null)
         {
             try
@@ -102,6 +123,7 @@ public static class AddMachine
                 var plan = PlanParser.Load(o.PlanPath);
                 var repoRoot = await Git.TopLevelAsync(Path.GetDirectoryName(Path.GetFullPath(o.PlanPath))!, ct);
                 planReq = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
+                required = plan.Shards.SelectMany(x => x.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
             }
             catch (Exception ex) when (ex is PlanException or GitException)
             {
@@ -216,7 +238,7 @@ public static class AddMachine
         rootSteps.AddRange(setup.RootCommands);
         if (planReq is not null && setup.Result is "ready" or "needs root")
         {
-            Step($"setup for {Path.GetFileName(o.PlanPath)}: needs {planReq.DescribeSdk()}" +
+            Step($"setup for {(repoFor is not null ? Path.GetFileName(repoFor) : Path.GetFileName(o.PlanPath))}: needs {planReq.DescribeSdk()}" +
                  (planReq.RuntimeMajors.Count > 0 ? $"; runtimes {string.Join(", ", planReq.RuntimeMajors.Select(m => $"{m}.0"))}" : ""));
             setup = await HostSetup.SetUpAsync(remote, WithFlockRuntime(planReq), ct);
             foreach (var d in setup.Done.Where(d => d.StartsWith("installed", StringComparison.Ordinal) || d.StartsWith("dotnet ok", StringComparison.Ordinal)))
@@ -225,9 +247,19 @@ public static class AddMachine
                 Step($"setup for the plan: {n}");
             rootSteps.AddRange(setup.RootCommands.Where(c => !rootSteps.Contains(c)));
         }
+        // The tools the repository's shards require (.flock.json or the plan): said now, not found out run after run.
+        if (required.Count > 0)
+        {
+            var check = await remote.RunScriptAsync(remote.NewScript().Var("REQS", string.Join('\n', required)).Line(MissingToolsScript), ct);
+            var missing = check.Ok ? check.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+            Step(missing.Length == 0
+                ? $"tools the tests require: all there ({string.Join(", ", required)})"
+                : $"tools the tests require: missing {string.Join(", ", missing)}; it gets no shard that needs them until they are there (no restart needed)");
+        }
+
         // "needs root" (docker missing, say) is a printed step, not a reason to stop; a failed .NET setup is.
         if (setup.Result is not ("ready" or "needs root"))
-            return Fail(log, $"setting up .NET failed ({setup.Result}); see above", rootSteps, stdout, o.Name);
+            return Fail(log, $"setting up .NET failed ({setup.Result}); see above", rootSteps, stdout, o.Name, o.Ssh);
 
         // 4. flock itself, unpacked beside the running one; the swap happens in step 6 with the agent stopped.
         var localHash = await AppHashAsync(ct);
@@ -254,11 +286,17 @@ public static class AddMachine
             return Fail(log, $"could not write {RemoteFleetFile}: {write.ErrorText}");
         Step($"fleet.json: cluster {local.ClusterId}, store {set.Redis}, advertise {set.Advertise}, ports {set.SiloPort}/{set.GatewayPort}, " +
              $"{set.Slots} slot(s){(set.Transient ? ", transient" : "")}");
+        // So that flock fleet update, and flock test for an agent on another build, can do this again by name.
+        try { MachineRegistry.Upsert(o.FleetFile, new RegisteredMachine(o.Name, o.Ssh, o.Sans.Count > 0 ? o.Sans : null, repoFor)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FleetConfigException)
+        {
+            Step($"warning: could not record it in {MachineRegistry.PathFor(o.FleetFile)}: {ex.Message}");
+        }
 
         // 6. The agent as a service: stop the old one (and wait for it), swap in a new flock, start.
         var start = await remote.RunScriptAsync(StartAgentScript(remote, probe.UserSystemd), ct);
         if (!start.Ok)
-            return Fail(log, $"could not start the agent: {start.ErrorText}", rootSteps, stdout, o.Name);
+            return Fail(log, $"could not start the agent: {start.ErrorText}", rootSteps, stdout, o.Name, o.Ssh);
         Step(probe.UserSystemd
             ? "agent: systemd user unit flock-agent.service installed, enabled and (re)started"
             : "agent: no systemd user manager here, so it was started detached (~/.local/state/flock/agent.log); it does not come back after a reboot");
@@ -267,7 +305,7 @@ public static class AddMachine
         // 7. Root steps, printed before the wait: a closed firewall is the usual reason for the wait to fail.
         rootSteps.AddRange(RootStepsFor(probe, set));
         rootSteps.AddRange(ClientRootSteps(await LocalFirewallAsync(ct), local.ClientPort));
-        PrintRootSteps(stdout, o.Name, rootSteps);
+        PrintRootSteps(stdout, o.Name, rootSteps, o.Ssh);
         var noLinger = probe.UserSystemd && probe.Linger != true;
 
         // 8. Did it join (this agent, not the one that ran before the restart)?
@@ -318,10 +356,10 @@ public static class AddMachine
     public static IEnumerable<string> FleetSetupNotes(IEnumerable<string> notes) =>
         notes.Where(n => !n.Contains("hosts.json", StringComparison.Ordinal));
 
-    private static int Fail(TextWriter log, string message, List<RootStep>? root = null, TextWriter? stdout = null, string? name = null)
+    private static int Fail(TextWriter log, string message, List<RootStep>? root = null, TextWriter? stdout = null, string? name = null, string? ssh = null)
     {
         if (root is { Count: > 0 } && stdout is not null && name is not null)
-            PrintRootSteps(stdout, name, root);
+            PrintRootSteps(stdout, name, root, ssh);
         log.WriteLine($"flock: {message}");
         return ExitCodes.Failed;
     }
@@ -520,7 +558,29 @@ public static class AddMachine
         return steps;
     }
 
-    private static void PrintRootSteps(TextWriter stdout, string name, IReadOnlyList<RootStep> steps)
+    /// <summary>Prints each requirement in <c>$REQS</c> (one per line, as <see cref="ToolCheck"/> reads them) that the machine lacks.</summary>
+    public const string MissingToolsScript = """
+        while IFS= read -r r; do
+          [ -n "$r" ] || continue
+          case "$r" in
+            */*|'~'*) p="${r/#\~/$HOME}"; compgen -G "$p" >/dev/null || echo "$r" ;;
+            *) command -v "$r" >/dev/null 2>&1 || echo "$r" ;;
+          esac
+        done <<< "$REQS"
+        """;
+
+    /// <summary>
+    /// The machine's root steps as one command to paste here: <c>ssh -t</c> runs them there, so sudo asks for the password
+    /// once, and stops at the first that fails. Null when none of the steps is for that machine.
+    /// </summary>
+    public static string? RootOneLiner(string ssh, IReadOnlyList<RootStep> steps)
+    {
+        // A step that is only advice ("# e.g. ...") is no command, and would comment out the ones after it.
+        var there = steps.Where(s => s.Where is null && !s.Command.TrimStart().StartsWith('#')).Select(s => s.Command).Distinct(StringComparer.Ordinal).ToList();
+        return there.Count == 0 ? null : $"ssh -t {ssh} '{string.Join(" && ", there).Replace("'", "'\\''")}'";
+    }
+
+    private static void PrintRootSteps(TextWriter stdout, string name, IReadOnlyList<RootStep> steps, string? ssh = null)
     {
         if (steps.Count == 0)
         {
@@ -537,6 +597,11 @@ public static class AddMachine
                 foreach (var s in reason)
                     stdout.WriteLine($"    {s.Command}");
             }
+        }
+        if (ssh is not null && RootOneLiner(ssh, steps) is { } oneLiner)
+        {
+            stdout.WriteLine($"  or everything on {name} in one go from here (sudo asks once):");
+            stdout.WriteLine($"    {oneLiner}");
         }
     }
 

@@ -157,28 +157,42 @@ var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"
 var addTransientOption = new Option<bool?>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators (--transient false to undo; default: what its fleet.json says)" };
 var addRedisOption = new Option<string?>("--redis") { Description = "The store as that machine reaches it (default: this machine's fleet.json)" };
 var addPlanOption = new Option<string?>("--plan") { Description = "Also install the .NET SDK and runtimes this plan's repository needs (as flock hosts setup --plan does)" };
+var addRepoOption = new Option<string?>("--repo") { Description = "Also install the .NET SDK and runtimes this repository's tests need (its test projects and global.json); remembered for flock fleet update" };
 var addJoinWaitOption = new Option<int>("--join-wait") { Description = "Seconds to wait for it to join", DefaultValueFactory = _ => 90 };
 var fleetAddMachine = new Command("add-machine",
     "From the machine holding the fleet CA: make a machine reachable over SSH a fleet agent, without root (certificate, " +
     "fleet.json, flock, .NET SDK, systemd user unit), print what needs root, and check it joined. Safe to run again.")
 {
     addNameArg, addSshOption, addSanOption, addAdvertiseOption, addSlotsOption, addSiloPortOption, addGatewayPortOption,
-    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption, addPlanOption,
+    addTransientOption, addRedisOption, caDirOption, addJoinWaitOption, addPlanOption, addRepoOption,
 };
 fleetAddMachine.SetAction((parse, ct) => Flock.Fleet.AddMachine.RunAsync(new Flock.Fleet.AddMachineOptions(
     parse.GetValue(addNameArg)!, parse.GetValue(addSshOption)!, parse.GetValue(addSanOption) ?? [], parse.GetValue(addAdvertiseOption),
     parse.GetValue(addSlotsOption), parse.GetValue(addSiloPortOption), parse.GetValue(addGatewayPortOption), parse.GetValue(addTransientOption),
     parse.GetValue(addRedisOption), parse.GetValue(caDirOption), parse.GetValue(fleetFileOption), parse.GetValue(addJoinWaitOption),
-    parse.GetValue(addPlanOption)),
+    parse.GetValue(addPlanOption), parse.GetValue(addRepoOption)),
     Console.Out, Console.Error, ct));
+var updateNamesArg = new Argument<string[]>("machines") { Description = "Only these machines (default: every machine add-machine set up from here)", Arity = ArgumentArity.ZeroOrMore };
+var updateForceOption = new Option<bool>("--force") { Description = "Also set up machines that are online on this build already (restarts their agents)" };
+var fleetUpdate = new Command("update",
+    "Bring every machine add-machine set up from here (machines.json) to this flock build, as add-machine again; machines that are off are left for later. flock test does it by itself for online agents on another build.")
+{
+    updateNamesArg, caDirOption, addJoinWaitOption, updateForceOption,
+};
+fleetUpdate.SetAction((parse, ct) => Flock.Fleet.FleetUpdate.CommandAsync(parse.GetValue(fleetFileOption), parse.GetValue(updateNamesArg) ?? [],
+    parse.GetValue(caDirOption), parse.GetValue(addJoinWaitOption), Console.Out, Console.Error, ct, parse.GetValue(updateForceOption)));
 var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
 {
-    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine,
+    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate,
 };
 
-var root = new RootCommand("flock: run a test shard plan across your own machines over SSH or an Orleans fleet")
+var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };
+var planCommand = new Command("plan", "Print the plan flock test would make here (test projects, .flock.json, earlier runs' timings), without running it") { planOutOption };
+planCommand.SetAction((parse, ct) => PlanCommand.RunAsync(parse.GetValue(planOutOption), Console.Out, Console.Error, ct));
+
+var root = new RootCommand("flock: run a repository's tests across your own machines: an Orleans fleet, SSH hosts or this one")
 {
-    doctor, test, ui, env, hostsCommand, agent, fleetCommand, hostsOption, fleetFileOption,
+    doctor, test, planCommand, ui, env, hostsCommand, agent, fleetCommand, hostsOption, fleetFileOption,
 };
 
 // Ctrl-C / SIGTERM cancel the run; cleanup (killing remote process groups, deleting refs, releasing locks) then runs

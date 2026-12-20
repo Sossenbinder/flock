@@ -311,7 +311,7 @@ public sealed class AgentWorker(
         options.Slots, Volatile.Read(ref _busy), _docker, _dotnet, _envs, _joined.Keys.ToArray(), DateTimeOffset.UtcNow,
         _tools.Known.Where(t => t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
         _tools.Known.Where(t => !t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
-        options.Transient);
+        options.Transient, FleetProtocol.FlockBuild);
 
     private async Task ProbeToolsAsync(CancellationToken ct)
     {

@@ -663,7 +663,7 @@ function renderFleet() {
       <td class="num">${m.cpus} at ${pct(m.cpuLoad)}<div class="meter"><i style="width:${pct(m.cpuLoad).replace(" ", "")}"></i></div></td>
       <td class="num">${gb(m.memoryAvailableMb)} free of ${gb(m.memoryTotalMb)}<div class="meter"><i style="width:${Math.round(100 * used)}%"></i></div></td>
       <td>${esc(m.dotnet ?? "-")}${m.docker ? "" : ` <span class="missing">no docker</span>`}</td>
-      <td class="mono faint nowrap">${esc(m.version)}</td>
+      <td class="mono faint nowrap">${esc(m.version)}${m.otherBuild ? ` <span class="missing" title="another flock build than this one; flock test updates it before its next fleet run (or: flock fleet update)">other build</span>` : ""}</td>
       <td>${tools.join(" ") || (m.environments.length ? "" : `<span class="faint">-</span>`)}${m.environments.length ? `<div class="faint">${m.environments.map(esc).join("<br>")}</div>` : ""}</td>
       <td>${[...coord, ...running].join(" ") || (m.busySlots ? `<span class="faint">${plural(m.busySlots, "shard")} of another machine's run</span>` : `<span class="faint">idle</span>`)}</td>
     </tr>`;

@@ -171,4 +171,36 @@ public sealed class AddMachineTests : IDisposable
         Assert.Equal("8.0.400", req.SdkVersion);
         Assert.Equal([11], AddMachine.WithFlockRuntime(plan with { RuntimeMajors = [11, 10] }).RuntimeMajors.Except([10]));
     }
+
+    [Fact]
+    public void The_missing_tools_script_names_what_is_not_there()
+    {
+        using var home = new TempDir();
+        Directory.CreateDirectory(home.Combine(".cache", "ms-playwright", "chromium_headless_shell-1248"));
+        var psi = new System.Diagnostics.ProcessStartInfo("bash") { RedirectStandardOutput = true };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add(AddMachine.MissingToolsScript);
+        psi.Environment["HOME"] = home.Path;
+        psi.Environment["REQS"] = "bash\nno-such-tool-x\n~/.cache/ms-playwright/chromium_headless_shell-1248\n~/.cache/ms-playwright/chromium-*\n\n";
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        var stdout = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        Assert.Equal(["no-such-tool-x", "~/.cache/ms-playwright/chromium-*"], stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    [Fact]
+    public void The_root_steps_of_a_machine_come_as_one_ssh_command_too()
+    {
+        var steps = new[]
+        {
+            new RootStep("ICU", "sudo apt-get update && sudo apt-get install -y libicu-dev"),
+            new RootStep("linger", "sudo loginctl enable-linger dev"),
+            new RootStep("client port", "sudo ufw allow 7480/tcp", "on this machine"),
+            new RootStep("quote", "echo 'x'"),
+            new RootStep("advice", "# e.g. sudo loginctl enable-linger dev   (needs systemd)"),
+        };
+        Assert.Equal("""ssh -t dev@desktop 'sudo apt-get update && sudo apt-get install -y libicu-dev && sudo loginctl enable-linger dev && echo '\''x'\'''""",
+            AddMachine.RootOneLiner("dev@desktop", steps));
+        Assert.Null(AddMachine.RootOneLiner("dev@desktop", [steps[2], steps[4]]));
+    }
 }

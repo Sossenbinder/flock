@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto
+#   scenarios.sh <scenario>...   normal join kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto firstrun update (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -401,6 +401,22 @@ scenario_bootstrap() {
   docker rm -f flock-fleet-ssh-target flock-redis >/dev/null 2>&1 || true
 }
 
+bare_start_script() { # dir: the sshd entrypoint of a bare machine
+  cat > "$1/start.sh" <<'SH'
+ssh-keygen -A >/dev/null
+H="$(readlink -f "$TARGET_HOME")"
+mkdir -p "$H" && chown dev:dev "$H" && usermod -d "$H" dev
+install -d -m 700 -o dev -g dev "$H/.ssh"
+install -m 600 -o dev -g dev /keys/id_ed25519.pub "$H/.ssh/authorized_keys"
+if [ -S /var/run/docker.sock ]; then
+  gid="$(stat -c %g /var/run/docker.sock)"; g="$(getent group "$gid" | cut -d: -f1)"
+  [ -n "$g" ] || { groupadd -g "$gid" dockerhost && g=dockerhost; }
+  usermod -aG "$g" dev
+fi
+exec /usr/sbin/sshd -D -e -p "$SSHD_PORT"
+SH
+}
+
 scenario_bare() {
   begin bare
   # The owner's steps (docs/fleet.md, "What's left") from nothing: two bare Ubuntu machines (sshd, git, curl and the
@@ -415,19 +431,7 @@ scenario_bare() {
   docker run --rm -v "$state:/s" alpine rm -rf /s/bare /s/client/bare-laptop >/dev/null 2>&1 || true
   mkdir -p "$r/server-home" "$r/desktop-home" "$r/keys" "$lap"
   cp "$state/client/home/.ssh/id_ed25519.pub" "$r/keys/"
-  cat > "$r/start.sh" <<'SH'
-ssh-keygen -A >/dev/null
-H="$(readlink -f "$TARGET_HOME")"
-mkdir -p "$H" && chown dev:dev "$H" && usermod -d "$H" dev
-install -d -m 700 -o dev -g dev "$H/.ssh"
-install -m 600 -o dev -g dev /keys/id_ed25519.pub "$H/.ssh/authorized_keys"
-if [ -S /var/run/docker.sock ]; then
-  gid="$(stat -c %g /var/run/docker.sock)"; g="$(getent group "$gid" | cut -d: -f1)"
-  [ -n "$g" ] || { groupadd -g "$gid" dockerhost && g=dockerhost; }
-  usermod -aG "$g" dev
-fi
-exec /usr/sbin/sshd -D -e -p "$SSHD_PORT"
-SH
+  bare_start_script "$r"
   local m n p
   for m in server:2223 desktop:2224; do
     n="${m%%:*}"; p="${m##*:}"
@@ -494,6 +498,86 @@ scenario_auto() {
   say "took $((SECONDS - t0)) s"
 }
 
+scenario_firstrun() {
+  begin firstrun
+  # The owner's first run as docs/fleet.md ("What's left") now has it, from nothing: the same bare machines as `bare`,
+  # with round 7's flow: init without --advertise, add-machine --repo, the root steps as one ssh line, and `flock test`
+  # with no flags and no plan file in each repository.
+  ensure client
+  local repo r="$state/bare" lap="$state/client/bare-laptop"
+  repo="$(cd "$here/../.." && pwd)"
+  docker build -q -t flock-bare-node "$here/bare" >/dev/null
+  docker rm -f flock-fleet-bare-server flock-fleet-bare-desktop flock-redis >/dev/null 2>&1 || true
+  docker run --rm -v "$state:/s" alpine rm -rf /s/bare /s/client/bare-laptop >/dev/null 2>&1 || true
+  mkdir -p "$r/server-home" "$r/desktop-home" "$r/keys" "$lap"
+  cp "$state/client/home/.ssh/id_ed25519.pub" "$r/keys/"
+  bare_start_script "$r"
+  local m n p
+  for m in server:2223 desktop:2224; do
+    n="${m%%:*}"; p="${m##*:}"
+    docker run -d --name "flock-fleet-bare-$n" --label flock.fleet=sandbox --network host --pid host --init -v "$r/keys:/keys:ro" -v "$r:/r:ro" \
+      -v "$state/shared:/shared" -v /var/run/docker.sock:/var/run/docker.sock -v "$r/$n-home:$r/$n-home" \
+      -e "TARGET_HOME=$r/$n-home" -e "SSHD_PORT=$p" --entrypoint bash flock-bare-node /r/start.sh >/dev/null
+  done
+  sleep 2
+  docker exec flock-fleet-client bash -c 'for p in 2223 2224; do ssh-keyscan -p $p 127.0.0.1 2>/dev/null; done >> "$HOME/.ssh/known_hosts"'
+  local lapx=(docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" flock-fleet-client env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME)
+  local t0 start=$SECONDS v="0.1.0-dev.$(date +%Y%m%d%H%M%S)" w="$state/client/work/sample"
+  say "1. install (install.sh's pack and tool update; install.sh itself is rehearsed with a fresh HOME)"
+  dotnet pack "$repo/src/Flock" -c Release -p:Version="$v" -o "$state/client/nupkg" -v quiet -nologo >/dev/null
+  "${lapx[@]}" dotnet tool update --global --add-source "$state/client/nupkg" --version "$v" --allow-downgrade Flock.Cli 2>&1 | tail -n 1 | tee -a "$log"
+  t0=$SECONDS; say "2. flock fleet init --store-ssh server"
+  "${lapx[@]}" flock fleet init --store-ssh ssh://dev@127.0.0.1:2223 --store-port 6392 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+  t0=$SECONDS; say "3. add-machine desktop --repo (no ICU yet: stops and prints the root step as one ssh line)"
+  "${lapx[@]}" flock fleet add-machine desktop --ssh ssh://dev@127.0.0.1:2224 --slots 2 --transient --repo "$w" \
+    --silo-port 11152 --gateway-port 30052 --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s; the root line, run as root on both machines (the sandbox has no sudo)"
+  for n in server desktop; do docker exec "flock-fleet-bare-$n" bash -c 'apt-get update -qq && apt-get install -y -qq libicu-dev >/dev/null 2>&1'; done
+  for m in desktop:2224:11152:30052:--transient server:2223:11151:30051:; do
+    IFS=: read -r n p silo gw extra <<< "$m"
+    t0=$SECONDS; say "4. add-machine $n --repo"
+    "${lapx[@]}" flock fleet add-machine "$n" --ssh "ssh://dev@127.0.0.1:$p" --slots 2 $extra --repo "$w" \
+      --silo-port "$silo" --gateway-port "$gw" --redis 127.0.0.1:6392 2>&1 | tee -a "$log" || true
+    say "took $((SECONDS - t0)) s"
+  done
+  for x in sample aspire-env; do
+    [ -d "$state/client/work/$x/.git" ] || continue
+    rm -f "$state/shared/planted-failure"
+    t0=$SECONDS; say "5. flock test in $x (no flags, no plan)"
+    docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/$x" flock-fleet-client \
+      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test 2>&1 | grep -E "mode|plan:|joins|environment|PASSED|FAILED|next:" | tee -a "$log" || true
+    say "took $((SECONDS - t0)) s"
+  done
+  say "first run from nothing to the last result: $((SECONDS - start)) s"
+}
+
+scenario_update() {
+  begin update
+  # After `bare`: a new flock build on the laptop. `flock test` (no flags) finds both agents on the old build, updates
+  # them (add-machine again, from machines.json) and runs; the next run has nothing to update; `flock fleet update`
+  # then finds both up to date.
+  local lap="$state/client/bare-laptop" repo t0
+  repo="$(cd "$here/../.." && pwd)"
+  [ -f "$lap/.config/flock/machines.json" ] || { say "no machines.json in the bare laptop: run scenarios.sh bare first"; return 1; }
+  local lapx=(docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" flock-fleet-client env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME)
+  local v="0.1.0-dev.$(date +%Y%m%d%H%M%S)"
+  say "1. a new flock build on the laptop ($v)"
+  dotnet pack "$repo/src/Flock" -c Release -p:Version="$v" -o "$state/client/nupkg" -v quiet -nologo >/dev/null
+  "${lapx[@]}" dotnet tool update --global --add-source "$state/client/nupkg" --version "$v" --allow-downgrade Flock.Cli 2>&1 | tail -n 1 | tee -a "$log"
+  local i
+  for i in 2 3; do
+    rm -f "$state/shared/planted-failure"
+    t0=$SECONDS; say "$i. flock test in the sample (no flags)"
+    docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$state/client/work/sample" flock-fleet-client \
+      env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test 2>&1 | grep -E "mode|updat|plan:|PASSED|FAILED" | tee -a "$log" || true
+    say "took $((SECONDS - t0)) s"
+  done
+  t0=$SECONDS; say "4. flock fleet update"
+  "${lapx[@]}" flock fleet update 2>&1 | tail -n 3 | tee -a "$log" || true
+  say "took $((SECONDS - t0)) s"
+}
+
 scenario_security() {
   begin security
   ensure redis client agent-1 agent-2
@@ -517,7 +601,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare auto)
+all=(normal ssh-compare join kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do
