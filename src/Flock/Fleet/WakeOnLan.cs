@@ -49,8 +49,10 @@ public static class WakeOnLan
     }
 
     /// <summary>Sends the packet for <paramref name="mac"/> to each target (and 255.255.255.255), three times each.</summary>
-    public static async Task SendAsync(string mac, IEnumerable<string?> targets, int port, CancellationToken ct)
+    /// <summary>Sends the magic packet three times to each target and 255.255.255.255; returns how many sends worked.</summary>
+    public static async Task<int> SendAsync(string mac, IEnumerable<string?> targets, int port, CancellationToken ct)
     {
+        var sent = 0;
         var bytes = ParseMac(mac) ?? throw new ArgumentException($"not a MAC address: {mac}", nameof(mac));
         var packet = Packet(bytes);
         using var udp = new UdpClient { EnableBroadcast = true };
@@ -61,11 +63,12 @@ public static class WakeOnLan
             {
                 if (!IPAddress.TryParse(a, out var ip))
                     continue; // a hand-edited machines.json; 255.255.255.255 still goes
-                try { await udp.SendAsync(packet, new IPEndPoint(ip, port), ct); }
+                try { await udp.SendAsync(packet, new IPEndPoint(ip, port), ct); sent++; }
                 catch (SocketException) { /* an address this machine cannot send to; the others may do */ }
             }
             await Task.Delay(100, ct);
         }
+        return sent;
     }
 
     /// <summary>

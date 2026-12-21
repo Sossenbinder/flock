@@ -7,7 +7,7 @@ import {
   $, esc, narrow, plural, fmtDur, fmtClock, fmtTime, fmtHm, fmtAgo, fmtBytes, getJson, postJson, copyBox, toast,
   sparkline, tickValues, projectName, pct,
 } from "./util.js";
-import { codeHtml, nugetHtml, browsersHtml, trafficHtml, rateHtml, fmtRate } from "./net.js";
+import { codeHtml, nugetHtml, browsersHtml, trafficHtml, rateHtml, fmtRate, freshRates } from "./net.js";
 
 // ------------------------------------------------------------------ model
 
@@ -323,6 +323,7 @@ export function select(id, { push = true, keepFollow = false } = {}) {
   if (id === S.selected && S.model) { hooks.render(); return; }
   S.selected = id;
   S.failures = null;
+  S.rates = null;
   closeDrawer();
   S.source?.close();
   S.model = newModel(id);
@@ -447,6 +448,7 @@ export function renderRunPage() {
   maybeLoadFailures(m);
   document.title = `${live ? "▶ " : st === "failed" ? "✗ " : ""}${m.info.repoName} ${m.info.commit.slice(0, 7)} · flock`;
 
+  for (const h of m.hosts.values()) h.live = live && m.info.mode === "fleet";
   setHtml($("run-head"), renderHead(m, st, live, elapsed, t, fc));
   setHtml($("run-failures"), renderFailures(m, live));
   const span = Math.max(elapsed, fc ? (fc.end - m.start) / 1000 : 0, 10);
@@ -563,8 +565,8 @@ function renderNetwork(m, live) {
   const hosts = [...m.hosts.values()].filter((h) => h.transfer || h.nuget || h.browsers || h.traffic);
   if (!hosts.length) return "";
   const rate = (h) => {
-    const rates = S.rates?.[h.name];
-    if (!live || !rates?.length) return "";
+    const rates = freshRates(S.rates?.[h.name]);
+    if (!live || !rates.length) return "";
     const series = rates.slice(-24).map((r) => r.sent + r.received);
     return `${rateHtml(rates)}${sparkline(series, { w: 110, h: 16, max: Math.max(1, ...series), cls: "net" })}`;
   };
@@ -575,14 +577,14 @@ function renderNetwork(m, live) {
     + sum((h) => h.nuget?.peerBytes) + sum((h) => (h.browsers || []).reduce((a, x) => a + x.bytes, 0));
   const row = (h) => `<tr>
       <td class="machine">${esc(h.name)}</td>
-      <td data-label="Code">${h.transfer ? codeHtml(h.transfer) : `<span class="faint">–</span>`}</td>
-      <td data-label="Ready">${h.nuget?.contentSeconds != null ? `${esc(fmtDur(h.nuget.contentSeconds) || "0s")}<span class="faint"> · ${h.nuget.filesWritten ?? 0} files written</span>` : `<span class="faint">–</span>`}</td>
-      <td data-label="NuGet">${h.nuget ? nugetHtml(h.nuget) : `<span class="faint">–</span>`}</td>
-      <td data-label="Browsers">${h.browsers?.length ? browsersHtml(h.browsers) : `<span class="faint">–</span>`}</td>
-      <td data-label="Traffic">${h.traffic ? trafficHtml(h.traffic) : rate(h) || `<span class="faint">${live ? "…" : "–"}</span>`}</td>
+      <td data-label="Code"><span>${h.transfer ? codeHtml(h.transfer) : `<span class="faint">–</span>`}</span></td>
+      <td data-label="Ready"><span>${h.nuget?.contentSeconds != null ? `${esc(fmtDur(h.nuget.contentSeconds) || "0s")}<span class="faint"> · ${h.nuget.filesWritten ?? 0} files written</span>` : `<span class="faint">–</span>`}</span></td>
+      <td data-label="NuGet"><span>${h.nuget ? nugetHtml(h.nuget) : `<span class="faint">–</span>`}</span></td>
+      <td data-label="Browsers"><span>${h.browsers?.length ? browsersHtml(h.browsers) : `<span class="faint">–</span>`}</span></td>
+      <td data-label="Traffic"><span>${h.traffic ? trafficHtml(h.traffic) : rate(h) || `<span class="faint">${live ? "…" : "–"}</span>`}</span></td>
     </tr>`;
   return `<div class="section-title">Network <span class="count">${esc(fmtBytes(fromClient))} from here · ${esc(fmtBytes(fromPeers))} between machines</span>
-      <span class="right faint">⇄ from a peer · ↓ from here or the feeds</span></div>
+      <span class="right faint hide-narrow">⇄ from a peer · ↓ from here or the feeds</span></div>
     <section class="card table-wrap"><table class="net">
       <thead><tr><th>Machine</th><th>Code</th><th title="until its code was complete">Ready after</th><th>NuGet</th><th>Browsers</th><th>${live ? "Traffic now" : "Cluster traffic"}</th></tr></thead>
       <tbody>${hosts.map(row).join("")}</tbody></table></section>`;
@@ -648,7 +650,8 @@ function hostDetail(h) {
       mc ? `CPU ${pct(mc.load)}` : null,
       mc ? `${(mc.free / 1024).toFixed(1)} GB free` : null,
       h.transfer?.bytes === 0 ? "code up to date" : h.transfer ? `code ${h.transfer.bytes != null ? fmtBytes(h.transfer.bytes) : ""}${h.transfer.peerBytes ? ` (${fmtBytes(h.transfer.peerBytes)} from peers)` : ""}${h.transfer.seconds != null ? ` in ${h.transfer.seconds}s` : ""}` : null,
-      S.rates?.[h.name]?.length && !h.traffic ? (() => { const r = S.rates[h.name].at(-1); return `↑ ${fmtRate(r.sent)} ↓ ${fmtRate(r.received)}`; })() : null,
+      h.live && !h.traffic && freshRates(S.rates?.[h.name]).length
+        ? (() => { const r = S.rates[h.name].at(-1); return `↑ ${fmtRate(r.sent)} ↓ ${fmtRate(r.received)}`; })() : null,
       h.coordinator ? "coordinator" : null,
     ].filter(Boolean).join(" · ");
   }

@@ -53,9 +53,15 @@ export function trafficHtml(t) {
   return `↑ ${esc(fmtBytes(t.sent))} · ↓ ${esc(fmtBytes(t.received))}${t.messages ? ` <span class="faint">(${t.messages} messages)</span>` : ""}`;
 }
 
-/** The newest rate, as "↑ 12 kB/s ↓ 4.1 MB/s". */
+/** Rates newer than 20 s: an older one is no "now" (the machine stopped answering, or nobody sampled). */
+export function freshRates(rates) {
+  const last = rates?.[rates.length - 1];
+  return last && Date.now() - Date.parse(last.at) < 20_000 ? rates : [];
+}
+
+/** The newest rate, as "↑ 12 kB/s ↓ 4.1 MB/s"; nothing when it is stale. */
 export function rateHtml(rates) {
-  const r = rates?.[rates.length - 1];
+  const r = freshRates(rates).at(-1);
   return r ? `<span class="rate">↑ ${esc(fmtRate(r.sent))} <span class="faint">·</span> ↓ ${esc(fmtRate(r.received))}</span>` : "";
 }
 

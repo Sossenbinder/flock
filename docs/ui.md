@@ -48,6 +48,8 @@ Three tabs (a bottom tab bar on a phone), and a theme switch (auto, dark, light;
   and what moved between machines.
 - **Flaky:** the tests that failed, then passed on retry.
 
+![A run's network table: agent-c copied its code and 117.9 MiB of NuGet packages from agent-a](ui/run-network-dark.png)
+
 <img src="ui/run-failed-phone-light.png" alt="A failed run on a phone" width="300">
 
 ### Fleet: `/fleet`
@@ -68,6 +70,8 @@ A machine whose agent stopped can drop out of the fleet's machine list (the flee
 to another silo); the page keeps showing machines it saw before as offline, marked as such.
 
 ![Fleet](ui/fleet-light.png)
+
+![Fleet networking: live cluster traffic, code and NuGet by source, Wake-on-LAN, a machine only machines.json knows](ui/fleet-network-light.png)
 
 ### History: `/history`
 
@@ -189,6 +193,21 @@ agent reviewed the code diff; all eleven findings were fixed:
 | `flock fleet doctor` printed nothing until all machines were checked | header and store line print first again |
 | sandbox agents got an empty NuGet cache (`HOME` changed before `$HOME` was read) | resolved first |
 | the copied start command did not quote the repository path | quoted |
+
+### Round 12 (networking)
+
+A Fable agent reviewed the networking diff; no high findings, all eight fixed:
+
+| Finding | Fix |
+| --- | --- |
+| Doctor results vanished for machines only machines.json knows | their cards show the checks |
+| A broken machines.json (a name twice, an unreadable file) made the fleet view say "lost the fleet" and reconnect on every poll | machines.json is read apart from the fleet and never fails it; the first entry of a name counts (test) |
+| No Wake button when the fleet cannot be reached (the store's machine asleep) | machines.json's machines are listed with every answer, also without the fleet (test) |
+| A stale rate showed as current; the first reading after an idle page averaged the whole gap | the page drops rates older than 20 s; readings more than 30 s apart give no rate (test) |
+| Live rates of one run showed on other runs | cleared on run change, shown only while a fleet run is live |
+| A suspended but still "online" machine added 3 s to every fleet read | a machine that did not answer is not asked again for 30 s |
+| Browser copies: the fleet card kept the last event, the run page all of them | both show all of the run's copies (test) |
+| Wake said "sent" when no packet went out | `WakeOnLan.SendAsync` returns how many sends worked; none is an error |
 
 ## Working on it
 

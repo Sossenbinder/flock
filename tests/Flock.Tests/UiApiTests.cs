@@ -301,6 +301,8 @@ public sealed class UiApiTests : IAsyncLifetime
         log.Append(new RunEvent { Type = EventTypes.PrepareStats, Host = "m1", ContentSeconds = 2.5, NugetBytes = 300, NugetPeerBytes = 9000, NugetPeer = "m2", NugetPeerSeconds = 0.75 });
         log.Append(new RunEvent { Type = EventTypes.ToolsInstalled, Host = "m1", Reason = "installed without root: chromium",
             Sources = [new TransferSource("m2", 120_000, 3.5, "~/.cache/ms-playwright/chromium-1200")] });
+        log.Append(new RunEvent { Type = EventTypes.ToolsInstalled, Host = "m1", Reason = "installed without root: firefox",
+            Sources = [new TransferSource("m3", 80_000, 2, "~/.cache/ms-playwright/firefox-1500")] });
         log.Append(new RunEvent { Type = EventTypes.NetworkStats, Host = "m1", SentBytes = 700, ReceivedBytes = 14_000, Messages = 42 });
         log.Finish(RunStates.Passed);
         log.Dispose();
@@ -317,7 +319,8 @@ public sealed class UiApiTests : IAsyncLifetime
         Assert.Equal(9000, m1.GetProperty("lastNuget").GetProperty("peerBytes").GetInt64());
         Assert.Equal("m2", m1.GetProperty("lastNuget").GetProperty("peer").GetString());
         Assert.Equal(300, m1.GetProperty("lastNuget").GetProperty("downloaded").GetInt64());
-        Assert.Equal("m2", m1.GetProperty("lastBrowsers").GetProperty("sources")[0].GetProperty("from").GetString());
+        // Both browser copies of the run, as the run page shows them.
+        Assert.Equal(["m2", "m3"], m1.GetProperty("lastBrowsers").GetProperty("sources").EnumerateArray().Select(x => x.GetProperty("from").GetString()));
         Assert.Equal(14_000, m1.GetProperty("lastTraffic").GetProperty("received").GetInt64());
         Assert.Equal("192.168.1.255", m1.GetProperty("wake").GetProperty("broadcast").GetString());
         var desktop = machines[1].GetProperty("machine");
@@ -346,6 +349,49 @@ public sealed class UiApiTests : IAsyncLifetime
         samples.Record(With(100, 100, t0.AddSeconds(8)), t0.AddSeconds(8));
         samples.Record(With(300, 500, t0.AddSeconds(10)), t0.AddSeconds(10));
         Assert.Equal([10_000d, 200d], samples.RatesOf("m").Select(r => r.Received));
+    }
+
+    [Fact]
+    public void Readings_far_apart_give_no_rate()
+    {
+        var samples = new FleetSamples();
+        var t0 = DateTimeOffset.UtcNow;
+        FleetSnapshot With(long bytes, DateTimeOffset at) =>
+            new("c", "s", null, [Row("m", 0.1, at) with { Traffic = new Fleet.Traffic(bytes, bytes, 0, 0) }], []);
+        samples.Record(With(0, t0), t0);
+        samples.Record(With(600_000, t0.AddMinutes(10)), t0.AddMinutes(10)); // nobody looked for 10 minutes
+        Assert.Empty(samples.RatesOf("m"));
+        samples.Record(With(610_000, t0.AddMinutes(10).AddSeconds(5)), t0.AddMinutes(10).AddSeconds(5));
+        Assert.Equal(2_000, Assert.Single(samples.RatesOf("m")).Sent);
+    }
+
+    [Fact]
+    public void A_machine_named_twice_in_machines_json_does_not_break_the_fleet_view()
+    {
+        var snapshot = OrleansFleetSource.WithRegistry(new FleetSnapshot("c", "s", null, [], []),
+            [new Fleet.RegisteredMachine("desktop", "a", Mac: "02:00:00:00:00:01"), new Fleet.RegisteredMachine("desktop", "b", Mac: "02:00:00:00:00:02")],
+            wakeOnRun: false);
+        Assert.Equal("desktop", Assert.Single(snapshot.Machines).Name);
+        Assert.Equal("02:00:00:00:00:01", snapshot.Wake!["desktop"].Mac);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Without_the_fleet_the_machines_json_machines_are_still_there_to_wake()
+    {
+        // A store nobody answers at: the machine that holds it may be the one asleep.
+        Fleet.FleetCerts.CreateCa(_repo.Combine("ca"), "home");
+        Fleet.FleetCerts.Issue(_repo.Combine("ca"), _repo.Combine("tls"), "laptop", ["127.0.0.1"]);
+        var fleetFile = _repo.Combine("fleet.json");
+        File.WriteAllText(fleetFile, $$"""{ "clusterId": "home", "redis": "127.0.0.1:1", "tlsDir": "{{_repo.Combine("tls")}}", "name": "laptop" }""");
+        Fleet.MachineRegistry.Upsert(fleetFile, new Fleet.RegisteredMachine("server", "dev@server", Mac: "02:00:00:00:00:05", Broadcast: "192.0.2.255"));
+        await using var source = new OrleansFleetSource(fleetFile);
+
+        var snapshot = await source.ReadAsync(Ct);
+        Assert.NotNull(snapshot.Problem);
+        var server = Assert.Single(snapshot.Machines);
+        Assert.True(server.Registered);
+        Assert.Equal("02:00:00:00:00:05", snapshot.Wake!["server"].Mac);
+        Assert.Contains("not in machines.json", await source.WakeAsync("nope", Ct));
     }
 
     [Fact]

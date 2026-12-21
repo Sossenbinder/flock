@@ -3,7 +3,7 @@
 
 import { S } from "./state.js";
 import { $, esc, plural, fmtDur, fmtAgo, fmtBytes, fmtTime, getJson, postJson, copyBox, toast, sparkline, pct } from "./util.js";
-import { codeHtml, nugetHtml, browsersHtml, trafficHtml, rateHtml, wakeHtml } from "./net.js";
+import { codeHtml, nugetHtml, browsersHtml, trafficHtml, rateHtml, wakeHtml, freshRates } from "./net.js";
 
 let loading = false;
 
@@ -67,7 +67,8 @@ export function renderFleet() {
 }
 
 /** A machine only machines.json knows (off since before the fleet's list started): its name, and a way to wake it. */
-function registeredCard({ machine: m, wake }, f) {
+function registeredCard({ machine: m, wake }, f, doctor) {
+  const machineDoctor = doctor?.machines?.find((x) => x.name === m.name);
   return `<article class="card machine offline" data-machine="${esc(m.name)}">
       <div class="head">
         <span class="dot offline"></span><h3>${esc(m.name)}</h3>
@@ -76,6 +77,7 @@ function registeredCard({ machine: m, wake }, f) {
       </div>
       <p class="faint" style="margin:0;font-size:13px">In machines.json, not seen by the fleet since its machine list started: off, or its agent is not running.</p>
       <dl class="kv">${wake ? `<dt>Wake-on-LAN</dt><dd>${wakeHtml(wake, f.wakeOnRun)}</dd>` : `<dt>Wake-on-LAN</dt><dd class="faint">no MAC address recorded (flock fleet add-machine records it)</dd>`}</dl>
+      ${machineDoctor ? renderChecks(machineDoctor) : ""}
     </article>`;
 }
 
@@ -85,7 +87,7 @@ function wakeButton(m, wake) {
 }
 
 function machineCard(x, f, doctor) {
-  if (x.machine.registered) return registeredCard(x, f);
+  if (x.machine.registered) return registeredCard(x, f, doctor);
   const { machine: m, shards, coordinates, samples, lastTransfer, lastNuget, lastBrowsers, lastTraffic, rates, wake } = x;
   const used = m.memoryTotalMb ? 1 - m.memoryAvailableMb / m.memoryTotalMb : 0;
   const state = m.state === "online" && m.draining ? "draining" : m.state;
@@ -110,7 +112,7 @@ function machineCard(x, f, doctor) {
   const proto = m.protocol && m.protocol !== S.config.protocol ? ` <span class="flag bad">protocol ${m.protocol}, this flock speaks ${S.config.protocol}</span>` : m.protocol ? ` · protocol ${m.protocol}` : "";
   const traffic = (rates || []).map((r) => r.sent + r.received);
   const peak = Math.max(1, ...traffic);
-  const live = m.state !== "offline" && rates?.length
+  const live = m.state !== "offline" && freshRates(rates).length
     ? `<div class="meter-box net"><div class="label"><span>Cluster traffic</span><b>${rateHtml(rates)}</b></div>${sparkline(traffic, { w: 320, h: 26, max: peak, cls: "net" })}</div>` : "";
   const lastRun = (info) => (info ? ` <span class="faint" title="${esc(info.runId)}">· ${esc(fmtAgo(info.at))}</span>` : "");
   const network = [

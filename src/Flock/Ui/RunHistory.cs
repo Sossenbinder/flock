@@ -97,7 +97,9 @@ public sealed record RunDigest(
                     traffic[e.Host] = new TrafficInfo(meta.RunId, e.SentBytes ?? 0, e.ReceivedBytes ?? 0, e.Messages, e.Ts);
                     break;
                 case EventTypes.ToolsInstalled when e.Host is not null && e.Sources is { Count: > 0 } copied:
-                    browsers[e.Host] = new BrowsersInfo(meta.RunId, copied, e.Ts);
+                    // A machine that joins again and copies more: all of the run's copies (as the run page shows them).
+                    browsers[e.Host] = new BrowsersInfo(meta.RunId,
+                        [.. browsers.TryGetValue(e.Host, out var before) ? before.Sources : [], .. copied], e.Ts);
                     break;
             }
         }
