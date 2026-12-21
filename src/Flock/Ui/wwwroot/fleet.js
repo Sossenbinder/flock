@@ -88,7 +88,7 @@ function machineCard({ machine: m, shards, coordinates, samples, lastTransfer },
     : `<span class="faint">current</span>`;
   const proto = m.protocol && m.protocol !== S.config.protocol ? ` <span class="flag bad">protocol ${m.protocol}, this flock speaks ${S.config.protocol}</span>` : m.protocol ? ` · protocol ${m.protocol}` : "";
   const transfer = lastTransfer
-    ? `${lastTransfer.bytes != null ? fmtBytes(lastTransfer.bytes) : "code"}${lastTransfer.seconds != null ? ` in ${lastTransfer.seconds}s` : ""}${lastTransfer.bytes && lastTransfer.seconds ? ` (${fmtBytes(lastTransfer.bytes / Math.max(0.01, lastTransfer.seconds))}/s)` : ""} · ${fmtAgo(lastTransfer.at)}`
+    ? `${lastTransfer.bytes != null ? fmtBytes(lastTransfer.bytes) : "code"}${lastTransfer.peerBytes ? ` (${fmtBytes(lastTransfer.peerBytes)} from peers)` : ""}${lastTransfer.seconds != null ? ` in ${lastTransfer.seconds}s` : ""}${lastTransfer.bytes && lastTransfer.seconds ? ` (${fmtBytes(lastTransfer.bytes / Math.max(0.01, lastTransfer.seconds))}/s)` : ""} · ${fmtAgo(lastTransfer.at)}`
     : null;
   const machineDoctor = doctor?.machines?.find((x) => x.name === m.name);
   const drainBtn = S.config.actions && m.state !== "offline"

@@ -50,7 +50,7 @@ export function apply(m, e) {
       break;
     }
     case "codeTransferred":
-      host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds };
+      host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds, peerBytes: e.peerBytes };
       break;
     case "coordinatorActivated":
       for (const h of m.hosts.values()) h.coordinator = false;
@@ -586,7 +586,7 @@ function hostDetail(h) {
       plural(h.slots, "slot"),
       mc ? `CPU ${pct(mc.load)}` : null,
       mc ? `${(mc.free / 1024).toFixed(1)} GB free` : null,
-      h.transfer ? `code ${h.transfer.bytes != null ? fmtBytes(h.transfer.bytes) : ""}${h.transfer.seconds != null ? ` in ${h.transfer.seconds}s` : ""}` : null,
+      h.transfer ? `code ${h.transfer.bytes != null ? fmtBytes(h.transfer.bytes) : ""}${h.transfer.peerBytes ? ` (${fmtBytes(h.transfer.peerBytes)} from peers)` : ""}${h.transfer.seconds != null ? ` in ${h.transfer.seconds}s` : ""}` : null,
       h.coordinator ? "coordinator" : null,
     ].filter(Boolean).join(" · ");
   }

@@ -56,7 +56,7 @@ public sealed class UiApiTests : IAsyncLifetime
             ResultsDir = results, Hosts = [],
             Shards = [new RunShardInfo("a", "Sample.Tests/Sample.Tests.csproj", 10), new RunShardInfo("b", "Sample.Tests/Sample.Tests.csproj", 5)],
         });
-        log.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = "m1", Bytes = 2048, DurationSeconds = 0.5 });
+        log.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = "m1", Bytes = 2048, DurationSeconds = 0.5, PeerBytes = 1024 });
         log.Append(new RunEvent { Type = EventTypes.ShardStarted, Shard = "a", Attempt = 1, Host = "m1", Slot = 0 });
         log.Append(new RunEvent { Type = EventTypes.ShardStarted, Shard = "b", Attempt = 1, Host = "m2", Slot = 0 });
         log.Append(new RunEvent { Type = EventTypes.ShardFinished, Shard = "a", Attempt = 1, Host = "m1", Outcome = "passed", Passed = 3, Failed = 0, Flaky = ["Sample.Tests.PaymentsTests.Planted"] });
@@ -256,6 +256,8 @@ public sealed class UiApiTests : IAsyncLifetime
         Assert.True(m1.GetProperty("machine").GetProperty("draining").GetBoolean());
         Assert.Equal([0.5, 0.75], m1.GetProperty("samples").EnumerateArray().Select(s => s.GetProperty("cpu").GetDouble()));
         Assert.Equal(2048, m1.GetProperty("lastTransfer").GetProperty("bytes").GetInt64());
+        // Of it, what the machine copied from other machines (fleet protocol 5).
+        Assert.Equal(1024, m1.GetProperty("lastTransfer").GetProperty("peerBytes").GetInt64());
         var m2 = machines[1].GetProperty("machine");
         Assert.Equal("offline", m2.GetProperty("state").GetString());
         Assert.True(m2.GetProperty("gone").GetBoolean());

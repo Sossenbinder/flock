@@ -4,7 +4,8 @@ using System.Text.Json;
 namespace Flock;
 
 /// <summary>A code transfer to one machine in one run (<c>codeTransferred</c>).</summary>
-public sealed record TransferInfo(string RunId, string Host, long? Bytes, double? Seconds, DateTimeOffset At);
+/// <param name="PeerBytes">Of <paramref name="Bytes"/>, what the machine copied from other machines (fleet protocol 5).</param>
+public sealed record TransferInfo(string RunId, string Host, long? Bytes, double? Seconds, DateTimeOffset At, long? PeerBytes = null);
 
 /// <summary>
 /// One run of the history in <c>flock ui</c>: what its meta.json and events.jsonl say, read once per change of the
@@ -63,7 +64,7 @@ public sealed record RunDigest(
                     retries++;
                     break;
                 case EventTypes.CodeTransferred when e.Host is not null:
-                    transfers.Add(new TransferInfo(meta.RunId, e.Host, e.Bytes, e.DurationSeconds, e.Ts));
+                    transfers.Add(new TransferInfo(meta.RunId, e.Host, e.Bytes, e.DurationSeconds, e.Ts, e.PeerBytes));
                     break;
             }
         }

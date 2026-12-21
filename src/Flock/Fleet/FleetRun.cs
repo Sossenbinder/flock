@@ -68,7 +68,12 @@ public static class FleetRun
                     lock (reports)
                         reports.Add(r);
                     log($"[{machine}] code: {DescribeSync(r)}");
-                    events.Append(new RunEvent { Type = EventTypes.CodeTransferred, Host = machine, Bytes = r.FromClient, DurationSeconds = Math.Round(r.Took.TotalSeconds, 2) });
+                    var fromPeers = r.FromPeers.Values.Sum();
+                    events.Append(new RunEvent
+                    {
+                        Type = EventTypes.CodeTransferred, Host = machine, Bytes = r.FromClient + fromPeers, PeerBytes = fromPeers,
+                        DurationSeconds = Math.Round(r.Took.TotalSeconds, 2),
+                    });
                     return;
                 }
                 catch (OperationCanceledException) when (syncCt.IsCancellationRequested) { return; }
@@ -381,7 +386,8 @@ public static class FleetRun
                     log($"[{raw.Host}] {raw.Reason}");
                 else if (raw.Type == EventTypes.PrepareStats)
                     log($"[{raw.Host}] prepared: code complete after {raw.ContentSeconds:0.0} s, worktree {raw.FilesWritten} file(s) " +
-                        $"({FormatBytes(raw.Bytes ?? 0)}) in {raw.WorktreeSeconds:0.0} s, NuGet downloaded {FormatBytes(raw.NugetBytes ?? 0)}");
+                        $"({FormatBytes(raw.Bytes ?? 0)}) in {raw.WorktreeSeconds:0.0} s, NuGet downloaded {FormatBytes(raw.NugetBytes ?? 0)}" +
+                        (raw.NugetPeer is { } peer ? $", {FormatBytes(raw.NugetPeerBytes ?? 0)} from {peer} in {raw.NugetPeerSeconds:0.0} s" : ""));
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
                     log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
                 else if (raw.Type is EventTypes.BuildFinished)

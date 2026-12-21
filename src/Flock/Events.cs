@@ -124,6 +124,11 @@ public sealed record RunEvent
     public double? WorktreeSeconds { get; init; }
     public int? FilesWritten { get; init; }
     public long? NugetBytes { get; init; }
+    public long? NugetPeerBytes { get; init; }
+    /// <summary>codeTransferred (fleet): of <see cref="Bytes"/>, what the machine copied from other machines rather than from the client.</summary>
+    public long? PeerBytes { get; init; }
+    public double? NugetPeerSeconds { get; init; }
+    public string? NugetPeer { get; init; }
     public long? SentBytes { get; init; }
     public long? ReceivedBytes { get; init; }
     public long? Messages { get; init; }
