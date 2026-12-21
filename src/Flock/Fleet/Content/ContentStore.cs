@@ -11,10 +11,13 @@ namespace Flock.Fleet;
 [GenerateSerializer, Immutable]
 public sealed record ContentChunk(string Id, long Offset, long Total, byte[] Data, bool Brotli)
 {
-    /// <summary>Wraps raw bytes, compressing them when that saves at least an eighth.</summary>
+    /// <summary>
+    /// Wraps raw bytes, compressing them when that saves at least an eighth. Whether to try is decided on the first
+    /// 8 KiB: already-compressed content (a .nupkg is a zip, so are images and models) skips Brotli entirely.
+    /// </summary>
     public static ContentChunk Pack(string id, long offset, long total, ReadOnlySpan<byte> raw)
     {
-        if (raw.Length >= 512)
+        if (raw.Length >= 512 && Compressible(raw[..Math.Min(raw.Length, 8192)]))
         {
             var packed = new byte[BrotliEncoder.GetMaxCompressedLength(raw.Length)];
             // Quality 1: a few hundred MB/s; already-compressed content (.so, .mp4, .onnx) is sent as it is.
@@ -24,15 +27,29 @@ public sealed record ContentChunk(string Id, long Offset, long Total, byte[] Dat
         return new ContentChunk(id, offset, total, raw.ToArray(), false);
     }
 
+    private static bool Compressible(ReadOnlySpan<byte> sample)
+    {
+        var packed = new byte[BrotliEncoder.GetMaxCompressedLength(sample.Length)];
+        return BrotliEncoder.TryCompress(sample, packed, out var written, quality: 1, window: 22) && written < sample.Length - sample.Length / 8;
+    }
+
+    /// <summary>The most raw bytes one chunk may hold: a peer cannot make a store inflate more than this.</summary>
+    public const int MaxRawBytes = 4 << 20;
+
     public byte[] Unpack()
     {
         if (!Brotli)
-            return Data;
+            return Data.Length <= MaxRawBytes ? Data : throw new InvalidDataException($"a chunk of {Id} holds more than {MaxRawBytes} bytes");
         using var input = new MemoryStream(Data);
         using var brotli = new BrotliStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream();
-        brotli.CopyTo(output);
-        return output.ToArray();
+        var buffer = new byte[MaxRawBytes + 1];
+        var n = 0;
+        int read;
+        while (n < buffer.Length && (read = brotli.Read(buffer, n, buffer.Length - n)) > 0)
+            n += read;
+        if (n > MaxRawBytes)
+            throw new InvalidDataException($"a chunk of {Id} unpacks to more than {MaxRawBytes} bytes");
+        return buffer[..n];
     }
 }
 
@@ -56,6 +73,9 @@ public sealed class ContentStore
     public const int MaxReadBytes = 1 << 20;
 
     private readonly ConcurrentDictionary<string, object> _writing = new(StringComparer.Ordinal);
+    // When each blob was last asked for or added. Kept here, not as the file's timestamp: a blob may be a hard link to an
+    // installed package's file, whose timestamp a build reads.
+    private readonly ConcurrentDictionary<string, DateTime> _used = new(StringComparer.Ordinal);
     private long _lastWriteTicks = DateTimeOffset.UtcNow.UtcTicks;
     private long _received;
 
@@ -82,7 +102,7 @@ public sealed class ContentStore
     public bool Has(string id) => ContentId.IsValid(id) && File.Exists(PathOf(id));
 
     /// <summary>
-    /// The ids of <paramref name="ids"/> the store lacks. The ones it has are touched, so a collection in the next day
+    /// The ids of <paramref name="ids"/> the store lacks. The ones it has count as used, so a collection in the next day
     /// does not take content a run is about to use.
     /// </summary>
     public string[] Missing(IEnumerable<string> ids)
@@ -93,12 +113,30 @@ public sealed class ContentStore
         {
             if (!ContentId.IsValid(id))
                 throw new ArgumentException($"bad content id '{id}'", nameof(ids));
-            var path = PathOf(id);
-            try { File.SetLastWriteTimeUtc(path, now); }
-            catch (FileNotFoundException) { missing.Add(id); }
-            catch (DirectoryNotFoundException) { missing.Add(id); }
+            if (File.Exists(PathOf(id)))
+                _used[id] = now;
+            else
+                missing.Add(id);
         }
         return missing.ToArray();
+    }
+
+    private readonly ConcurrentDictionary<string, byte> _copying = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Claims <paramref name="id"/> for one copy from a peer at a time (two runs on this machine may want the same blob):
+    /// false while another copy holds it. <see cref="Release"/> when done.
+    /// </summary>
+    public bool TryClaim(string id) => _copying.TryAdd(id, 0);
+
+    public void Release(string id) => _copying.TryRemove(id, out _);
+
+    /// <summary>Marks blobs as used now (a collection within the next day keeps them).</summary>
+    public void Use(IEnumerable<string> ids)
+    {
+        var now = DateTime.UtcNow;
+        foreach (var id in ids)
+            _used[id] = now;
     }
 
     /// <summary>
@@ -139,6 +177,17 @@ public sealed class ContentStore
         var tmp = Path.Combine(TmpDir, $"{chunk.Id}.{writer}");
         lock (_writing.GetOrAdd(tmp, _ => new object()))
         {
+            var result = AppendLocked(tmp, chunk);
+            // Done with this blob (in the store, or to be sent again): its lock entry goes, so the map does not grow.
+            if (result is not null)
+                _writing.TryRemove(tmp, out _);
+            return result;
+        }
+    }
+
+    private bool? AppendLocked(string tmp, ContentChunk chunk)
+    {
+        {
             var raw = chunk.Unpack();
             if (chunk.Offset + raw.Length > chunk.Total)
                 return Discard(tmp);
@@ -165,6 +214,7 @@ public sealed class ContentStore
     /// <summary>Moves a finished temporary file into the store if its content matches <paramref name="id"/>.</summary>
     private bool Commit(string tmp, string id)
     {
+        _used[id] = DateTime.UtcNow;
         if (ContentId.OfFile(tmp) != id)
             return false;
         var target = PathOf(id);
@@ -221,7 +271,55 @@ public sealed class ContentStore
         return id;
     }
 
+    /// <summary>
+    /// Adds a local file that never changes (an installed NuGet package's file) by hard link, so it takes no second copy
+    /// on disk; copies it where links are not possible (another file system). Returns its id.
+    /// </summary>
+    public string AddLinked(string path)
+    {
+        var id = ContentId.OfFile(path);
+        _used[id] = DateTime.UtcNow;
+        if (Has(id))
+            return id;
+        var target = PathOf(id);
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        if (OperatingSystem.IsWindows() || Link(path, target) != 0)
+        {
+            var tmp = Path.Combine(TmpDir, $"{Guid.NewGuid():N}.add");
+            File.Copy(path, tmp);
+            if (!Commit(tmp, id))
+                throw new IOException($"'{path}' changed while it was added to the store");
+        }
+        return id;
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int Link([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string existing,
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string target);
+
     public byte[] ReadAll(string id) => File.ReadAllBytes(PathOf(id));
+
+    /// <summary>
+    /// Puts blob <paramref name="id"/> at <paramref name="path"/> as a hard link (no second copy; for files that are never
+    /// written to, such as an installed package's), or as a copy where links are not possible.
+    /// </summary>
+    public void LinkOut(string id, string path)
+    {
+        if (OperatingSystem.IsWindows() || Link(PathOf(id), path) != 0)
+            File.Copy(PathOf(id), path);
+    }
+
+    /// <summary>Adds bytes (a manifest this machine made) and returns their id.</summary>
+    public string AddBytes(byte[] data)
+    {
+        var id = ContentId.Of(data);
+        if (Has(id))
+            return id;
+        var tmp = Path.Combine(TmpDir, $"{Guid.NewGuid():N}.add");
+        File.WriteAllBytes(tmp, data);
+        Commit(tmp, id);
+        return id;
+    }
 
     /// <summary>
     /// Deletes blobs that are neither in <paramref name="keep"/> nor used (written or asked for) within
@@ -234,7 +332,7 @@ public sealed class ContentStore
         foreach (var file in new DirectoryInfo(ObjectsDir).EnumerateFiles("*", SearchOption.AllDirectories))
         {
             var id = file.Directory!.Name + file.Name;
-            if (keep.Contains(id) || now - file.LastWriteTimeUtc < maxAge)
+            if (keep.Contains(id) || now - file.LastWriteTimeUtc < maxAge || (_used.TryGetValue(id, out var used) && now - used < maxAge))
                 continue;
             try
             {

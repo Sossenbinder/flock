@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join peers network kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join peers network peercache wake kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -96,7 +96,8 @@ scenario_network() {
   # Where a run's network time and bytes go, per machine: cold (empty content stores and worktrees; with
   # NETWORK_COLD_NUGET=1 also empty NuGet folders), warm (nothing changed) and daily (one line changed).
   # NETWORK_REPO=sample (default) or next (its .flock.json plan; start agents with FLEET_DOTNET, FLEET_AGENT_MEMORY and
-  # FLEET_PLAYWRIGHT as in docs/fleet.md); NETWORK_AGENTS (default "agent-1 agent-2 agent-3").
+  # FLEET_PLAYWRIGHT as in docs/fleet.md); NETWORK_AGENTS (default "agent-1 agent-2 agent-3"); NETWORK_PHASES (default
+  # "cold warm daily").
   local repo="${NETWORK_REPO:-sample}" agents="${NETWORK_AGENTS:-agent-1 agent-2 agent-3}" dir args=() n phase r0 t0 file
   case "$repo" in sample) dir=FlockSample; args=(--plan plan.json); file=Sample.Tests/AccountsTests.cs ;;
                   next) dir=NEXTtrial; file=src/tests/Cloud.Tests/AssemblyInfo.cs ;; *) say "unknown repo $repo"; return 1 ;; esac
@@ -104,7 +105,7 @@ scenario_network() {
   local work="$state/client/work/$repo"
   ensure redis client
   for n in agent-1 agent-2 agent-3; do case " $agents " in *" $n "*) ;; *) ensure_down "$n" ;; esac; done
-  for phase in cold warm daily; do
+  for phase in ${NETWORK_PHASES:-cold warm daily}; do
     if [ "$phase" = cold ]; then
       for n in $agents; do
         running "$n" && "$F" stop "$n" >/dev/null
@@ -123,6 +124,58 @@ scenario_network() {
   done
   git -C "$work" checkout -q -- "$file"
   for n in $agents; do rm -rf "$state/$n/nuget.old"; done
+}
+
+scenario_peercache() {
+  # NuGet packages and Playwright browsers from a peer. Run 1: agent-1 alone builds NEXT (it then offers its packages).
+  # Run 2: agent-2 joins with an empty NuGet folder and no Playwright browser (started without FLEET_PLAYWRIGHT): it
+  # copies the packages from agent-1 before restore, and the browser after its build, instead of downloading them.
+  # Start agent-1 with FLEET_DOTNET, FLEET_AGENT_MEMORY and FLEET_PLAYWRIGHT set (docs/fleet.md, NEXT).
+  begin peercache
+  local repo="${NETWORK_REPO:-next}" args=() t0
+  [ "$repo" = sample ] && args=(--plan plan.json)
+  ensure redis client agent-1
+  ensure_down agent-2 agent-3
+  if [ "${PEERCACHE_SKIP_RUN1:-0}" != 1 ]; then # PEERCACHE_SKIP_RUN1=1: agent-1 offers them already
+    say "run 1: agent-1 alone (records and offers ${repo}'s packages)"
+    FLOCK_REPO="$repo" "$F" fl test "${args[@]}" > "$log.1" 2>&1 || true
+    grep -E "prepared:|PASSED|FAILED" "$log.1" | tee -a "$log"
+    docker logs --since 20m flock-fleet-agent-1 2>&1 | grep -E "NuGet: offering" | tail -1 | tee -a "$log"
+  fi
+  rm -rf "$state/agent-2/nuget" "$state/agent-2/home/.cache/ms-playwright"
+  say "agent-2: empty NuGet folder, no Playwright browsers"
+  FLEET_PLAYWRIGHT= "$F" start agent-2 >/dev/null
+  sleep 15
+  say "run 2: agent-1 and agent-2"
+  t0=$SECONDS
+  FLOCK_REPO="$repo" "$F" fl test "${args[@]}" > "$log.2" 2>&1 || true
+  say "run 2: wall $((SECONDS - t0)) s"
+  grep -E "\] code:|prepared:|built src/modules|copied from|installed without root|PASSED|FAILED" "$log.2" | tee -a "$log"
+  docker logs --since 30m flock-fleet-agent-2 2>&1 | grep -E "NuGet:|copied from" | tail -4 | tee -a "$log"
+}
+
+scenario_wake() {
+  # flock fleet wake against a machines.json entry with a MAC: a UDP listener on this host sees the magic packet. (The
+  # sandbox's machines are containers: nothing here sleeps, so this checks the packet, not a wake-up.)
+  begin wake
+  ensure redis client
+  local dir="$state/client/wake" port=40009
+  rm -rf "$dir"; mkdir -p "$dir"
+  cp "$state/client/fleet.json" "$dir/fleet.json"
+  printf '[{"name":"sleeper","ssh":"dev@192.0.2.9","mac":"aa:bb:cc:01:02:03","broadcast":"127.0.0.1"}]\n' > "$dir/machines.json"
+  python3 - "$port" > "$log.packet" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.settimeout(20)
+data, _ = s.recvfrom(1024)
+print(len(data), data[:6].hex(), data[6:12].hex(), "x16" if data[6:] == data[6:12] * 16 else "bad")
+PY
+  local listener=$!
+  sleep 1
+  "$F" fl fleet wake sleeper --port "$port" --fleet-file "$dir/fleet.json" 2>&1 | tee -a "$log"
+  wait "$listener" || true
+  say "packet: $(cat "$log.packet")"
 }
 
 scenario_peers() {
@@ -760,7 +813,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join peers network kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
+all=(normal ssh-compare join peers network peercache wake kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

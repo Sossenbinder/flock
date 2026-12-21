@@ -389,6 +389,7 @@ public sealed class AgentWorker(
         {
             var nuget = DirectorySize.NugetPackages();
             var nuget0 = DirectorySize.Of(nuget);
+            var packagesBefore = PackageShare.Installed(nuget);
             try
             {
                 await executor.PrepareAsync(ct);
@@ -396,8 +397,12 @@ public sealed class AgentWorker(
                 {
                     Type = EventTypes.PrepareStats, Host = Name, ContentSeconds = Math.Round(prep.ContentSeconds, 2),
                     WorktreeSeconds = Math.Round(prep.WorktreeSeconds, 2), FilesWritten = prep.FilesWritten, Bytes = prep.BytesWritten,
-                    NugetBytes = Math.Max(0, DirectorySize.Of(nuget) - nuget0),
+                    NugetBytes = Math.Max(0, DirectorySize.Of(nuget) - nuget0 - prep.NugetPeerBytes),
+                    NugetPeerBytes = prep.NugetPeerBytes, NugetPeerSeconds = Math.Round(prep.NugetPeerSeconds, 2), NugetPeer = prep.NugetPeer,
                 });
+                if (executor.WorktreeIndex is { } built)
+                    _ = Task.Run(() => RecordPackages(plan.RepoName, Path.Combine(options.FlockHome, plan.RepoName, $"wt-{built}"), nuget, packagesBefore),
+                        CancellationToken.None);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -414,12 +419,23 @@ public sealed class AgentWorker(
             // produced), and tell the run what is still missing, before it counts this machine as ready.
             if (joinedMissing.Length > 0 && executor.WorktreeIndex is { } wt)
             {
+                // A peer's copy first (LAN), then Playwright's own installer for what no peer has.
+                var fromPeers = await FetchToolsAsync(joinedMissing, ct);
+                var toInstall = joinedMissing.Except(fromPeers.Select(f => f.Requirement), StringComparer.Ordinal).ToArray();
                 ToolInstaller.Result installed;
-                try { installed = await ToolInstaller.InstallAsync(Path.Combine(options.FlockHome, plan.RepoName, $"wt-{wt}"), joinedMissing, _tools, ct); }
+                try
+                {
+                    installed = toInstall.Length == 0
+                        ? new ToolInstaller.Result([], [], [])
+                        : await ToolInstaller.InstallAsync(Path.Combine(options.FlockHome, plan.RepoName, $"wt-{wt}"), toInstall, _tools, ct);
+                }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    installed = new ToolInstaller.Result([], joinedMissing, [$"installing failed: {AgentCommand.FirstLine(ex)}"]);
+                    installed = new ToolInstaller.Result([], toInstall, [$"installing failed: {AgentCommand.FirstLine(ex)}"]);
                 }
+                if (fromPeers.Count > 0)
+                    installed = new ToolInstaller.Result([.. fromPeers.Select(f => f.Requirement), .. installed.Installed], installed.StillMissing,
+                        [.. fromPeers.Select(f => $"{f.Requirement} copied from {f.Peer} ({FleetRun.FormatBytes(f.Bytes)} in {f.Seconds:0.0} s)"), .. installed.Notes]);
                 if (installed.Installed.Count > 0 || installed.Notes.Count > 0)
                     sink.Append(new RunEvent
                     {
@@ -474,6 +490,127 @@ public sealed class AgentWorker(
         public double WorktreeSeconds;
         public int FilesWritten;
         public long BytesWritten;
+        public long NugetPeerBytes;
+        public double NugetPeerSeconds;
+        public string? NugetPeer;
+    }
+
+    /// <summary>One at a time on this machine: recording and installing shared folders, and collecting the store.</summary>
+    private static readonly SemaphoreSlim PackagesGate = new(1, 1);
+
+    /// <summary>After a build: what NuGet packages this repository uses, offered to peers (<see cref="PackageShare"/>).</summary>
+    private async Task RecordPackages(string repo, string worktree, string packagesDir, IReadOnlySet<string> before)
+    {
+        await PackagesGate.WaitAsync();
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var m = PackageShare.Record(store, packagesDir, repo, worktree, before);
+            logger.LogInformation("[{Name}] NuGet: offering {Folders} package folder(s) of {Repo} to peers ({Bytes}, {Seconds:0.0} s)",
+                Name, m.Entries.Select(e => PackageShare.FolderOf(e.Path)).Distinct().Count(), repo, FleetRun.FormatBytes(m.TotalBytes), sw.Elapsed.TotalSeconds);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ManifestException)
+        {
+            logger.LogWarning("[{Name}] NuGet: could not record {Repo}'s packages: {Error}", Name, repo, ex.Message);
+        }
+        finally
+        {
+            PackagesGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Before a build: copies the package folders this machine lacks for <paramref name="repo"/> from the first online peer
+    /// that offers them, so restore downloads only the rest. Best effort: any failure leaves it to restore.
+    /// </summary>
+    private async Task FetchPackagesAsync(string repo, PrepareTimes prep, CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var packagesDir = DirectorySize.NugetPackages();
+        MachineView[] machines;
+        try { machines = await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines().WaitAsync(TimeSpan.FromSeconds(5), ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return; }
+        var self = grains.GetGrain<IContentGrain>(Name);
+        foreach (var peer in machines.Where(m => m.Online && m.Status.Name != Name).Select(m => m.Status.Name))
+        {
+            try
+            {
+                if (await grains.GetGrain<IContentGrain>(peer).PackageManifest(repo).WaitAsync(TimeSpan.FromSeconds(5), ct) is not { } id)
+                    continue;
+                if (!await ContentGrain.CopyAllAsync(self, peer, [id], TimeSpan.FromSeconds(20), ct))
+                    continue;
+                var manifest = Manifest.Parse(store.ReadAll(id));
+                var missing = PackageShare.Missing(manifest, packagesDir);
+                if (missing.Count == 0)
+                    return;
+                var folders = missing.ToHashSet(StringComparer.Ordinal);
+                var ids = manifest.Entries.Where(e => folders.Contains(PackageShare.FolderOf(e.Path))).Select(e => e.Id)
+                    .Distinct(StringComparer.Ordinal).Where(i => !store.Has(i)).ToList();
+                await ContentGrain.CopyAllAsync(self, peer, ids, TimeSpan.FromSeconds(20), ct);
+                await PackagesGate.WaitAsync(ct);
+                try { prep.NugetPeerBytes = await Task.Run(() => PackageShare.Install(store, packagesDir, manifest, missing), ct); }
+                finally { PackagesGate.Release(); }
+                (prep.NugetPeer, prep.NugetPeerSeconds) = (peer, sw.Elapsed.TotalSeconds);
+                logger.LogInformation("[{Name}] NuGet: {Folders} package folder(s) ({Bytes}) from {Peer} in {Seconds:0.0} s",
+                    Name, missing.Count, FleetRun.FormatBytes(prep.NugetPeerBytes), peer, sw.Elapsed.TotalSeconds);
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                logger.LogWarning("[{Name}] NuGet: copying packages from {Peer} failed, restore downloads them: {Error}", Name, peer, AgentCommand.FirstLine(ex));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies required Playwright browsers this machine lacks from an online peer that has them (<see cref="ToolShare"/>).
+    /// Returns what it installed.
+    /// </summary>
+    private async Task<List<(string Requirement, string Peer, long Bytes, double Seconds)>> FetchToolsAsync(string[] missing, CancellationToken ct)
+    {
+        var result = new List<(string, string, long, double)>();
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var wanted = missing.Where(r => ToolShare.Folder(r, home) is not null).ToList();
+        if (wanted.Count == 0)
+            return result;
+        MachineView[] machines;
+        try { machines = await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines().WaitAsync(TimeSpan.FromSeconds(5), ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return result; }
+        var self = grains.GetGrain<IContentGrain>(Name);
+        foreach (var requirement in wanted)
+        {
+            // Every online peer is asked (its grain answers null when it lacks the folder): a machine reports a tool only
+            // for a while after a run checked it. Those that report it go first.
+            foreach (var peer in machines.Where(m => m.Online && m.Status.Name != Name)
+                         .OrderByDescending(m => (m.Status.Tools ?? []).Contains(requirement)).Select(m => m.Status.Name))
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    if (await grains.GetGrain<IContentGrain>(peer).ToolFolder(requirement) is not { } id || !await ContentGrain.CopyAllAsync(self, peer, [id], TimeSpan.FromSeconds(20), ct))
+                        continue;
+                    var manifest = Manifest.Parse(store.ReadAll(id));
+                    if (!await ContentGrain.CopyAllAsync(self, peer, [.. manifest.Ids.Where(i => !store.Has(i))], TimeSpan.FromSeconds(20), ct))
+                        continue;
+                    await PackagesGate.WaitAsync(ct);
+                    long bytes;
+                    try { bytes = await Task.Run(() => ToolShare.Install(store, home, requirement, manifest), ct); }
+                    finally { PackagesGate.Release(); }
+                    if (bytes == 0)
+                        continue;
+                    _tools.Forget([requirement]);
+                    logger.LogInformation("[{Name}] {Requirement}: copied from {Peer} ({Bytes}) in {Seconds:0.0} s", Name, requirement, peer,
+                        FleetRun.FormatBytes(bytes), sw.Elapsed.TotalSeconds);
+                    result.Add((requirement, peer, bytes, sw.Elapsed.TotalSeconds));
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    logger.LogWarning("[{Name}] {Requirement}: copying from {Peer} failed: {Error}", Name, requirement, peer, AgentCommand.FirstLine(ex));
+                }
+            }
+        }
+        return result;
     }
 
     private async Task<ScriptResult> PrepareWorktreeAsync(RunSpec spec, string repo, int wt, PrepareTimes prep, CancellationToken ct)
@@ -506,6 +643,9 @@ public sealed class AgentWorker(
         }
         var received = sw.Elapsed;
         prep.ContentSeconds = received.TotalSeconds;
+        // Packages from a peer before the build, so restore needs nothing from nuget.org that a peer already has.
+        await FetchPackagesAsync(repo, prep, ct);
+        received = sw.Elapsed;
         var dir = Path.Combine(options.FlockHome, repo, $"wt-{wt}");
         MaterializeResult r;
         try { r = await Worktree.MaterializeAsync(store, manifest, dir, ct); }
@@ -522,15 +662,22 @@ public sealed class AgentWorker(
         var last = Interlocked.Read(ref _lastCollectTicks);
         if (now - last > TimeSpan.FromHours(1).Ticks && Interlocked.CompareExchange(ref _lastCollectTicks, now, last) == last)
         {
+            await PackagesGate.WaitAsync(ct);
             try
             {
-                var deleted = store.Collect(Worktree.ReferencedIds(options.FlockHome), TimeSpan.FromDays(1));
+                var keep = Worktree.ReferencedIds(options.FlockHome);
+                keep.UnionWith(PackageShare.Referenced(store));
+                var deleted = store.Collect(keep, TimeSpan.FromDays(1));
                 if (deleted > 0)
                     logger.LogInformation("[{Name}] content store: {Deleted} unused blob(s) deleted", Name, deleted);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 logger.LogWarning("[{Name}] content store collection failed: {Error}", Name, ex.Message);
+            }
+            finally
+            {
+                PackagesGate.Release();
             }
         }
         return new ScriptResult(0, "", "");

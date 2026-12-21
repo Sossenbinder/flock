@@ -6,7 +6,7 @@ using Orleans.Runtime.Placement;
 
 namespace Flock.Fleet;
 
-/// <summary>What <see cref="IContentGrain.CopyFrom"/> got: blobs now in this store, raw bytes moved, and why it stopped early.</summary>
+/// <summary>What <see cref="IContentGrain.CopyFrom"/> got: blobs now in this store, bytes moved on the wire (compressed), and why it stopped early.</summary>
 [GenerateSerializer, Immutable]
 public sealed record CopyResult(string[] Copied, long Bytes, string? Error);
 
@@ -34,6 +34,13 @@ public interface IContentGrain : IGrainWithStringKey
 
     /// <summary>What this machine's agent process has exchanged over the cluster so far (<see cref="OrleansTraffic"/>).</summary>
     Task<Traffic> Traffic();
+
+    /// <summary>The NuGet package manifest this machine offers for a repository it built (<see cref="PackageShare"/>), or null.</summary>
+    Task<string?> PackageManifest(string repo);
+
+    /// <summary>The manifest of a Playwright browser folder this machine has (<see cref="ToolShare"/>), or null.</summary>
+    [ResponseTimeout("00:02:00")]
+    Task<string?> ToolFolder(string requirement);
 }
 
 [Reentrant]
@@ -48,33 +55,101 @@ public sealed class ContentGrain(ContentStore store, IGrainFactory grains) : Gra
 
     public Task<Traffic> Traffic() => Task.FromResult(OrleansTraffic.Instance.Snapshot());
 
+    public Task<string?> PackageManifest(string repo) => Task.Run(() => PackageShare.Offered(store, repo));
+
+    public Task<string?> ToolFolder(string requirement) =>
+        Task.Run(() => ToolShare.Offer(store, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), requirement));
+
+    /// <summary>Reads from the peer run in this many lanes at once, each over its own share of the blobs.</summary>
+    public const int CopyLanes = 4;
+
     public async Task<CopyResult> CopyFrom(string peer, string[] ids, TimeSpan budget)
     {
         var source = grains.GetGrain<IContentGrain>(peer);
         var writer = Writer(peer);
         var sw = Stopwatch.StartNew();
-        var pending = new Queue<string>(ids.Where(id => !store.Has(id)));
-        var copied = ids.Where(store.Has).ToList();
+        var copied = new System.Collections.Concurrent.ConcurrentBag<string>(ids.Where(store.Has));
         long bytes = 0;
-        // At least one read per call, however short the budget.
-        for (var first = true; pending.Count > 0 && (first || sw.Elapsed < budget); first = false)
+        string? error = null;
+        // Each lane copies its blobs in order (a blob's chunks must arrive in order); lanes overlap the round trips and
+        // the compression on both sides.
+        var lanes = ids.Where(id => !store.Has(id)).Distinct(StringComparer.Ordinal).Select((id, i) => (id, i))
+            .GroupBy(x => x.i % CopyLanes, x => x.id).Select(lane => Task.Run(async () =>
+            {
+                var pending = new Queue<string>(lane);
+                // One copy of a blob at a time on this machine: blobs another call is copying are left to it.
+                var claimed = new HashSet<string>(StringComparer.Ordinal);
+                try
+                {
+                    // At least one read per call, however short the budget.
+                    for (var first = true; pending.Count > 0 && Volatile.Read(ref error) is null && (first || sw.Elapsed < budget); first = false)
+                    {
+                        var batch = pending.Where(id => claimed.Contains(id) || (store.TryClaim(id) && claimed.Add(id))).Take(256).ToList();
+                        if (batch.Count == 0)
+                            return;
+                        // The next blobs from where each one stands; the peer answers with up to ContentStore.MaxReadBytes.
+                        var reads = batch.Select(id => new ContentRead(id, store.Partial(writer, id))).ToArray();
+                        ContentChunk[] chunks;
+                        try { chunks = await source.Read(reads); }
+                        catch (Exception ex)
+                        {
+                            Interlocked.CompareExchange(ref error, $"cannot read from {peer}: {AgentCommand.FirstLine(ex)}", null);
+                            return;
+                        }
+                        if (chunks.FirstOrDefault(c => c.Total < 0) is { } lacking)
+                        {
+                            Interlocked.CompareExchange(ref error, $"{peer} does not have {lacking.Id}", null);
+                            return;
+                        }
+                        var put = store.Put(writer, chunks);
+                        Interlocked.Add(ref bytes, chunks.Sum(c => (long)c.Data.Length));
+                        foreach (var id in put.Completed)
+                            copied.Add(id);
+                        if (put.Restart.Length > 0)
+                        {
+                            Interlocked.CompareExchange(ref error, $"{peer} sent {put.Restart[0]} with other content", null);
+                            return;
+                        }
+                        var done = put.Completed.ToHashSet(StringComparer.Ordinal);
+                        pending = new Queue<string>(pending.Where(id => !done.Contains(id)));
+                    }
+                }
+                finally
+                {
+                    foreach (var id in claimed)
+                        store.Release(id);
+                }
+            })).ToList();
+        await Task.WhenAll(lanes);
+        return new CopyResult([.. copied.Distinct(StringComparer.Ordinal)], bytes, error);
+    }
+
+    /// <summary>
+    /// Has <paramref name="self"/> copy <paramref name="ids"/> from <paramref name="peer"/> call after call until all are
+    /// there. A call that moves nothing (another copy on that machine holds the blobs) waits a moment; false after an
+    /// error, or two minutes without progress.
+    /// </summary>
+    public static async Task<bool> CopyAllAsync(IContentGrain self, string peer, IReadOnlyList<string> ids, TimeSpan budget, CancellationToken ct)
+    {
+        var pending = ids.ToList();
+        var progress = Stopwatch.StartNew();
+        while (pending.Count > 0)
         {
-            // Ask for the next blobs from where each one stands; the peer answers with up to ContentStore.MaxReadBytes.
-            var reads = pending.Take(256).Select(id => new ContentRead(id, store.Partial(writer, id))).ToArray();
-            ContentChunk[] chunks;
-            try { chunks = await source.Read(reads); }
-            catch (Exception ex) { return new CopyResult([.. copied], bytes, $"cannot read from {peer}: {AgentCommand.FirstLine(ex)}"); }
-            if (chunks.FirstOrDefault(c => c.Total < 0) is { } lacking)
-                return new CopyResult([.. copied], bytes, $"{peer} does not have {lacking.Id}");
-            var put = await Task.Run(() => store.Put(writer, chunks));
-            bytes += chunks.Sum(c => (long)c.Data.Length);
-            copied.AddRange(put.Completed);
-            if (put.Restart.Length > 0)
-                return new CopyResult([.. copied], bytes, $"{peer} sent {put.Restart[0]} with other content");
-            var done = put.Completed.ToHashSet(StringComparer.Ordinal);
-            pending = new Queue<string>(pending.Where(id => !done.Contains(id)));
+            ct.ThrowIfCancellationRequested();
+            var r = await self.CopyFrom(peer, [.. pending.Take(5000)], budget);
+            if (r.Error is not null)
+                return false;
+            var done = r.Copied.ToHashSet(StringComparer.Ordinal);
+            var left = pending.Where(id => !done.Contains(id)).ToList();
+            if (r.Bytes > 0 || left.Count < pending.Count)
+                progress.Restart();
+            else if (progress.Elapsed > TimeSpan.FromMinutes(2))
+                return false;
+            else
+                await Task.Delay(500, ct);
+            pending = left;
         }
-        return new CopyResult([.. copied.Distinct(StringComparer.Ordinal)], bytes, null);
+        return true;
     }
 
     /// <summary>The temporary-file tag of blobs copied from <paramref name="peer"/>.</summary>
