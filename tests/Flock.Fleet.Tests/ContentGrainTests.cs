@@ -60,6 +60,22 @@ public sealed class ContentGrainTests(FleetClusterFixture fixture)
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Copying_all_goes_on_across_budgets_and_two_copies_of_one_blob_at_once_both_end_well()
+    {
+        var machines = Machines();
+        var (peer, me) = (machines[0], machines[1]);
+        var big = Blob(5 * 1024 * 1024 + 3);
+        await Grains.GetGrain<IContentGrain>(peer).Put("client", big.Chunks);
+        var self = Grains.GetGrain<IContentGrain>(me);
+        // A budget too short for the blob in one call: each call moves some of it, none finishes it.
+        var copies = await Task.WhenAll(
+            ContentGrain.CopyAllAsync(self, peer, [big.Id], TimeSpan.FromTicks(1), CancellationToken.None),
+            ContentGrain.CopyAllAsync(self, peer, [big.Id], TimeSpan.FromTicks(1), CancellationToken.None));
+        Assert.Equal([true, true], copies);
+        Assert.Equal(big.Data, StoreOf(me).ReadAll(big.Id));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_copy_from_a_peer_that_lacks_a_blob_says_so_and_a_machine_that_is_not_there_fails()
     {
         var machines = Machines();
@@ -85,9 +101,11 @@ public sealed class TrafficTests(FleetClusterFixture fixture)
         var id = ContentId.Of(data);
         await fixture.Cluster.Client.GetGrain<IContentGrain>(machine).Put("traffic", [ContentChunk.Pack(id, 0, data.Length, data)]);
         var delta = OrleansTraffic.Instance.Snapshot() - before;
-        // The test cluster's client and silos share this process: the chunk is counted going out and coming in.
-        Assert.True(delta.SentBytes >= data.Length, $"sent {delta.SentBytes}");
-        Assert.True(delta.ReceivedBytes >= data.Length, $"received {delta.ReceivedBytes}");
+        // The test cluster's client and silos share this process: the chunk is counted going out and coming in, once per
+        // hop (client to gateway, and gateway to the grain's silo when that is another), plus a little other traffic;
+        // not with the process's whole header total added on top.
+        Assert.InRange(delta.SentBytes, data.Length, 2 * data.Length + 100_000);
+        Assert.InRange(delta.ReceivedBytes, data.Length, 2 * data.Length + 100_000);
         Assert.True(delta.SentMessages >= 1);
     }
 

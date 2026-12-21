@@ -110,3 +110,74 @@ public sealed class ContentDistributionTests(FleetClusterFixture fixture) : IDis
         Assert.Null(FleetRun.ToShardAttempt(record with { TrxFile = "/etc/passwd" }, shards, _dir.Path).TrxPath);
     }
 }
+
+/// <summary>ContentDistribution against a fake machine whose store asks for a blob again halfway through.</summary>
+public sealed class UploadRestartTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    /// <summary>A content grain over a real store that answers Restart once, for the first chunk past the start of a blob.</summary>
+    private sealed class RestartOnce(ContentStore store, string flaky) : IContentGrain
+    {
+        public int Restarts { get; private set; }
+
+        public Task<string[]> Missing(string[] ids) => Task.FromResult(store.Missing(ids));
+
+        public Task<PutResult> Put(string writer, ContentChunk[] chunks)
+        {
+            if (Restarts == 0 && chunks.FirstOrDefault(c => c.Id == flaky && c.Offset > 0) is not null)
+            {
+                Restarts++;
+                // As a store that lost the temporary file would: that blob from 0 again.
+                File.Delete(Path.Combine(store.Root, "tmp", $"{flaky}.{writer}"));
+                var rest = store.Put(writer, [.. chunks.Where(c => c.Id != flaky)]);
+                return Task.FromResult(new PutResult(rest.Completed, [flaky]));
+            }
+            return Task.FromResult(store.Put(writer, chunks));
+        }
+
+        public Task<ContentChunk[]> Read(ContentRead[] reads) => Task.FromResult(store.Read(reads));
+        public Task<CopyResult> CopyFrom(string peer, string[] ids, TimeSpan budget) => throw new NotSupportedException();
+        public Task<Traffic> Traffic() => throw new NotSupportedException();
+        public Task<string?> PackageManifest(string repo) => throw new NotSupportedException();
+        public Task<string?> ToolFolder(string requirement) => throw new NotSupportedException();
+    }
+
+    public class Factory : System.Reflection.DispatchProxy
+    {
+        public object? Grain { get; set; }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args) =>
+            method is { Name: "GetGrain", IsGenericMethod: true } ? Grain : throw new NotSupportedException(method?.Name);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_blob_restarted_halfway_is_sent_again_from_the_start_not_given_up()
+    {
+        var repo = _dir.Combine("repo");
+        Directory.CreateDirectory(repo);
+        async Task Git(params string[] args) => await CliWrap.Cli.Wrap("git").WithWorkingDirectory(repo).WithArguments(args)
+            .WithEnvironmentVariables(e => e.Set("GIT_AUTHOR_NAME", "t").Set("GIT_AUTHOR_EMAIL", "t@t").Set("GIT_COMMITTER_NAME", "t").Set("GIT_COMMITTER_EMAIL", "t@t"))
+            .ExecuteAsync();
+        await Git("init", "-q");
+        var big = new byte[ContentDistribution.ChunkBytes * 3 + 500];
+        Random.Shared.NextBytes(big);
+        File.WriteAllBytes(Path.Combine(repo, "big.bin"), big);
+        File.WriteAllText(Path.Combine(repo, "small.txt"), "small");
+        await Git("add", "-A");
+        await Git("commit", "-q", "-m", "x");
+        var manifest = await Manifest.FromGitAsync(repo, "HEAD", CancellationToken.None);
+
+        var store = new ContentStore(_dir.Combine("store"));
+        var grain = new RestartOnce(store, ContentId.Of(big));
+        var factory = System.Reflection.DispatchProxy.Create<IGrainFactory, Factory>();
+        ((Factory)(object)factory).Grain = grain;
+        var report = await new ContentDistribution(factory, repo, manifest, "run").SyncAsync("m", CancellationToken.None);
+        Assert.Equal(1, grain.Restarts);
+        Assert.Equal(big, store.ReadAll(ContentId.Of(big)));
+        Assert.Empty(store.Missing(manifest.Ids));
+        Assert.Equal(3, report.Files);
+    }
+}

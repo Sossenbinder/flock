@@ -126,8 +126,10 @@ public sealed class WorktreeTests : IDisposable
             File.SetLastWriteTimeUtc(_store.PathOf(id), Old);
         var keep = Worktree.ReferencedIds(_dir.Path);
         Assert.Contains(a.Id, keep);
-        _store.Collect(keep, TimeSpan.FromDays(1));
-        Assert.True(_store.Has(a.Id));
-        Assert.False(_store.Has(loose.Id));
+        // A store opened anew (an agent that restarted): only what worktrees hold, or recent files, stay.
+        var reopened = new ContentStore(_store.Root);
+        reopened.Collect(keep, TimeSpan.FromDays(1));
+        Assert.True(reopened.Has(a.Id));
+        Assert.False(reopened.Has(loose.Id));
     }
 }

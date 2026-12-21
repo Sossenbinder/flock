@@ -172,6 +172,9 @@ public sealed class ContentTests : IDisposable
         var store = new ContentStore(_dir.Combine("store"));
         string Add(string text) => store.Put("c", Chunks(Encoding.UTF8.GetBytes(text), 100)).Completed.Single();
         var (kept, recent, old) = (Add("kept"), Add("recent"), Add("old"));
+        // What a store added or was asked for counts as used for its process's lifetime; a new process (an agent that
+        // restarted) goes by the files' timestamps.
+        store = new ContentStore(_dir.Combine("store"));
         foreach (var id in new[] { kept, old })
             File.SetLastWriteTimeUtc(store.PathOf(id), DateTime.UtcNow.AddDays(-2));
         File.WriteAllText(_dir.Combine("store", "tmp", "stale.c"), "x");
@@ -189,6 +192,16 @@ public sealed class ContentTests : IDisposable
         store.Collect(new HashSet<string>(), TimeSpan.FromDays(1));
         Assert.True(store.Has(recent));
         Assert.False(store.Has(kept));
+    }
+
+    [Fact]
+    public void A_chunk_that_would_inflate_beyond_the_limit_is_refused()
+    {
+        var huge = new byte[ContentChunk.MaxRawBytes + 10];
+        var packed = new byte[System.IO.Compression.BrotliEncoder.GetMaxCompressedLength(huge.Length)];
+        Assert.True(System.IO.Compression.BrotliEncoder.TryCompress(huge, packed, out var n, 1, 22));
+        var bomb = new ContentChunk(new string('a', 40), 0, huge.Length, packed[..n], true);
+        Assert.Throws<InvalidDataException>(() => bomb.Unpack());
     }
 
     [Fact]

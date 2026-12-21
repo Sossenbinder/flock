@@ -50,6 +50,7 @@ public static class FleetRun
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
 
         var syncs = new List<Task>();
+        var syncing = new Dictionary<string, Task>(StringComparer.Ordinal);
         // Each machine's cluster traffic from when it joined (its content grain reports its process's counters).
         var machineTraffic = new System.Collections.Concurrent.ConcurrentDictionary<string, Traffic>(StringComparer.Ordinal);
         var reports = new List<SyncReport>();
@@ -62,8 +63,9 @@ public static class FleetRun
             {
                 try
                 {
-                    if (!machineTraffic.ContainsKey(machine))
-                        machineTraffic.TryAdd(machine, await grains.GetGrain<IContentGrain>(machine).Traffic());
+                    // From this (re)join: a restarted agent's counters start again from zero.
+                    if (attempt == 1)
+                        machineTraffic[machine] = await grains.GetGrain<IContentGrain>(machine).Traffic();
                     var r = await content.SyncAsync(machine, syncCt.Token);
                     lock (reports)
                         reports.Add(r);
@@ -179,10 +181,12 @@ public static class FleetRun
                 since = e.Seq;
                 if (e is { Kind: FleetEventKind.Finished, Finished: { TrxId: { } trxId, TrxFile: { } trxName } f })
                     e = e with { Finished = f with { TrxFile = await FetchResultAsync(f.Machine, trxId, trxName) } };
-                // A machine that joins (or joins again, with a new silo) gets the code it lacks.
+                // A machine that joins (or joins again, with a new silo) gets the code it lacks, by one transfer at a
+                // time: a transfer still running (and retrying) for it carries on.
                 if (Apply(e, shards, recorder, events, inRun, lost, run.LocalRunDir, log) is { } joined)
                     lock (syncs)
-                        syncs.Add(SyncAsync(joined));
+                        if (!syncing.TryGetValue(joined, out var running) || running.IsCompleted)
+                            syncs.Add(syncing[joined] = SyncAsync(joined));
             }
 
             if (lastMachines.Elapsed > TimeSpan.FromSeconds(5) || page.Events.Any(e => e.Kind == FleetEventKind.Raw))
@@ -232,7 +236,9 @@ public static class FleetRun
         Task[] pending;
         lock (syncs)
             pending = [.. syncs];
-        await Task.WhenAll(pending);
+        // A transfer inside a long copy call notices the cancel only when the call returns: do not wait for that.
+        try { await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None); }
+        catch (TimeoutException) { }
 
         RunOutcome? outcome = null;
         await RetryAsync(async () => outcome = await grain.Collect(), "collect the run's outcome", log, CancellationToken.None);

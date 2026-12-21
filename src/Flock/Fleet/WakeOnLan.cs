@@ -59,7 +59,9 @@ public static class WakeOnLan
         {
             foreach (var a in addresses)
             {
-                try { await udp.SendAsync(packet, new IPEndPoint(IPAddress.Parse(a), port), ct); }
+                if (!IPAddress.TryParse(a, out var ip))
+                    continue; // a hand-edited machines.json; 255.255.255.255 still goes
+                try { await udp.SendAsync(packet, new IPEndPoint(ip, port), ct); }
                 catch (SocketException) { /* an address this machine cannot send to; the others may do */ }
             }
             await Task.Delay(100, ct);

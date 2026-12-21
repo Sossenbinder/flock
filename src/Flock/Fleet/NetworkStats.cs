@@ -11,8 +11,8 @@ public sealed record Traffic(long SentBytes, long ReceivedBytes, long SentMessag
 }
 
 /// <summary>
-/// Counts what Orleans sends and receives in this process (silo or client), from its <c>orleans-messaging-*-size</c>
-/// instruments: one measurement per message, its header and body sizes. Covers everything on the cluster's
+/// Counts what Orleans sends and receives in this process (silo or client), from its <c>orleans-messaging-sent/received-
+/// messages-size</c> histograms: one measurement per message, its header plus body length. Covers everything on the cluster's
 /// connections: grain calls, content chunks, membership probes, gateway traffic. Started once per process.
 /// </summary>
 public sealed class OrleansTraffic : IDisposable
@@ -26,8 +26,9 @@ public sealed class OrleansTraffic : IDisposable
     {
         _listener.InstrumentPublished = (instrument, listener) =>
         {
-            if (instrument.Name is "orleans-messaging-sent-messages-size" or "orleans-messaging-sent-header-size"
-                or "orleans-messaging-received-messages-size" or "orleans-messaging-received-header-size")
+            // These histograms record each message's header plus body length. (The header-size instruments are
+            // observable counters of the process's lifetime total, already part of these.)
+            if (instrument.Name is "orleans-messaging-sent-messages-size" or "orleans-messaging-received-messages-size")
                 listener.EnableMeasurementEvents(instrument);
         };
         _listener.SetMeasurementEventCallback<long>((i, v, _, _) => Add(i.Name, v));
@@ -44,23 +45,15 @@ public sealed class OrleansTraffic : IDisposable
                 Interlocked.Add(ref _sentBytes, value);
                 Interlocked.Increment(ref _sentMessages);
                 break;
-            case "orleans-messaging-sent-header-size":
-                Interlocked.Add(ref _sentBytes, value);
-                break;
             case "orleans-messaging-received-messages-size":
                 Interlocked.Add(ref _receivedBytes, value);
                 Interlocked.Increment(ref _receivedMessages);
                 break;
-            case "orleans-messaging-received-header-size":
-                Interlocked.Add(ref _receivedBytes, value);
-                break;
         }
     }
 
-    /// <summary>Picks up instruments created since the last call (Orleans creates its meters as the host starts).</summary>
     public Traffic Snapshot()
     {
-        _listener.RecordObservableInstruments();
         return new Traffic(Interlocked.Read(ref _sentBytes), Interlocked.Read(ref _receivedBytes),
             Interlocked.Read(ref _sentMessages), Interlocked.Read(ref _receivedMessages));
     }

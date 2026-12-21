@@ -210,6 +210,7 @@ public sealed class ContentDistribution
             var batch = new List<ContentChunk>();
             var batchBytes = 0;
             var retried = new HashSet<string>(StringComparer.Ordinal);
+            var restarted = new HashSet<string>(StringComparer.Ordinal);
             var queue = new Queue<string>(lane);
             long sent = 0;
             async Task FlushAsync()
@@ -229,14 +230,20 @@ public sealed class ContentDistribution
                 {
                     if (!retried.Add(id))
                         throw new IOException($"{machine} rejected {id} twice");
+                    restarted.Add(id);
                     queue.Enqueue(id);
                 }
             }
             while (queue.TryDequeue(out var id))
             {
                 ct.ThrowIfCancellationRequested();
+                restarted.Remove(id);
                 await foreach (var (offset, total, data) in ReadAsync(reader, id, ct))
                 {
+                    // Told to start this blob again while sending it: the rest of it is read (git's stream stays in
+                    // step) but not sent; it goes again from 0 once its turn comes.
+                    if (restarted.Contains(id))
+                        continue;
                     batch.Add(ContentChunk.Pack(id, offset, total, data.Span));
                     batchBytes += data.Length;
                     sent += data.Length;
