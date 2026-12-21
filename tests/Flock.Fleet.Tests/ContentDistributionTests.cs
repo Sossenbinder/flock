@@ -181,3 +181,81 @@ public sealed class UploadRestartTests : IDisposable
         Assert.Equal(3, report.Files);
     }
 }
+
+/// <summary>Two fake machines joining at the same moment: the one that has everything answers its inventory slowly.</summary>
+public sealed class InventoryRaceTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    private sealed class Machine(ContentStore store, TimeSpan inventoryDelay, Dictionary<string, Machine> all) : IContentGrain
+    {
+        public ContentStore Store => store;
+
+        public async Task<string[]> Missing(string[] ids)
+        {
+            await Task.Delay(inventoryDelay);
+            return store.Missing(ids);
+        }
+
+        public Task<PutResult> Put(string writer, ContentChunk[] chunks) => Task.FromResult(store.Put(writer, chunks));
+        public Task<ContentChunk[]> Read(ContentRead[] reads) => Task.FromResult(store.Read(reads));
+
+        public Task<CopyResult> CopyFrom(string peer, string[] ids, TimeSpan budget)
+        {
+            var source = all[peer].Store;
+            foreach (var id in ids.Where(i => !store.Has(i)))
+            {
+                var data = source.ReadAll(id);
+                store.Put("peer", [ContentChunk.Pack(id, 0, data.Length, data)]);
+            }
+            return Task.FromResult(new CopyResult(ids, ids.Sum(i => (long)store.ReadAll(i).Length), null));
+        }
+
+        public Task<Traffic> Traffic() => throw new NotSupportedException();
+        public Task<string?> PackageManifest(string repo) => throw new NotSupportedException();
+        public Task<string?> ToolFolder(string requirement) => throw new NotSupportedException();
+    }
+
+    public class Factory : System.Reflection.DispatchProxy
+    {
+        public Dictionary<string, object> Grains { get; } = [];
+
+        protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args) =>
+            method is { Name: "GetGrain", IsGenericMethod: true } ? Grains[(string)args![0]!] : throw new NotSupportedException(method?.Name);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_machine_that_joins_with_one_that_has_it_all_copies_from_it_not_from_the_client()
+    {
+        var repo = _dir.Combine("repo");
+        Directory.CreateDirectory(repo);
+        async Task Git(params string[] args) => await CliWrap.Cli.Wrap("git").WithWorkingDirectory(repo).WithArguments(args)
+            .WithEnvironmentVariables(e => e.Set("GIT_AUTHOR_NAME", "t").Set("GIT_AUTHOR_EMAIL", "t@t").Set("GIT_COMMITTER_NAME", "t").Set("GIT_COMMITTER_EMAIL", "t@t"))
+            .ExecuteAsync();
+        await Git("init", "-q");
+        for (var i = 0; i < 20; i++)
+            File.WriteAllText(Path.Combine(repo, $"f{i}.txt"), $"{Guid.NewGuid()} {i}");
+        await Git("add", "-A");
+        await Git("commit", "-q", "-m", "x");
+        var manifest = await Manifest.FromGitAsync(repo, "HEAD", CancellationToken.None);
+
+        var machines = new Dictionary<string, Machine>();
+        var full = new Machine(new ContentStore(_dir.Combine("full")), TimeSpan.FromMilliseconds(400), machines);
+        var empty = new Machine(new ContentStore(_dir.Combine("empty")), TimeSpan.Zero, machines);
+        (machines["full"], machines["empty"]) = (full, empty);
+        var factory = System.Reflection.DispatchProxy.Create<IGrainFactory, Factory>();
+        foreach (var (name, m) in machines)
+            ((Factory)(object)factory).Grains[name] = m;
+        // "full" already has the snapshot and its manifest (an earlier run of the same commit).
+        await new ContentDistribution(factory, repo, manifest, "earlier").SyncAsync("full", CancellationToken.None);
+
+        var content = new ContentDistribution(factory, repo, manifest, "run");
+        var reports = await Task.WhenAll(content.SyncAsync("full", CancellationToken.None), content.SyncAsync("empty", CancellationToken.None));
+        Assert.Equal(0, reports[0].Files);
+        Assert.Equal(0, reports[1].FromClient);
+        Assert.True(reports[1].FromPeers["full"] > 0);
+        Assert.Empty(empty.Store.Missing([.. manifest.Ids, content.ManifestId]));
+    }
+}

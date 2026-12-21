@@ -31,6 +31,11 @@ public sealed class ContentDistribution
     private readonly Dictionary<string, HashSet<string>> _has = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _uploading = new(StringComparer.Ordinal);
     private readonly HashSet<string> _gone = new(StringComparer.Ordinal);
+    // Machines whose inventory (Missing) is still being read: they may hold what another machine needs.
+    private int _counting;
+
+    /// <summary>How long a machine waits, at most, for other machines' inventories before the client sends it anything.</summary>
+    public static readonly TimeSpan InventoryWait = TimeSpan.FromSeconds(5);
 
     public ContentDistribution(IGrainFactory grains, string repoRoot, Manifest manifest, string runId)
     {
@@ -55,14 +60,27 @@ public sealed class ContentDistribution
         var grain = _grains.GetGrain<IContentGrain>(machine);
         var all = _sizes.Keys.Where(id => id != ManifestId).Prepend(ManifestId).ToList();
         var missing = new List<string>();
-        foreach (var batch in all.Chunk(2000))
-            missing.AddRange(await grain.Missing(batch));
-        var remaining = missing.ToHashSet(StringComparer.Ordinal);
-        lock (_gate)
+        Interlocked.Increment(ref _counting);
+        HashSet<string> remaining;
+        try
         {
-            _gone.Remove(machine);
-            _has[machine] = all.Where(id => !remaining.Contains(id)).ToHashSet(StringComparer.Ordinal);
+            foreach (var batch in all.Chunk(2000))
+                missing.AddRange(await grain.Missing(batch));
+            remaining = missing.ToHashSet(StringComparer.Ordinal);
+            lock (_gate)
+            {
+                _gone.Remove(machine);
+                _has[machine] = all.Where(id => !remaining.Contains(id)).ToHashSet(StringComparer.Ordinal);
+            }
         }
+        finally
+        {
+            Interlocked.Decrement(ref _counting);
+        }
+        // Machines that joined at the same moment may have it all: hear from them before sending from here.
+        var waited = Stopwatch.StartNew();
+        while (remaining.Count > 0 && Volatile.Read(ref _counting) > 0 && waited.Elapsed < InventoryWait)
+            await Task.Delay(50, ct);
         long fromClient = 0;
         var fromPeers = new Dictionary<string, long>(StringComparer.Ordinal);
         var badPeers = new HashSet<string>(StringComparer.Ordinal);
