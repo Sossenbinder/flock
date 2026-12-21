@@ -50,7 +50,10 @@ client recorded them; build and environment events carry the agent's clock.
 | `type` | Fields | When |
 | --- | --- | --- |
 | `coordinatorActivated` | `host` (machine whose silo hosts the run grain), `reason` (`started`, `reactivated with its saved state`) | the run grain started, or came back on another silo after its own died |
-| `codeTransferred` | `host`, `bytes` (what `git upload-pack` sent), `durationSeconds` | an agent fetched the snapshot from the client |
+| `codeTransferred` | `host`, `bytes` (what the machine got: from the client plus from peers), `peerBytes` (the peers' share), `durationSeconds`, `sources` [`from` (`client` or a peer's name), `bytes`] | the machine's content store has the run's snapshot (fleet protocol 5, [fleet.md](fleet.md) decision 34) |
+| `prepareStats` | `host`, `contentSeconds` (until its code was complete), `worktreeSeconds`, `filesWritten`, `bytes` (written into the worktree), `nugetBytes` (what restore downloaded), `nugetPeerBytes`, `nugetPeer`, `nugetPeerSeconds` (NuGet packages copied from a peer) | the machine is prepared for the run |
+| `networkStats` | `host`, `sentBytes`, `receivedBytes`, `messages` | at the end of the run: what the machine's agent exchanged over the cluster while it was in the run |
+| `toolsInstalled` | `host`, `reason`, `sources` [`from` (a peer), `bytes`, `seconds`, `what` (the browser folder)] | a machine installed required tools without root; `sources` lists the Playwright browsers it copied from peers |
 | `machineStatus` | `host`, `cpus`, `cpuLoad` (0..1), `memoryTotalMb`, `memoryAvailableMb`, `slots`, `busySlots`, `version`, `online` | every 5 s for each machine in the run, from the fleet's live machine state |
 | `runCancelled` | `reason` | the client was cancelled or gone, or no agent was left in the run |
 

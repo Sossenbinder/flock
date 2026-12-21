@@ -41,6 +41,11 @@ Three tabs (a bottom tab bar on a phone), and a theme switch (auto, dark, light;
   past it, with a dashed tail to its expected end; queued shards appear as dashed blocks where and when the forecast
   puts them. Click a failed block for that attempt's failed tests. Fleet machines show a CPU sparkline from the run's
   `machineStatus` events and the code transfer's size and time. On a phone the timeline becomes one list per machine.
+- **Network** (fleet runs): per machine, where its code, NuGet packages and Playwright browsers came from (↓ the
+  client or the package feeds, ⇄ a peer, by name), how much and how fast, how long it waited until its code was
+  complete, and its cluster traffic: live rates while the run goes (from each machine's counters, as
+  `flock fleet traffic` reads them), the run's totals once it has ended. The header sums what left this machine
+  and what moved between machines.
 - **Flaky:** the tests that failed, then passed on retry.
 
 <img src="ui/run-failed-phone-light.png" alt="A failed run on a phone" width="300">
@@ -50,8 +55,12 @@ Three tabs (a bottom tab bar on a phone), and a theme switch (auto, dark, light;
 One card per machine, every 3 s: state (online, stale, offline, **draining**; transient marked), slots in use,
 CPU and memory sparklines (about 10 minutes: `flock ui` samples the fleet every 5 s while a page is open), flock
 version and build (**out of date** when it is not this flock's build; another fleet protocol in red), .NET and Docker,
-tools present and missing, warm environments, the last code transfer to it from this machine's runs (bytes, seconds,
-rate), and what it runs now. **Drain / Undrain** per machine. **Run doctor** runs `flock fleet doctor` (store, SSH,
+tools present and missing, warm environments, and what it runs now. **Network:** live cluster traffic (sent and
+received per second, with a sparkline), and from this machine's newest run with it: code, NuGet and browsers by source
+(the client, the feeds, or which peer) with bytes and time, and the run's cluster traffic. **Wake-on-LAN:** the MAC and
+broadcast address machines.json has for it and whether `wakeOnRun` is on, and a **Wake** button while it is offline.
+Machines that machines.json lists but the fleet has not seen since its machine list started appear as offline cards
+with only that (and the Wake button). **Drain / Undrain** per machine. **Run doctor** runs `flock fleet doctor` (store, SSH,
 agent build, .NET and tools for the repository `flock ui` was started in, Docker, linger, ports, disk, clock) and shows
 each machine's findings in its card, failing checks first, each fix with a Copy button and "root" where it needs root.
 
@@ -86,7 +95,7 @@ Read: `GET /api/runs`, `/api/runs/{id}`, `/api/runs/{id}/stream`, `/api/runs/{id
 | `GET /api/config` | `actions` (false with `--lan`), flock version, build and protocol, modes, the `flock test` command per mode |
 | `GET /api/history[?repo=&limit=]` | `runs` (digests: state, mode, wall time, counts, retries, machines, flaky tests, failed shards), `slowestClasses`, `flakiestTests`, `repos` |
 | `GET /api/runs/{id}/failures` | `tests` (with `fullyQualifiedName`, `message`, `stackTrace`, `command`), `shards` (failed without a test), `retrying`, `rerunCommand`, `rerunPlan` |
-| `GET /api/fleet` | as before, plus per machine `samples` (cpu, memory, busy), `lastTransfer`, and `draining`, `protocol`, `build`, `gone` |
+| `GET /api/fleet` | as before, plus `wakeOnRun`, and per machine `samples` (cpu, memory, busy), `rates` (sent and received bytes per second), `wake` (mac, broadcast), `lastTransfer` (with `sources`), `lastNuget`, `lastBrowsers`, `lastTraffic`, and `draining`, `protocol`, `build`, `traffic` (counters), `gone`, `registered` |
 | `GET /api/launches` | runs this `flock ui` started: running, exit code, output tail |
 
 Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
@@ -97,6 +106,7 @@ Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
 | `/api/runs/{id}/stop` | SIGTERM to the run's flock process: it cancels and cleans up, as with Ctrl-C |
 | `/api/fleet/machines/{name}/drain` `{drain}` | `flock fleet drain <name> [--off]` |
 | `/api/fleet/doctor` `{repo?}` | `flock fleet doctor`, as JSON |
+| `/api/fleet/machines/{name}/wake` | `flock fleet wake <name>` (a machine with a MAC in machines.json) |
 
 ## Decisions
 
@@ -124,14 +134,37 @@ Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
    fleet: no grain or protocol change.
 10. **The doctor runs in `flock ui`'s directory** (the repository it checks .NET and tools for), on demand, because it
     SSHes to every machine.
+11. **Network figures come from what the runs already record** (round 12). `codeTransferred` and `toolsInstalled` now
+    say where the bytes came from (`sources`): the client had that per peer (`SyncReport.FromPeers`) and the agent
+    per browser, and only wrote totals or text. Live rates are two readings of each machine's cluster counters
+    (`IContentGrain.Traffic`, what `flock fleet traffic` reads), at least 2 s apart, taken whenever the fleet view is
+    sampled; a machine that does not answer in 3 s has no reading that time. A restarted agent's counters start
+    again, and the rate with them.
+12. **Wake-on-LAN from the page is a button, not automatic.** It sends what `flock fleet wake` sends; `wakeOnRun`
+    stays the owner's fleet.json switch (decision 41 of fleet.md).
+13. **No current test per shard** (round 12): see below.
 
 ## Not built, or degraded
 
-- **Current test per shard:** no data. Shards run `dotnet test` with the TRX logger and the TRX arrives when the shard
-  ends; nothing reports tests as they run. The timeline shows elapsed against the estimate instead. Doing it needs
-  a test logger that streams results from each machine: a change to the run path, not the UI.
-- **Bytes of a push run's transfer:** a push run's `codeTransferred` has the time but not the size (the size is
-  only in the log); the card shows what the event has. The networking work (fleet-orleans) changes transfers anyway.
+- **Current test per shard:** not built; it is not cheap or safe in the run path as it is. What it would take:
+  - *A source of "test started".* The shard runs `dotnet test` with only the TRX logger (`TestRun.ShardCommand`).
+    VSTest's console logger prints a test when it has *finished*, not when it starts, so the best it gives is the
+    last finished test and a count. A real "now running" needs flock's own VSTest logger assembly shipped to every
+    machine and passed with `--test-adapter-path`, coupled to each repository's test SDK version.
+  - *Reading it while the shard runs.* The job's output goes to `$FLOCK_HOME/runs/<run>/<job>.log` on the machine
+    and is read once, at the end (`Remote.RunJobAsync`, the last 80 lines on failure). SSH mode would need another
+    connection per shard every few seconds to tail it.
+  - *Carrying it to the client.* In fleet mode agents' events go through `IRunGrain.AppendEvents`, and every call
+    writes the run's whole state, its event list included, to Redis (`MutateAsync` → `WriteStateAsync`). One
+    progress event per shard every few seconds (NEXT: 12 shards over about 500 s, about 1,200 events) would mean
+    as many writes of a growing state, during the run, on the store every machine depends on. A safe version needs
+    an unpersisted side channel on the run grain (or a stream), which is a protocol change.
+
+  The timeline shows each running shard's time against its estimate (shaded, hatched past it) instead.
+- **Client traffic:** the client logs its own cluster traffic and result bytes but writes no event for them; the
+  run's network header sums the machines' sources instead.
+- **Browsers in the sandbox:** the sandbox's sample requires no Playwright browser, so the Browsers column stays empty
+  there (tested with an API test).
 - **Sparkline history across restarts of `flock ui`:** kept in memory only.
 - **Starting runs on Windows:** returns an error (`setsid` and `kill` are POSIX).
 - **Failed tests across runs** in History: events carry flaky test names but not failed ones (those are in each run's
@@ -166,6 +199,8 @@ and, with `--fail`, a Billing test that always fails.
 
 ```sh
 sandbox/ui/ui-fleet.sh setup && sandbox/ui/ui-fleet.sh up
+sandbox/ui/ui-fleet.sh stop agent-c; sandbox/ui/ui-fleet.sh run   # a and b build and offer their packages
+sandbox/ui/ui-fleet.sh start agent-c              # its own empty NuGet folder: the next run copies from a peer
 sandbox/ui/ui-fleet.sh run                        # a passing run with one flaky test
 sandbox/ui/ui-fleet.sh run --fail                 # a failed test and retries
 PLAN=plan-12.json sandbox/ui/ui-fleet.sh run      # 12 shards: long enough to watch live
