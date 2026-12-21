@@ -56,8 +56,9 @@ public sealed class ContentDistributionTests(FleetClusterFixture fixture) : IDis
 
         // Both machines at once: whatever one gets from the client, the other copies from it.
         var reports = await Task.WhenAll(content.SyncAsync(m1, CancellationToken.None), content.SyncAsync(m2, CancellationToken.None));
-        Assert.Equal(Distinct(manifest) + 2 * manifestBytes, reports.Sum(r => r.FromClient));
-        Assert.Equal(Distinct(manifest), reports.Sum(r => r.FromPeers.Values.Sum()));
+        // The manifest too: the second machine copies it from the first.
+        Assert.Equal(Distinct(manifest) + manifestBytes, reports.Sum(r => r.FromClient));
+        Assert.Equal(Distinct(manifest) + manifestBytes, reports.Sum(r => r.FromPeers.Values.Sum()));
         foreach (var m in new[] { m1, m2 })
             Assert.Empty(StoreOf(m).Missing([.. manifest.Ids, content.ManifestId]));
 
@@ -74,6 +75,9 @@ public sealed class ContentDistributionTests(FleetClusterFixture fixture) : IDis
         var next = new ContentDistribution(Grains, repo, nextManifest, "run-b");
         var r = await next.SyncAsync(m1, CancellationToken.None);
         Assert.Equal(2, r.Files);
+        // The second machine gets both from the first: nothing more from the client.
+        var r2 = await next.SyncAsync(m2, CancellationToken.None);
+        Assert.Equal((2, 0L), (r2.Files, r2.FromClient));
         Assert.Equal(nextManifest.Ids.Count() + 1 - 2, r.AlreadyThere);
         var again = await next.SyncAsync(m1, CancellationToken.None);
         Assert.Equal(0, again.Files);

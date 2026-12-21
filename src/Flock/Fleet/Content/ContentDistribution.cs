@@ -68,37 +68,37 @@ public sealed class ContentDistribution
         var badPeers = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            // The manifest goes alone and first: with it the agent knows what to wait for.
-            if (remaining.Contains(ManifestId))
+            // The manifest goes alone and first (with it the agent knows what to wait for), from a machine that has it
+            // already when there is one: on a daily run it is most of what changes.
+            var manifestFirst = remaining.Remove(ManifestId) ? new HashSet<string>(StringComparer.Ordinal) { ManifestId } : [];
+            foreach (var set in new[] { manifestFirst, remaining })
             {
-                fromClient += await UploadAsync(machine, [ManifestId], ct);
-                remaining.Remove(ManifestId);
-            }
-            while (remaining.Count > 0)
-            {
-                ct.ThrowIfCancellationRequested();
-                var (peers, upload) = Plan(machine, remaining, badPeers);
-                if (peers.Count == 0 && upload.Count == 0)
+                while (set.Count > 0)
                 {
-                    // All of it is on its way to another machine: copy it from there once it arrived.
-                    await Task.Delay(300, ct);
-                    continue;
+                    ct.ThrowIfCancellationRequested();
+                    var (peers, upload) = Plan(machine, set, badPeers);
+                    if (peers.Count == 0 && upload.Count == 0)
+                    {
+                        // All of it is on its way to another machine: copy it from there once it arrived.
+                        await Task.Delay(300, ct);
+                        continue;
+                    }
+                    var copies = peers.Select(async p =>
+                    {
+                        var (copied, bytes, error) = await CopyAsync(machine, p.Key, p.Value, ct);
+                        lock (fromPeers)
+                            fromPeers[p.Key] = fromPeers.GetValueOrDefault(p.Key) + bytes;
+                        if (error is not null)
+                            lock (badPeers)
+                                badPeers.Add(p.Key);
+                        return copied;
+                    }).ToList();
+                    var uploaded = UploadAsync(machine, upload, ct);
+                    await Task.WhenAll([uploaded, .. copies]);
+                    fromClient += await uploaded;
+                    lock (_gate)
+                        set.ExceptWith(_has[machine]);
                 }
-                var copies = peers.Select(async p =>
-                {
-                    var (copied, bytes, error) = await CopyAsync(machine, p.Key, p.Value, ct);
-                    lock (fromPeers)
-                        fromPeers[p.Key] = fromPeers.GetValueOrDefault(p.Key) + bytes;
-                    if (error is not null)
-                        lock (badPeers)
-                            badPeers.Add(p.Key);
-                    return copied;
-                }).ToList();
-                var uploaded = UploadAsync(machine, upload, ct);
-                await Task.WhenAll([uploaded, .. copies]);
-                fromClient += await uploaded;
-                lock (_gate)
-                    remaining.ExceptWith(_has[machine]);
             }
         }
         catch
