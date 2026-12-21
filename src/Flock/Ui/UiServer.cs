@@ -26,6 +26,12 @@ public sealed record UiOptions(int Port = UiCommand.DefaultPort, bool Lan = fals
     /// <summary><c>--fleet-file</c>, passed on to the runs the page starts.</summary>
     public string? FleetFile { get; init; }
 
+    /// <summary>
+    /// The secret a browser must hold (cookie, set from <c>?token=</c> in the URL flock ui prints) for the page's actions.
+    /// Null: <see cref="UiServer.LoadOrCreateToken"/> of the state directory. Not used with <see cref="Lan"/>.
+    /// </summary>
+    public string? ActionToken { get; init; }
+
     /// <summary>How often the fleet is sampled for the sparklines while a page is open.</summary>
     public TimeSpan FleetSampleInterval { get; init; } = TimeSpan.FromSeconds(5);
 }
@@ -46,6 +52,8 @@ public static class UiCommand
         WebApplication app;
         try
         {
+            if (!o.Lan)
+                o = o with { ActionToken = o.ActionToken ?? UiServer.LoadOrCreateToken(o.StateDir ?? StateDir.Default) };
             app = UiServer.Build(o);
             await app.StartAsync(ct);
         }
@@ -56,7 +64,9 @@ public static class UiCommand
         }
 
         var port = UiServer.BoundPort(app);
-        stdout.WriteLine($"flock ui: http://localhost:{port}");
+        // The token lets this browser start and stop runs and drain machines (a cookie from then on); without it the
+        // page is read-only. It stays the same across restarts (in the state directory, readable only by you).
+        stdout.WriteLine(o.Lan ? $"flock ui: http://localhost:{port}" : $"flock ui: http://localhost:{port}/?token={o.ActionToken}");
         if (o.Lan)
             foreach (var ip in UiServer.LanAddresses())
                 stdout.WriteLine($"flock ui: http://{ip}:{port} (LAN)");
@@ -107,6 +117,9 @@ public static class UiServer
 
         if (!o.Lan)
             app.Use(RejectForeignHosts);
+        var token = o.Lan ? null : o.ActionToken ?? LoadOrCreateToken(store.Root);
+        if (token is not null)
+            app.Use((http, next) => TakeToken(http, next, token));
 
         var fleet = o.Fleet ?? new NoFleetSource();
         var history = new RunHistory(store);
@@ -126,9 +139,10 @@ public static class UiServer
         if (o.Fleet is not null)
             _ = SampleFleetAsync(fleet, samples, () => DateTimeOffset.UtcNow - lastSeen < TimeSpan.FromMinutes(5), o.FleetSampleInterval, stopping);
 
-        app.MapGet("/api/config", () => HttpResults.Json(new
+        app.MapGet("/api/config", (HttpContext http) => HttpResults.Json(new
         {
-            actions = !o.Lan,
+            actions = Unlocked(http, token),
+            locked = !o.Lan && !Unlocked(http, token),
             version = Flock.Fleet.FleetProtocol.FlockVersion,
             build = Flock.Fleet.FleetProtocol.FlockBuild,
             protocol = Flock.Fleet.FleetProtocol.Version,
@@ -141,7 +155,7 @@ public static class UiServer
 
         app.MapPost("/api/fleet/machines/{name}/drain", async (string name, HttpContext http, CancellationToken ct) =>
         {
-            if (Refuse(http, o) is { } refused)
+            if (Refuse(http, o, token) is { } refused)
                 return refused;
             var body = await ReadBodyAsync(http, ct);
             var drain = body.TryGetProperty("drain", out var d) && d.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
@@ -153,7 +167,7 @@ public static class UiServer
 
         app.MapPost("/api/fleet/doctor", async (HttpContext http, CancellationToken ct) =>
         {
-            if (Refuse(http, o) is { } refused)
+            if (Refuse(http, o, token) is { } refused)
                 return refused;
             var body = await ReadBodyAsync(http, ct);
             var repo = body.TryGetProperty("repo", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.String ? r.GetString() : null;
@@ -187,7 +201,7 @@ public static class UiServer
 
         app.MapPost("/api/runs", async (HttpContext http, CancellationToken ct) =>
         {
-            if (Refuse(http, o) is { } refused)
+            if (Refuse(http, o, token) is { } refused)
                 return refused;
             var body = await ReadBodyAsync(http, ct);
             string? Str(string name) => body.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
@@ -199,7 +213,7 @@ public static class UiServer
 
         app.MapPost("/api/runs/{id}/stop", (string id, HttpContext http) =>
         {
-            if (Refuse(http, o) is { } refused)
+            if (Refuse(http, o, token) is { } refused)
                 return refused;
             return actions.Stop(id) is { } error
                 ? HttpResults.Json(new { error }, EventJson.Options, statusCode: StatusCodes.Status409Conflict)
@@ -317,16 +331,68 @@ public static class UiServer
     /// (a header a cross-site form cannot send without a CORS preflight, which this server never answers), and an
     /// <c>Origin</c>, when the browser sends one, that is this server.
     /// </summary>
-    private static IResult? Refuse(HttpContext http, UiOptions o)
+    private static IResult? Refuse(HttpContext http, UiOptions o, string? token)
     {
-        if (o.Lan)
+        if (o.Lan || token is null)
             return HttpResults.Json(new { error = "flock ui --lan is read-only" }, EventJson.Options, statusCode: StatusCodes.Status403Forbidden);
+        if (!Unlocked(http, token))
+            return HttpResults.Json(new { error = "read-only in this browser: open the URL flock ui printed (with ?token=) once" }, EventJson.Options,
+                statusCode: StatusCodes.Status403Forbidden);
         if (http.Request.Headers["X-Flock-Action"] != "1")
             return HttpResults.Json(new { error = "missing X-Flock-Action header" }, EventJson.Options, statusCode: StatusCodes.Status403Forbidden);
         var origin = http.Request.Headers.Origin.ToString();
         if (origin.Length > 0 && (!Uri.TryCreate(origin, UriKind.Absolute, out var u) || u.Authority != http.Request.Host.Value))
             return HttpResults.Json(new { error = "cross-origin request" }, EventJson.Options, statusCode: StatusCodes.Status403Forbidden);
         return null;
+    }
+
+    public const string TokenCookie = "flock-ui";
+
+    /// <summary>
+    /// The action token of a state directory: <c>ui-token</c> there (created with mode 0600), so a browser's cookie stays
+    /// valid across restarts of flock ui while other local users, who cannot read the file, cannot act.
+    /// </summary>
+    public static string LoadOrCreateToken(string stateDir)
+    {
+        var path = Path.Combine(stateDir, "ui-token");
+        try
+        {
+            if (File.Exists(path) && File.ReadAllText(path).Trim() is { Length: >= 32 } existing && existing.All(char.IsAsciiHexDigit))
+                return existing;
+            Directory.CreateDirectory(stateDir);
+            var token = Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+            var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var w = new StreamWriter(path, System.Text.Encoding.ASCII, options))
+                w.Write(token);
+            return token;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // No writable state directory: a token for this process only.
+            return Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+        }
+    }
+
+    private static bool Unlocked(HttpContext http, string? token) =>
+        token is not null && http.Request.Cookies.TryGetValue(TokenCookie, out var c) && Same(c, token);
+
+    private static bool Same(string a, string b) =>
+        System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(a), System.Text.Encoding.UTF8.GetBytes(b));
+
+    /// <summary><c>?token=</c> with the right token: remember it in a cookie and go to the same page without it.</summary>
+    private static Task TakeToken(HttpContext http, Func<Task> next, string token)
+    {
+        if (http.Request.Method != HttpMethods.Get || http.Request.Query["token"].ToString() is not { Length: > 0 } given)
+            return next();
+        if (Same(given, token))
+            http.Response.Cookies.Append(TokenCookie, token, new CookieOptions
+            {
+                HttpOnly = true, SameSite = SameSiteMode.Strict, Path = "/", MaxAge = TimeSpan.FromDays(400), IsEssential = true,
+            });
+        http.Response.Redirect(http.Request.PathBase + http.Request.Path);
+        return Task.CompletedTask;
     }
 
     private static readonly System.Text.Json.JsonElement EmptyBody = System.Text.Json.JsonDocument.Parse("{}").RootElement.Clone();

@@ -1,11 +1,13 @@
 // Screenshots of flock ui for docs/ui.md and reviews: every page in both themes, at laptop and phone width.
-//   node sandbox/ui/shots.mjs <base-url> <out-dir> [path ...]     (needs the playwright package: npm i playwright)
+//   node sandbox/ui/shots.mjs <url flock ui printed> <out-dir> [path ...]     (needs the playwright package: npm i playwright)
+// The URL's ?token= unlocks the page's actions (Start run, Stop, Drain, doctor) for the screenshots.
 // Default paths: /, /fleet, /history. Prints console errors, failed requests and pages wider than the screen, and
 // exits 1 when there were any.
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 
-const [base = "http://localhost:5280", out = "shots", ...paths] = process.argv.slice(2);
+const [url = "http://localhost:5280", out = "shots", ...paths] = process.argv.slice(2);
+const base = new URL(url).origin;
 const pages = paths.length ? paths : ["/", "/fleet", "/history"];
 mkdirSync(out, { recursive: true });
 
@@ -22,9 +24,11 @@ for (const size of sizes) {
   for (const theme of themes) {
     const context = await browser.newContext({ ...size, colorScheme: theme });
     const page = await context.newPage();
+    if (new URL(url).searchParams.has("token")) await page.goto(url, { waitUntil: "load" });
     page.on("console", (m) => { if (m.type() === "error") { problems++; console.log(`console error (${size.name}/${theme}): ${m.text()}`); } });
     page.on("pageerror", (e) => { problems++; console.log(`page error (${size.name}/${theme}): ${e.message}`); });
-    page.on("requestfailed", (r) => { if (!r.url().includes("/stream")) { problems++; console.log(`request failed: ${r.url()} ${r.failure()?.errorText}`); } });
+    // ERR_ABORTED: a request the next goto cancelled, not a failure.
+    page.on("requestfailed", (r) => { if (!r.url().includes("/stream") && r.failure()?.errorText !== "net::ERR_ABORTED") { problems++; console.log(`request failed: ${r.url()} ${r.failure()?.errorText}`); } });
     for (const path of pages) {
       await page.goto(base + path, { waitUntil: "domcontentloaded" });
       await page.waitForTimeout(path.startsWith("/fleet") ? 3500 : 2200);

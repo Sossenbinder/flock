@@ -2,7 +2,7 @@
 // Routes: / (follows the newest active run), /runs/{id}, /fleet, /history.
 
 import { S, hooks } from "./state.js";
-import { $, esc, narrow, getJson, postJson, copyText, toast, copyBox } from "./util.js";
+import { $, esc, narrow, getJson, postJson, copyText, toast, copyBox, shellQuote } from "./util.js";
 import { loadRuns, select, renderRunsShell, renderRunPage, scheduleRender, openShard, openDrawer, closeDrawer, stopRun, runState } from "./run.js";
 import { loadFleet, renderFleetShell, renderFleet, drain, runDoctor } from "./fleet.js";
 import { loadHistory, renderHistoryShell } from "./history.js";
@@ -110,7 +110,7 @@ async function openStart() {
     local: "Only this machine.",
   };
   const update = () => {
-    $("start-cmd").innerHTML = copyBox(`cd ${input.value || "<repo>"} && ${S.config.testCommand[mode] ?? `flock test --${mode}`}`);
+    $("start-cmd").innerHTML = copyBox(`cd ${input.value ? shellQuote(input.value) : "<repo>"} && ${S.config.testCommand[mode] ?? `flock test --${mode}`}`);
     $("start-mode-help").textContent = help[mode];
     for (const b of document.querySelectorAll("#start-mode [data-mode]")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
   };
@@ -231,6 +231,7 @@ window.addEventListener("popstate", () => show(location.pathname));
 (async () => {
   try { S.config = { ...S.config, ...(await getJson("/api/config")) }; } catch { /* read-only defaults */ }
   $("start-run").hidden = !S.config.actions;
+  $("locked").hidden = !S.config.locked;
   if (S.route === "fleet") renderFleet();
 })();
 

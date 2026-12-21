@@ -121,6 +121,11 @@ export function tickValues(span) {
   return out;
 }
 
+/** One word for a POSIX shell (as the server's UiActions.ShellQuote). */
+export function shellQuote(a) {
+  return /^[A-Za-z0-9_\-./=:,+@%]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`;
+}
+
 export function projectName(path) {
   return (path || "").split("/").pop().replace(/\.csproj$/, "");
 }

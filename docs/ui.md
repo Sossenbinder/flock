@@ -6,9 +6,14 @@ files `flock test` writes, so runs never depend on it. On loopback it can also s
 run the fleet doctor.
 
 ```sh
-flock ui                     # http://localhost:5180
+flock ui                     # prints http://localhost:5180/?token=…: open that once per browser
 flock ui --lan               # also on the LAN, read-only
 ```
+
+The page's actions need the token flock ui prints in its URL. Opening that URL once stores it in a cookie (HttpOnly,
+SameSite=Strict) and drops it from the address bar; the token stays the same across restarts (`<state>/ui-token`,
+mode 0600). Without it, e.g. from the run URL `flock test` prints, the page is the same but read-only (a "read-only"
+badge says how to unlock it).
 
 ![Live run](ui/run-live-dark.png)
 
@@ -37,6 +42,8 @@ Three tabs (a bottom tab bar on a phone), and a theme switch (auto, dark, light;
   puts them. Click a failed block for that attempt's failed tests. Fleet machines show a CPU sparkline from the run's
   `machineStatus` events and the code transfer's size and time. On a phone the timeline becomes one list per machine.
 - **Flaky:** the tests that failed, then passed on retry.
+
+<img src="ui/run-failed-phone-light.png" alt="A failed run on a phone" width="300">
 
 ### Fleet: `/fleet`
 
@@ -95,10 +102,11 @@ Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
 
 1. **No framework, no build step.** The page is five small ES modules and one stylesheet, embedded as before. It
    stays dependency-free and CI needs nothing new. Charts are hand-written SVG.
-2. **Actions only on loopback, and only from the page.** `--lan` stays read-only (403 on every action; the buttons are
-   hidden). On loopback a POST needs the `X-Flock-Action` header, which a cross-site form cannot send (a script would
+2. **Actions only on loopback, only from the page, only with the token.** `--lan` stays read-only (403 on every
+   action; the buttons are hidden). On loopback a POST needs the token cookie (other local users can reach loopback
+   too, but cannot read `ui-token`), the `X-Flock-Action` header, which a cross-site form cannot send (a script would
    need a CORS preflight this server never answers), and an `Origin`, when sent, that is this server. Host header
-   checks (DNS rebinding) are as before.
+   checks (DNS rebinding) are as before. Reading stays open on loopback, as before.
 3. **Draining is fleet state, set by the machine grain.** `MachineStatus` gets an appended `Draining` (wire-compatible),
    filled by `MachineGrain` from its drain flag on every report and pushed to the fleet grain at once on a change, so
    `flock fleet status` (state `draining`) and the page see it immediately. A drain still lasts until the agent's
@@ -129,6 +137,26 @@ Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
 - **Failed tests across runs** in History: events carry flaky test names but not failed ones (those are in each run's
   TRX files); History shows failed shards per run and the flakiest tests.
 
+## Review
+
+The layout and information hierarchy were proposed by a Fable agent from the code before building (routes, what is
+primary per page, which wishes the data cannot feed: current test per shard, draining, push bytes). A second Fable
+agent reviewed the code diff; all eleven findings were fixed:
+
+| Finding | Fix |
+| --- | --- |
+| Any local process could start runs, stop them and drain machines through loopback | the token cookie (decision 2); test `Actions_need_the_token_cookie_which_the_printed_url_sets` |
+| History and Fleet stayed blank after navigating away and back (render cache not reset for the new element) | cache reset with the page |
+| A killed run older than the list's 20 showed as running forever | the stream's end without `runFinished` means interrupted |
+| A machine name was not escaped in the queue chip's tooltip | escaped |
+| An unknown run id showed "Loading" above the previous run's panels | "No run …" and the panels cleared |
+| Fleet, history and run-list polls could pile up behind a slow fleet | one request at a time per poll |
+| Drain button stayed disabled after a failed drain | card drawn again after the call |
+| `flock fleet status` column too narrow for `draining*` | STATE column 9 wide |
+| `flock fleet doctor` printed nothing until all machines were checked | header and store line print first again |
+| sandbox agents got an empty NuGet cache (`HOME` changed before `$HOME` was read) | resolved first |
+| the copied start command did not quote the repository path | quoted |
+
 ## Working on it
 
 `sandbox/ui/ui-fleet.sh` runs a small fleet on this machine without touching `~/.config/flock` or the fleet sandbox:
@@ -142,9 +170,10 @@ sandbox/ui/ui-fleet.sh run                        # a passing run with one flaky
 sandbox/ui/ui-fleet.sh run --fail                 # a failed test and retries
 PLAN=plan-12.json sandbox/ui/ui-fleet.sh run      # 12 shards: long enough to watch live
 sandbox/ui/ui-fleet.sh drain agent-b; sandbox/ui/ui-fleet.sh stop agent-c
-sandbox/ui/ui-fleet.sh ui                         # http://localhost:5280
-node sandbox/ui/shots.mjs http://localhost:5280 shots / /fleet /history   # both themes, laptop and phone
+sandbox/ui/ui-fleet.sh ui                         # prints http://localhost:5280/?token=…
+node sandbox/ui/shots.mjs '<that URL>' shots / /fleet /history   # both themes, laptop and phone
 ```
 
-`shots.mjs` needs the `playwright` package (`npm i playwright` in a scratch directory) and fails on console errors.
+`shots.mjs` needs the `playwright` package (`npm i playwright` in a scratch directory; `FLOCK_UI_CHROME` points it at
+another Chromium) and fails on console errors, failed requests and pages wider than the screen.
 API tests: `tests/Flock.Tests/UiApiTests.cs` and `UiServerTests.cs`; the drain flag in `RunGrainTests`.

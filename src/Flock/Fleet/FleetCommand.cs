@@ -75,7 +75,7 @@ public static class FleetCommand
         var machines = await fleet.GetMachines();
         var runs = await fleet.GetActiveRuns();
         stdout.WriteLine($"fleet {c.Config.OrleansClusterId} via {c.Config.Redis}: {machines.Count(m => m.Online)} of {machines.Length} machine(s) online");
-        stdout.WriteLine($"{"MACHINE",-12} {"STATE",-8} {"SLOTS",-6} {"CPUS",-5} {"CPU",-5} {"FREE MB",-8} {"DOCKER",-7} {"DOTNET",-10} {"VERSION",-8} ENVIRONMENTS");
+        stdout.WriteLine($"{"MACHINE",-12} {"STATE",-9} {"SLOTS",-6} {"CPUS",-5} {"CPU",-5} {"FREE MB",-8} {"DOCKER",-7} {"DOTNET",-10} {"VERSION",-8} ENVIRONMENTS");
         foreach (var m in machines)
         {
             var s = m.Status;
@@ -85,7 +85,7 @@ public static class FleetCommand
             if (state is "online" or "draining" && s.Transient)
                 state += "*";
             var envs = s.Environments.Length == 0 ? "-" : string.Join(" ", s.Environments.Select(e => $"{e.Repo}/{e.EnvKey}:{(e.Ready ? "warm" : e.Alive ? "starting" : "down")}"));
-            stdout.WriteLine($"{s.Name,-12} {state,-8} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version,-8} {envs}");
+            stdout.WriteLine($"{s.Name,-12} {state,-9} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version,-8} {envs}");
             if (s.Tools is { Length: > 0 } || s.MissingTools is { Length: > 0 })
                 stdout.WriteLine($"{"",-12} tools: {string.Join(" ", (s.Tools ?? []).Concat((s.MissingTools ?? []).Select(t => "!" + t)))}");
         }

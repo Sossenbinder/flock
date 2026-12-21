@@ -130,7 +130,9 @@ start_agent() {
   if [ -f "$dir/pid" ] && kill -0 "$(cat "$dir/pid")" 2>/dev/null; then echo "$n already running"; return; fi
   echo "$n" > "$dir/name"
   # setsid: the agent outlives this script; its own HOME keeps it away from ~/.config/flock.
-  HOME="$dir/home" NUGET_PACKAGES="${NUGET_PACKAGES:-$HOME/.nuget/packages}" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+  # The shared NuGet cache of the real home, resolved before HOME changes (prefix assignments apply left to right).
+  local nuget="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
+  HOME="$dir/home" NUGET_PACKAGES="$nuget" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     FLOCK_FLEET_FILE="$dir/fleet.json" FLOCK_ORLEANS_LOG=Warning \
     setsid dotnet "$out/Flock.dll" agent >"$dir/agent.log" 2>&1 < /dev/null &
   echo $! > "$dir/pid"

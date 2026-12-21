@@ -4,19 +4,25 @@
 import { S } from "./state.js";
 import { $, esc, plural, fmtDur, fmtDay, getJson } from "./util.js";
 
+let loading = false;
+
 export async function loadHistory() {
-  if (S.route !== "history") return;
+  if (S.route !== "history" || loading) return;
+  loading = true;
   try {
     const q = S.historyRepo ? `?repo=${encodeURIComponent(S.historyRepo)}` : "";
     S.history = await getJson(`/api/history${q}`);
   } catch (err) {
     S.history = { error: err.message, runs: [], slowestClasses: [], flakiestTests: [], repos: [] };
+  } finally {
+    loading = false;
   }
   if (S.route === "history") renderHistory();
 }
 
 export function renderHistoryShell(page) {
   page.innerHTML = `<div class="narrow-page" id="history"></div>`;
+  lastHtml = "";
   renderHistory();
 }
 

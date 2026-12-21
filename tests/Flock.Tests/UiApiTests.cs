@@ -12,6 +12,8 @@ namespace Flock.Tests;
 /// </summary>
 public sealed class UiApiTests : IAsyncLifetime
 {
+    private const string Token = "0123456789abcdef0123456789abcdef";
+
     private readonly TempDir _state = new();
     private readonly TempDir _repo = new();
     private readonly FakeFleet _fleet = new();
@@ -25,6 +27,7 @@ public sealed class UiApiTests : IAsyncLifetime
         _app = UiServer.Build(new UiOptions(Port: 0, StateDir: _state.Path)
         {
             Fleet = _fleet,
+            ActionToken = Token,
             PollInterval = TimeSpan.FromMilliseconds(50),
             FleetSampleInterval = TimeSpan.FromMilliseconds(50),
         });
@@ -160,6 +163,46 @@ public sealed class UiApiTests : IAsyncLifetime
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Actions_need_the_token_cookie_which_the_printed_url_sets()
+    {
+        // Another local user can reach loopback too, but not the token.
+        using var noCookie = new HttpRequestMessage(HttpMethod.Post, "/api/fleet/machines/m1/drain") { Content = JsonContent.Create(new { drain = true }) };
+        noCookie.Headers.Add("X-Flock-Action", "1");
+        var refused = await _http.SendAsync(noCookie, Ct);
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Contains("token", await ErrorOf(refused));
+        using (var config = JsonDocument.Parse(await _http.GetStringAsync("/api/config", Ct)))
+        {
+            Assert.False(config.RootElement.GetProperty("actions").GetBoolean());
+            Assert.True(config.RootElement.GetProperty("locked").GetBoolean());
+        }
+
+        using var handler = new HttpClientHandler { AllowAutoRedirect = false };
+        using var browser = new HttpClient(handler) { BaseAddress = _http.BaseAddress };
+        var wrong = await browser.GetAsync("/fleet?token=nope", Ct);
+        Assert.Equal(HttpStatusCode.Redirect, wrong.StatusCode);
+        Assert.False(wrong.Headers.Contains("Set-Cookie"));
+        var right = await browser.GetAsync($"/fleet?token={Token}", Ct);
+        Assert.Equal(HttpStatusCode.Redirect, right.StatusCode);
+        Assert.Equal("/fleet", right.Headers.Location?.OriginalString);
+        var cookie = Assert.Single(right.Headers.GetValues("Set-Cookie"));
+        Assert.StartsWith($"{UiServer.TokenCookie}={Token}", cookie);
+        Assert.Contains("httponly", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=strict", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(_fleet.Drains);
+    }
+
+    [Fact]
+    public void The_token_is_kept_in_the_state_directory_for_its_owner_only()
+    {
+        var first = UiServer.LoadOrCreateToken(_state.Path);
+        Assert.Equal(32, first.Length);
+        Assert.Equal(first, UiServer.LoadOrCreateToken(_state.Path));
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(_state.Path, "ui-token")));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task With_lan_the_page_is_read_only()
     {
         await using var app = UiServer.Build(new UiOptions(Port: 0, Lan: true, StateDir: _state.Path) { Fleet = _fleet });
@@ -249,6 +292,7 @@ public sealed class UiApiTests : IAsyncLifetime
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
         req.Headers.Add("X-Flock-Action", "1");
+        req.Headers.Add("Cookie", $"{UiServer.TokenCookie}={Token}");
         if (origin is not null)
             req.Headers.Add("Origin", origin);
         return await _http.SendAsync(req, Ct);

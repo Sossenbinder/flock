@@ -43,7 +43,12 @@ public static class FleetDoctor
         Report report;
         try
         {
-            report = await CheckAsync(fleetFile, names, Environment.CurrentDirectory, ct);
+            // The store's line comes first, before the (slower) SSH checks of the machines.
+            report = await CheckAsync(fleetFile, names, Environment.CurrentDirectory, ct, (header, store) =>
+            {
+                stdout.WriteLine(header);
+                Print(stdout, [store]);
+            });
         }
         catch (DoctorException ex)
         {
@@ -51,8 +56,6 @@ public static class FleetDoctor
             return ExitCodes.Usage;
         }
 
-        stdout.WriteLine(report.Header);
-        Print(stdout, [report.Store]);
         if (report.Empty is { } empty)
         {
             stdout.WriteLine(empty);
@@ -77,7 +80,9 @@ public static class FleetDoctor
     /// Checks the store and the machines of machines.json (all, or <paramref name="names"/>), read-only. .NET and tools
     /// are checked for the repository at <paramref name="repoDir"/> when it is one, else for flock itself.
     /// </summary>
-    public static async Task<Report> CheckAsync(string? fleetFile, IReadOnlyList<string> names, string? repoDir, CancellationToken ct)
+    /// <param name="storeChecked">Called with the header and the store's check as soon as they are known.</param>
+    public static async Task<Report> CheckAsync(string? fleetFile, IReadOnlyList<string> names, string? repoDir, CancellationToken ct,
+        Action<string, Check>? storeChecked = null)
     {
         FleetConfig cfg;
         FleetTls tls;
@@ -104,6 +109,7 @@ public static class FleetDoctor
             ? new Check("store", false, $"{sp}: {cfg.Redis}", "flock fleet init --store-ssh <user@server> (starts Redis there again)")
             : new Check("store", true, $"answers at {cfg.Redis}");
         var header = $"fleet {cfg.ClusterId} (this flock: {FleetProtocol.FlockVersion}, build {FleetProtocol.FlockBuild}, protocol {FleetProtocol.Version})";
+        storeChecked?.Invoke(header, store);
         if (todo.Count == 0)
             return new Report(header, store, "", [],
                 $"no machines in {MachineRegistry.PathFor(fleetFile)}; flock fleet add-machine records each machine it sets up");

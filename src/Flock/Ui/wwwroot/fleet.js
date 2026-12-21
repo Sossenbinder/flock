@@ -4,18 +4,25 @@
 import { S } from "./state.js";
 import { $, esc, plural, fmtDur, fmtAgo, fmtBytes, fmtTime, getJson, postJson, copyBox, toast, sparkline, pct } from "./util.js";
 
+let loading = false;
+
 export async function loadFleet() {
-  if (S.route !== "fleet") return;
+  // One request at a time: a fleet that is slow to answer must not pile up polls (and block the run's stream).
+  if (S.route !== "fleet" || loading) return;
+  loading = true;
   try {
     S.fleet = await getJson("/api/fleet");
   } catch (err) {
     S.fleet = { problem: `flock ui is not answering (${err.message})`, machines: [], runs: [] };
+  } finally {
+    loading = false;
   }
   if (S.route === "fleet") renderFleet();
 }
 
 export function renderFleetShell(page) {
   page.innerHTML = `<div class="narrow-page" id="fleet"></div>`;
+  lastHtml.value = "";
   renderFleet();
 }
 
@@ -164,6 +171,8 @@ export async function drain(name, on) {
   } catch (err) {
     toast(`Could not ${on ? "drain" : "undrain"} ${name}: ${err.message}`, { error: true });
   }
+  lastHtml.value = ""; // the button was disabled by the click: draw the card again even if nothing else changed
+  renderFleet();
   loadFleet();
 }
 

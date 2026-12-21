@@ -139,7 +139,7 @@ flock env down [--host a,b]       # stop their AppHosts (persistent containers k
 ```
 
 ```sh
-flock ui                          # runs, fleet and history at http://localhost:5180
+flock ui                          # runs, fleet and history; prints http://localhost:5180/?token=… (the token unlocks actions)
          [--port 5180]
          [--lan]                  # listen on 0.0.0.0 and print the LAN URLs (read-only)
 ```
@@ -164,7 +164,8 @@ start it before, during or after a run, the run itself never depends on it. Thre
   tools; warm environments; last code transfer), Drain/Undrain, and `flock fleet doctor` with copyable fixes.
 - **History:** wall time per run, pass rate, slowest classes and flakiest tests across runs.
 
-On loopback the page can also start `flock test` in a repository (auto, fleet, SSH or local). `--lan` is read-only.
+On loopback, in a browser that opened the URL `flock ui` printed (it carries a token), the page can also start `flock
+test` in a repository (auto, fleet, SSH or local), stop runs and drain machines. `--lan` is read-only.
 Light and dark themes; it works on a phone. Event format and API: [docs/events.md](docs/events.md), [docs/ui.md](docs/ui.md).
 
 ## Fleet mode (Orleans)

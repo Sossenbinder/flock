@@ -800,6 +800,8 @@ select, input[type="text"] {
   #theme .label { display: none; }
   .failures-head .cmd { margin-left: 0; width: 100%; }
   .machines { grid-template-columns: 1fr; }
+  .list .li { grid-template-columns: minmax(0, 1fr); }
+  .list .li .sub { grid-column: 1; }
   .summary-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .drawer { width: 100vw; }
   .page-head .actions { margin-left: 0; width: 100%; }

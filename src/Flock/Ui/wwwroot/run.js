@@ -165,7 +165,9 @@ const clickable = (a) => a.end != null && ["failed", "timedOut", "retried"].incl
 export function runState(m) {
   if (m.finished) return m.finished.outcome || "failed";
   const listed = [...S.runs.active, ...S.runs.recent].find((r) => r.runId === m.id);
-  return listed?.state ?? "running";
+  if (listed) return listed.state;
+  // The stream ended without runFinished: its flock process is gone (an older run than the list shows).
+  return m.ended ? "interrupted" : "running";
 }
 
 // ------------------------------------------------------------------ forecast
@@ -222,6 +224,8 @@ export function forecast(m, now) {
   const queued = [...m.queue.values()].map((q) => ({ ...q, est: estimate(q.shard, q.attempt, q.retriedTests) }));
   if (queued.some((q) => q.est == null)) return null;
   if (!running && !queued.length) return null;
+  // Still building: the builds' time is not in the estimates.
+  if (!m.attempts.size) guessed = true;
   queued.sort((p, q) => q.est - p.est);
   const planned = [];
   for (const q of queued) {
@@ -235,11 +239,17 @@ export function forecast(m, now) {
 
 // ------------------------------------------------------------------ run list
 
+let loadingRuns = false;
+
 export async function loadRuns() {
+  if (loadingRuns) return;
+  loadingRuns = true;
   try {
     S.runs = await getJson("/api/runs");
   } catch {
     return;
+  } finally {
+    loadingRuns = false;
   }
   if (S.follow && S.route === "runs") {
     const want = S.runs.active[0]?.runId ?? (S.selected ? null : S.runs.recent[0]?.runId);
@@ -316,13 +326,20 @@ export function select(id, { push = true, keepFollow = false } = {}) {
   src.addEventListener("end", () => {
     src.close();
     model.caughtUp = true;
+    model.ended = true;
     if (model.finished) loadRuns();
     // The rerun plan is written when the run ends.
     if (S.model === model) loadFailures(model, true);
     scheduleRender();
   });
-  src.onerror = () => {
-    if (src.readyState === EventSource.CLOSED) scheduleRender();
+  src.onerror = async () => {
+    if (src.readyState !== EventSource.CLOSED) return;
+    // The server answered with an error (no such run) instead of a stream.
+    try {
+      const r = await fetch(`/api/runs/${encodeURIComponent(id)}`, { method: "GET" });
+      if (r.status === 404) model.missing = true;
+    } catch { /* not answering: keep what we have */ }
+    scheduleRender();
   };
 }
 
@@ -400,7 +417,10 @@ export function renderRunPage() {
     return;
   }
   if (!m.info) {
-    setHtml($("run-head"), `<div class="placeholder">Loading run <span class="mono">${esc(m.id)}</span>…</div>`);
+    setHtml($("run-head"), m.missing
+      ? `<div class="placeholder">No run <span class="mono">${esc(m.id)}</span> in this machine's state directory.</div>`
+      : `<div class="placeholder">Loading run <span class="mono">${esc(m.id)}</span>…</div>`);
+    for (const id of ["run-failures", "run-timeline", "run-flaky"]) setHtml($(id), "");
     return;
   }
 
@@ -520,7 +540,7 @@ function renderQueue(m, fc) {
   return `<div class="section-title">Queued <span class="count">${queued.length}</span></div>
     <div class="queue">${queued.map((q) => {
       const p = when.get(key(q.shard, q.attempt));
-      return `<span class="chip ${q.attempt > 1 ? "retry" : ""}" title="${esc(q.shard)}${p ? `\nforecast: ${p.host}, about ${fmtHm(p.start)}` : ""}">${esc(q.shard)}${q.attempt > 1 ? ` · attempt ${q.attempt}${q.retriedTests ? ` · ${plural(q.retriedTests.length, "test")}` : ""}` : ""}</span>`;
+      return `<span class="chip ${q.attempt > 1 ? "retry" : ""}" title="${esc(`${q.shard}${p ? `\nforecast: ${p.host}, about ${fmtHm(p.start)}` : ""}`)}">${esc(q.shard)}${q.attempt > 1 ? ` · attempt ${q.attempt}${q.retriedTests ? ` · ${plural(q.retriedTests.length, "test")}` : ""}` : ""}</span>`;
     }).join("")}</div>`;
 }
 
