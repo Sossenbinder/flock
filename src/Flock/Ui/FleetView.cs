@@ -26,12 +26,20 @@ public sealed record FleetMachineRow(
     bool Draining = false,
     int Protocol = 0,
     string? Build = null,
-    bool Gone = false);
+    bool Gone = false,
+    Traffic? Traffic = null,
+    bool Registered = false);
+
+/// <summary>A machine's Wake-on-LAN setup from machines.json (<c>flock fleet wake</c>).</summary>
+public sealed record WakeInfo(string Mac, string? Broadcast);
 
 public sealed record FleetRunRow(string RunId, string RepoName, DateTimeOffset StartedAt);
 
 /// <summary>The fleet as <c>flock fleet status</c> reads it; <see cref="Problem"/> says why there is nothing to show.</summary>
-public sealed record FleetSnapshot(string? Cluster, string? Store, string? Problem, IReadOnlyList<FleetMachineRow> Machines, IReadOnlyList<FleetRunRow> Runs)
+/// <param name="Wake">Machines with a MAC address in machines.json, by name.</param>
+/// <param name="WakeOnRun">fleet.json <c>wakeOnRun</c>: flock test wakes offline registered machines.</param>
+public sealed record FleetSnapshot(string? Cluster, string? Store, string? Problem, IReadOnlyList<FleetMachineRow> Machines, IReadOnlyList<FleetRunRow> Runs,
+    IReadOnlyDictionary<string, WakeInfo>? Wake = null, bool WakeOnRun = false)
 {
     public static FleetSnapshot Unavailable(string problem, string? cluster = null, string? store = null) => new(cluster, store, problem, [], []);
 }
@@ -47,6 +55,9 @@ public interface IFleetSource : IAsyncDisposable
     /// <summary><c>flock fleet doctor</c>, with .NET and tools checked for <paramref name="repoDir"/>.</summary>
     Task<Flock.Fleet.FleetDoctor.Report> DoctorAsync(string? repoDir, CancellationToken ct) =>
         throw new Flock.Fleet.FleetDoctor.DoctorException("no fleet configured for this view");
+
+    /// <summary><c>flock fleet wake &lt;machine&gt;</c>. Null when the packet went out, else why not.</summary>
+    Task<string?> WakeAsync(string machine, CancellationToken ct) => Task.FromResult<string?>("no fleet");
 }
 
 /// <summary>
@@ -89,7 +100,9 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 var fleet = c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
                 var machines = await fleet.GetMachines().WaitAsync(TimeSpan.FromSeconds(10), ct);
                 var runs = await fleet.GetActiveRuns().WaitAsync(TimeSpan.FromSeconds(10), ct);
-                return Snapshot(c.Config.OrleansClusterId, c.Config.Redis, machines, runs, DateTimeOffset.UtcNow);
+                var traffic = await TrafficAsync(c, machines.Where(m => m.Online).Select(m => m.Status.Name), ct);
+                return WithRegistry(Snapshot(c.Config.OrleansClusterId, c.Config.Redis, machines, runs, DateTimeOffset.UtcNow, traffic),
+                    Registry(), c.Config.WakeOnRun);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
@@ -106,7 +119,58 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
         }
     }
 
-    public static FleetSnapshot Snapshot(string cluster, string store, IEnumerable<MachineView> machines, IEnumerable<ActiveRun> runs, DateTimeOffset now) =>
+    /// <summary>
+    /// Each online machine's cluster counters so far (its content grain, as <c>flock fleet traffic</c> reads them): the
+    /// fleet view turns two readings into a rate. A machine that does not answer in 3 s has none this time.
+    /// </summary>
+    private static async Task<IReadOnlyDictionary<string, Traffic>> TrafficAsync(FleetCommand.Client c, IEnumerable<string> names, CancellationToken ct)
+    {
+        var reads = names.Select(async n =>
+        {
+            try { return (n, (Traffic?)await c.Grains.GetGrain<IContentGrain>(n).Traffic().WaitAsync(TimeSpan.FromSeconds(3), ct)); }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { return (n, null); }
+        });
+        return (await Task.WhenAll(reads)).Where(r => r.Item2 is not null).ToDictionary(r => r.n, r => r.Item2!, StringComparer.Ordinal);
+    }
+
+    private IReadOnlyList<RegisteredMachine> Registry()
+    {
+        try { return MachineRegistry.Load(fleetFile); }
+        catch (Exception ex) when (ex is FleetConfigException or IOException or System.Text.Json.JsonException) { return []; }
+    }
+
+    /// <summary>
+    /// Adds what machines.json says: Wake-on-LAN addresses, and machines registered there that the fleet does not list
+    /// (off since before the fleet grain last started), as offline rows, so they can be woken from the page.
+    /// </summary>
+    public static FleetSnapshot WithRegistry(FleetSnapshot snapshot, IReadOnlyList<RegisteredMachine> registry, bool wakeOnRun)
+    {
+        var wake = registry.Where(r => r.Mac is not null).ToDictionary(r => r.Name, r => new WakeInfo(r.Mac!, r.Broadcast), StringComparer.Ordinal);
+        var unseen = registry.Where(r => snapshot.Machines.All(m => m.Name != r.Name))
+            .Select(r => new FleetMachineRow(r.Name, "offline", false, 0, 0, 0, 0, 0, 0, false, null, "?", [], [], [], [], DateTimeOffset.MinValue,
+                Registered: true));
+        return snapshot with { Machines = [.. snapshot.Machines, .. unseen], Wake = wake, WakeOnRun = wakeOnRun };
+    }
+
+    public async Task<string?> WakeAsync(string machine, CancellationToken ct)
+    {
+        if (Registry().FirstOrDefault(r => r.Name == machine) is not { } m)
+            return $"{machine} is not in machines.json (flock fleet add-machine records machines there)";
+        if (m.Mac is null)
+            return $"no MAC address recorded for {machine}; run flock fleet add-machine {machine} again to record it";
+        try
+        {
+            await WakeOnLan.SendAsync(m.Mac, [m.Broadcast], WakeOnLan.DefaultPort, ct);
+            return null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Net.Sockets.SocketException)
+        {
+            return ex.Message;
+        }
+    }
+
+    public static FleetSnapshot Snapshot(string cluster, string store, IEnumerable<MachineView> machines, IEnumerable<ActiveRun> runs, DateTimeOffset now,
+        IReadOnlyDictionary<string, Traffic>? traffic = null) =>
         new(cluster, store, null,
             machines.Select(m => new FleetMachineRow(
                 m.Status.Name, FleetCommand.StateOf(m, now), m.Status.Transient, m.Status.Slots, m.Status.BusySlots, m.Status.Cpus,
@@ -114,7 +178,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 m.Status.Tools ?? [], m.Status.MissingTools ?? [],
                 m.Status.Environments.Select(e => $"{e.Repo}/{e.EnvKey}: {(e.Ready ? "warm" : e.Alive ? "starting" : "down")}").ToList(),
                 m.Status.Runs, m.Status.At, m.Status.Build is { } b && b != FleetProtocol.FlockBuild, m.Status.Draining,
-                m.Status.Protocol, m.Status.Build)).ToList(),
+                m.Status.Protocol, m.Status.Build, Traffic: traffic?.GetValueOrDefault(m.Status.Name))).ToList(),
             runs.Select(r => new FleetRunRow(r.RunId, r.RepoName, r.StartedAt)).ToList());
 
     public async Task<string?> SetDrainAsync(string machine, bool drain, CancellationToken ct)
@@ -156,7 +220,15 @@ public sealed class FleetSamples(int keep = 120)
 {
     public sealed record Sample(DateTimeOffset At, double Cpu, double Memory, int Busy);
 
+    /// <summary>Bytes per second a machine sent and received over the cluster between two readings of its counters.</summary>
+    public sealed record Rate(DateTimeOffset At, double Sent, double Received);
+
     private readonly Dictionary<string, List<Sample>> _byMachine = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<Rate>> _rates = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (DateTimeOffset At, Traffic Counters)> _lastTraffic = new(StringComparer.Ordinal);
+
+    /// <summary>Readings closer together than this are not turned into a rate (two pollers, one fleet).</summary>
+    public TimeSpan MinRateInterval { get; init; } = TimeSpan.FromSeconds(2);
     private readonly Dictionary<string, FleetMachineRow> _last = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
 
@@ -170,17 +242,38 @@ public sealed class FleetSamples(int keep = 120)
             return [];
         lock (_gate)
             return _last.Values.Where(r => snapshot.Machines.All(m => m.Name != r.Name))
-                .Select(r => r with { State = "offline", BusySlots = 0, CpuLoad = 0, Runs = [], Gone = true })
+                .Select(r => r with { State = "offline", BusySlots = 0, CpuLoad = 0, Runs = [], Gone = true, Traffic = null })
                 .OrderBy(r => r.Name, StringComparer.Ordinal).ToList();
     }
 
-    /// <summary>Adds each machine's last report once (a report seen again adds nothing).</summary>
-    public void Record(FleetSnapshot snapshot)
+    /// <summary>Adds each machine's last report once (a report seen again adds nothing), and its traffic rate.</summary>
+    public void Record(FleetSnapshot snapshot, DateTimeOffset? now = null)
     {
+        var at = now ?? DateTimeOffset.UtcNow;
         lock (_gate)
-            foreach (var m in snapshot.Machines)
+            foreach (var m in snapshot.Machines.Where(m => !m.Registered))
             {
                 _last[m.Name] = m;
+                if (m.Traffic is { } t)
+                {
+                    if (!_lastTraffic.TryGetValue(m.Name, out var prev))
+                        _lastTraffic[m.Name] = (at, t);
+                    else if (at - prev.At >= MinRateInterval)
+                    {
+                        _lastTraffic[m.Name] = (at, t);
+                        var d = t - prev.Counters;
+                        // Counters going down: the agent restarted; the next reading starts again.
+                        if (d.SentBytes >= 0 && d.ReceivedBytes >= 0)
+                        {
+                            var seconds = (at - prev.At).TotalSeconds;
+                            if (!_rates.TryGetValue(m.Name, out var rates))
+                                _rates[m.Name] = rates = [];
+                            rates.Add(new Rate(at, Math.Round(d.SentBytes / seconds), Math.Round(d.ReceivedBytes / seconds)));
+                            if (rates.Count > keep)
+                                rates.RemoveRange(0, rates.Count - keep);
+                        }
+                    }
+                }
                 if (!_byMachine.TryGetValue(m.Name, out var list))
                     _byMachine[m.Name] = list = [];
                 if (list.Count > 0 && list[^1].At >= m.At)
@@ -190,6 +283,12 @@ public sealed class FleetSamples(int keep = 120)
                 if (list.Count > keep)
                     list.RemoveRange(0, list.Count - keep);
             }
+    }
+
+    public IReadOnlyList<Rate> RatesOf(string machine)
+    {
+        lock (_gate)
+            return _rates.TryGetValue(machine, out var list) ? [.. list] : [];
     }
 
     public IReadOnlyList<Sample> Of(string machine)

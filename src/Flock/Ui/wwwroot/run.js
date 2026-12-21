@@ -7,6 +7,7 @@ import {
   $, esc, narrow, plural, fmtDur, fmtClock, fmtTime, fmtHm, fmtAgo, fmtBytes, getJson, postJson, copyBox, toast,
   sparkline, tickValues, projectName, pct,
 } from "./util.js";
+import { codeHtml, nugetHtml, browsersHtml, trafficHtml, rateHtml, fmtRate } from "./net.js";
 
 // ------------------------------------------------------------------ model
 
@@ -50,7 +51,17 @@ export function apply(m, e) {
       break;
     }
     case "codeTransferred":
-      host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds, peerBytes: e.peerBytes };
+      host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds, peerBytes: e.peerBytes, sources: e.sources };
+      break;
+    // Fleet networking (docs/fleet.md decisions 34 to 42): NuGet from a peer, cluster traffic of the run.
+    case "prepareStats":
+      host(m, e.host).nuget = {
+        downloaded: e.nugetBytes, peerBytes: e.nugetPeerBytes, peer: e.nugetPeer, peerSeconds: e.nugetPeerSeconds,
+        contentSeconds: e.contentSeconds, worktreeSeconds: e.worktreeSeconds, filesWritten: e.filesWritten, bytesWritten: e.bytes,
+      };
+      break;
+    case "networkStats":
+      if (m.hosts.has(e.host)) host(m, e.host).traffic = { sent: e.sentBytes, received: e.receivedBytes, messages: e.messages };
       break;
     case "coordinatorActivated":
       for (const h of m.hosts.values()) h.coordinator = false;
@@ -66,6 +77,7 @@ export function apply(m, e) {
     case "toolsInstalled": {
       const h = host(m, e.host);
       h.reason = `${h.reason ? `${h.reason}; ` : ""}${e.reason}`;
+      if (e.sources?.length) h.browsers = [...(h.browsers || []), ...e.sources];
       break;
     }
     case "hostDropped": {
@@ -392,6 +404,7 @@ export function renderRunsShell(page) {
         <div id="run-head"></div>
         <div id="run-failures"></div>
         <div id="run-timeline"></div>
+        <div id="run-network"></div>
         <div id="run-flaky"></div>
       </main>
     </div>`;
@@ -412,7 +425,7 @@ export function renderRunPage() {
   const m = S.model;
   if (!m) {
     setHtml($("run-head"), `<div class="placeholder">No runs yet. Start one with <span class="mono">flock test</span> in a repository${S.config.actions ? `, or with <b>Start run</b> above` : ""}.</div>`);
-    for (const id of ["run-failures", "run-timeline", "run-flaky"]) setHtml($(id), "");
+    for (const id of ["run-failures", "run-timeline", "run-network", "run-flaky"]) setHtml($(id), "");
     document.title = "flock";
     return;
   }
@@ -420,7 +433,7 @@ export function renderRunPage() {
     setHtml($("run-head"), m.missing
       ? `<div class="placeholder">No run <span class="mono">${esc(m.id)}</span> in this machine's state directory.</div>`
       : `<div class="placeholder">Loading run <span class="mono">${esc(m.id)}</span>…</div>`);
-    for (const id of ["run-failures", "run-timeline", "run-flaky"]) setHtml($(id), "");
+    for (const id of ["run-failures", "run-timeline", "run-network", "run-flaky"]) setHtml($(id), "");
     return;
   }
 
@@ -442,6 +455,8 @@ export function renderRunPage() {
     `<div class="section-title">Timeline <span class="count">${esc(plural([...m.hosts.values()].filter((h) => h.status === "joined").length, "machine"))}</span>
       ${live && fc ? `<span class="right faint">dashed: forecast</span>` : ""}</div>` +
     (narrow.matches ? renderList(m, span, now) : `<div class="card">${renderTimeline(m, span, now, live, fc)}</div>`));
+  setHtml($("run-network"), renderNetwork(m, live));
+  if (live && m.info.mode === "fleet") pollRates();
   setHtml($("run-flaky"), renderFlaky(t));
 }
 
@@ -527,6 +542,52 @@ function renderFailures(m, live) {
     </section>`;
 }
 
+// Live cluster traffic of the run's machines: the fleet view's rates (flock ui reads each machine's counters), polled
+// while a fleet run is live and this page shows it.
+let ratesAt = 0, ratesLoading = false;
+async function pollRates() {
+  if (ratesLoading || Date.now() - ratesAt < 5000) return;
+  ratesLoading = true;
+  ratesAt = Date.now();
+  try {
+    const f = await getJson("/api/fleet");
+    S.rates = Object.fromEntries((f.machines || []).map((x) => [x.machine.name, x.rates || []]));
+    scheduleRender();
+  } catch { /* keep the last rates */ } finally {
+    ratesLoading = false;
+  }
+}
+
+/** Per machine: where its code, NuGet packages and browsers came from, how long it waited, and its cluster traffic. */
+function renderNetwork(m, live) {
+  const hosts = [...m.hosts.values()].filter((h) => h.transfer || h.nuget || h.browsers || h.traffic);
+  if (!hosts.length) return "";
+  const rate = (h) => {
+    const rates = S.rates?.[h.name];
+    if (!live || !rates?.length) return "";
+    const series = rates.slice(-24).map((r) => r.sent + r.received);
+    return `${rateHtml(rates)}${sparkline(series, { w: 110, h: 16, max: Math.max(1, ...series), cls: "net" })}`;
+  };
+  const sum = (f) => hosts.reduce((n, h) => n + (f(h) || 0), 0);
+  const fromClient = sum((h) => h.transfer?.sources ? h.transfer.sources.filter((x) => x.from === "client").reduce((a, x) => a + x.bytes, 0)
+    : (h.transfer?.bytes ?? 0) - (h.transfer?.peerBytes ?? 0));
+  const fromPeers = sum((h) => h.transfer?.sources ? h.transfer.sources.filter((x) => x.from !== "client").reduce((a, x) => a + x.bytes, 0) : h.transfer?.peerBytes)
+    + sum((h) => h.nuget?.peerBytes) + sum((h) => (h.browsers || []).reduce((a, x) => a + x.bytes, 0));
+  const row = (h) => `<tr>
+      <td class="machine">${esc(h.name)}</td>
+      <td data-label="Code">${h.transfer ? codeHtml(h.transfer) : `<span class="faint">–</span>`}</td>
+      <td data-label="Ready">${h.nuget?.contentSeconds != null ? `${esc(fmtDur(h.nuget.contentSeconds) || "0s")}<span class="faint"> · ${h.nuget.filesWritten ?? 0} files written</span>` : `<span class="faint">–</span>`}</td>
+      <td data-label="NuGet">${h.nuget ? nugetHtml(h.nuget) : `<span class="faint">–</span>`}</td>
+      <td data-label="Browsers">${h.browsers?.length ? browsersHtml(h.browsers) : `<span class="faint">–</span>`}</td>
+      <td data-label="Traffic">${h.traffic ? trafficHtml(h.traffic) : rate(h) || `<span class="faint">${live ? "…" : "–"}</span>`}</td>
+    </tr>`;
+  return `<div class="section-title">Network <span class="count">${esc(fmtBytes(fromClient))} from here · ${esc(fmtBytes(fromPeers))} between machines</span>
+      <span class="right faint">⇄ from a peer · ↓ from here or the feeds</span></div>
+    <section class="card table-wrap"><table class="net">
+      <thead><tr><th>Machine</th><th>Code</th><th title="until its code was complete">Ready after</th><th>NuGet</th><th>Browsers</th><th>${live ? "Traffic now" : "Cluster traffic"}</th></tr></thead>
+      <tbody>${hosts.map(row).join("")}</tbody></table></section>`;
+}
+
 function renderFlaky(t) {
   if (!t.flakyTests.length) return "";
   return `<div class="section-title">Flaky <span class="count">failed, then passed on retry</span></div>
@@ -586,7 +647,8 @@ function hostDetail(h) {
       plural(h.slots, "slot"),
       mc ? `CPU ${pct(mc.load)}` : null,
       mc ? `${(mc.free / 1024).toFixed(1)} GB free` : null,
-      h.transfer ? `code ${h.transfer.bytes != null ? fmtBytes(h.transfer.bytes) : ""}${h.transfer.peerBytes ? ` (${fmtBytes(h.transfer.peerBytes)} from peers)` : ""}${h.transfer.seconds != null ? ` in ${h.transfer.seconds}s` : ""}` : null,
+      h.transfer?.bytes === 0 ? "code up to date" : h.transfer ? `code ${h.transfer.bytes != null ? fmtBytes(h.transfer.bytes) : ""}${h.transfer.peerBytes ? ` (${fmtBytes(h.transfer.peerBytes)} from peers)` : ""}${h.transfer.seconds != null ? ` in ${h.transfer.seconds}s` : ""}` : null,
+      S.rates?.[h.name]?.length && !h.traffic ? (() => { const r = S.rates[h.name].at(-1); return `↑ ${fmtRate(r.sent)} ↓ ${fmtRate(r.received)}`; })() : null,
       h.coordinator ? "coordinator" : null,
     ].filter(Boolean).join(" · ");
   }

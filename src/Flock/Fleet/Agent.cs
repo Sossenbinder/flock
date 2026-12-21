@@ -440,6 +440,8 @@ public sealed class AgentWorker(
                     sink.Append(new RunEvent
                     {
                         Type = EventTypes.ToolsInstalled, Host = Name,
+                        Sources = fromPeers.Count == 0 ? null
+                            : [.. fromPeers.Select(f => new TransferSource(f.Peer, f.Bytes, Math.Round(f.Seconds, 2), f.Requirement))],
                         Reason = (installed.Installed.Count > 0 ? $"installed without root: {string.Join(", ", installed.Installed)}" : "installed nothing") +
                                  (installed.Notes.Count > 0 ? "; " + string.Join("; ", installed.Notes) : ""),
                     });

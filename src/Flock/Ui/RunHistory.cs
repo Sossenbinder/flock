@@ -5,7 +5,18 @@ namespace Flock;
 
 /// <summary>A code transfer to one machine in one run (<c>codeTransferred</c>).</summary>
 /// <param name="PeerBytes">Of <paramref name="Bytes"/>, what the machine copied from other machines (fleet protocol 5).</param>
-public sealed record TransferInfo(string RunId, string Host, long? Bytes, double? Seconds, DateTimeOffset At, long? PeerBytes = null);
+/// <param name="Sources">Bytes per source: the client and each peer.</param>
+public sealed record TransferInfo(string RunId, string Host, long? Bytes, double? Seconds, DateTimeOffset At, long? PeerBytes = null,
+    IReadOnlyList<TransferSource>? Sources = null);
+
+/// <summary>A machine's NuGet packages in one run (<c>prepareStats</c>): downloaded by restore, and copied from a peer.</summary>
+public sealed record NugetInfo(string RunId, long Downloaded, long PeerBytes, string? Peer, double? PeerSeconds, double? ContentSeconds, DateTimeOffset At);
+
+/// <summary>What a machine exchanged over the cluster during one run (<c>networkStats</c>).</summary>
+public sealed record TrafficInfo(string RunId, long Sent, long Received, long? Messages, DateTimeOffset At);
+
+/// <summary>Playwright browsers a machine copied from peers in one run (<c>toolsInstalled</c>).</summary>
+public sealed record BrowsersInfo(string RunId, IReadOnlyList<TransferSource> Sources, DateTimeOffset At);
 
 /// <summary>
 /// One run of the history in <c>flock ui</c>: what its meta.json and events.jsonl say, read once per change of the
@@ -36,6 +47,16 @@ public sealed record RunDigest(
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyList<TransferInfo> Transfers { get; init; } = [];
 
+    /// <summary>Per machine: NuGet, cluster traffic and browsers from peers (fleet runs), for the fleet view.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, NugetInfo> Nuget { get; init; } = new Dictionary<string, NugetInfo>();
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, TrafficInfo> Traffic { get; init; } = new Dictionary<string, TrafficInfo>();
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, BrowsersInfo> Browsers { get; init; } = new Dictionary<string, BrowsersInfo>();
+
     public static RunDigest From(RunMeta meta, string state, IReadOnlyList<RunEvent> events)
     {
         var started = events.FirstOrDefault(e => e.Type == EventTypes.RunStarted);
@@ -48,6 +69,9 @@ public sealed record RunDigest(
         var last = new Dictionary<string, RunEvent>(StringComparer.Ordinal);
         var machines = new SortedSet<string>(StringComparer.Ordinal);
         var transfers = new List<TransferInfo>();
+        var nuget = new Dictionary<string, NugetInfo>(StringComparer.Ordinal);
+        var traffic = new Dictionary<string, TrafficInfo>(StringComparer.Ordinal);
+        var browsers = new Dictionary<string, BrowsersInfo>(StringComparer.Ordinal);
         var retries = 0;
         foreach (var e in events)
         {
@@ -64,7 +88,16 @@ public sealed record RunDigest(
                     retries++;
                     break;
                 case EventTypes.CodeTransferred when e.Host is not null:
-                    transfers.Add(new TransferInfo(meta.RunId, e.Host, e.Bytes, e.DurationSeconds, e.Ts, e.PeerBytes));
+                    transfers.Add(new TransferInfo(meta.RunId, e.Host, e.Bytes, e.DurationSeconds, e.Ts, e.PeerBytes, e.Sources));
+                    break;
+                case EventTypes.PrepareStats when e.Host is not null:
+                    nuget[e.Host] = new NugetInfo(meta.RunId, e.NugetBytes ?? 0, e.NugetPeerBytes ?? 0, e.NugetPeer, e.NugetPeerSeconds, e.ContentSeconds, e.Ts);
+                    break;
+                case EventTypes.NetworkStats when e.Host is not null:
+                    traffic[e.Host] = new TrafficInfo(meta.RunId, e.SentBytes ?? 0, e.ReceivedBytes ?? 0, e.Messages, e.Ts);
+                    break;
+                case EventTypes.ToolsInstalled when e.Host is not null && e.Sources is { Count: > 0 } copied:
+                    browsers[e.Host] = new BrowsersInfo(meta.RunId, copied, e.Ts);
                     break;
             }
         }
@@ -86,6 +119,9 @@ public sealed record RunDigest(
             started?.ResultsDir)
         {
             Transfers = transfers,
+            Nuget = nuget,
+            Traffic = traffic,
+            Browsers = browsers,
         };
     }
 }

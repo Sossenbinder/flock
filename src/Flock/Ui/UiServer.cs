@@ -165,6 +165,15 @@ public static class UiServer
                 : HttpResults.Json(new { machine = name, draining = drain }, EventJson.Options);
         });
 
+        app.MapPost("/api/fleet/machines/{name}/wake", async (string name, HttpContext http, CancellationToken ct) =>
+        {
+            if (Refuse(http, o, token) is { } refused)
+                return refused;
+            return await fleet.WakeAsync(name, ct) is { } error
+                ? HttpResults.Json(new { error }, EventJson.Options, statusCode: StatusCodes.Status409Conflict)
+                : HttpResults.Json(new { machine = name, woken = true }, EventJson.Options);
+        });
+
         app.MapPost("/api/fleet/doctor", async (HttpContext http, CancellationToken ct) =>
         {
             if (Refuse(http, o, token) is { } refused)
@@ -264,9 +273,21 @@ public static class UiServer
     {
         var snapshot = await fleet.ReadAsync(ct);
         samples.Record(snapshot);
-        // The newest code transfer to each machine, from this machine's newest runs.
-        var transfers = history.Runs(20).SelectMany(r => r.Transfers)
+        // The newest code transfer, NuGet, browsers and cluster traffic of each machine, from this machine's newest runs.
+        var recent = history.Runs(20);
+        var transfers = recent.SelectMany(r => r.Transfers)
             .GroupBy(t => t.Host, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.MaxBy(t => t.At), StringComparer.Ordinal);
+        static Dictionary<string, T> Newest<T>(IEnumerable<IReadOnlyDictionary<string, T>> perRun) where T : class =>
+            perRun.SelectMany(d => d).GroupBy(kv => kv.Key, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().Value, StringComparer.Ordinal); // runs are newest first
+        var nuget = Newest(recent.Select(r => r.Nuget));
+        var traffic = Newest(recent.Select(r => r.Traffic));
+        var browsers = Newest(recent.Select(r => r.Browsers));
+        // Machines the fleet lists, then ones this view saw before that it no longer lists, then ones only machines.json knows.
+        var listed = snapshot.Machines.Where(m => !m.Registered).ToList();
+        var gone = samples.Gone(snapshot with { Machines = listed });
+        var machines = listed.Concat(gone)
+            .Concat(snapshot.Machines.Where(m => m.Registered && gone.All(g => g.Name != m.Name))).ToList();
         var running = new List<RunningShard>();
         var coordinators = new Dictionary<string, string>(StringComparer.Ordinal);
         var active = store.List().Active;
@@ -283,13 +304,19 @@ public static class UiServer
             snapshot.Cluster,
             snapshot.Store,
             snapshot.Problem,
-            Machines = snapshot.Machines.Concat(samples.Gone(snapshot)).Select(m => new
+            snapshot.WakeOnRun,
+            Machines = machines.Select(m => new
             {
                 Machine = m,
                 Shards = running.Where(r => r.Machine == m.Name).ToList(),
                 Coordinates = coordinators.Where(c => c.Value == m.Name).Select(c => c.Key).ToList(),
                 Samples = samples.Of(m.Name),
+                Rates = samples.RatesOf(m.Name),
+                Wake = snapshot.Wake?.GetValueOrDefault(m.Name),
                 LastTransfer = transfers.GetValueOrDefault(m.Name),
+                LastNuget = nuget.GetValueOrDefault(m.Name),
+                LastBrowsers = browsers.GetValueOrDefault(m.Name),
+                LastTraffic = traffic.GetValueOrDefault(m.Name),
             }),
             Runs = snapshot.Runs.Select(r => new
             {

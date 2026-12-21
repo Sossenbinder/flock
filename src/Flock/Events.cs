@@ -51,6 +51,15 @@ public sealed record RunHostInfo(string Name, string? Ssh, int Slots);
 public sealed record RunShardInfo(string Id, string Project, double? EstimatedSeconds);
 
 /// <summary>
+/// Where a machine got something during a run (<c>codeTransferred</c>, <c>toolsInstalled</c>): <see cref="From"/> is
+/// <c>client</c> or the peer machine's name; <see cref="What"/> names the tool for a browser.
+/// </summary>
+public sealed record TransferSource(string From, long Bytes, double? Seconds = null, string? What = null)
+{
+    public const string Client = "client";
+}
+
+/// <summary>
 /// One line of events.jsonl. A flat record: each event type sets the fields it needs and the rest are left out of
 /// the JSON.
 /// </summary>
@@ -129,6 +138,8 @@ public sealed record RunEvent
     public long? PeerBytes { get; init; }
     public double? NugetPeerSeconds { get; init; }
     public string? NugetPeer { get; init; }
+    /// <summary>codeTransferred: bytes per source (the client and each peer); toolsInstalled: browsers copied from peers.</summary>
+    public IReadOnlyList<TransferSource>? Sources { get; init; }
     public long? SentBytes { get; init; }
     public long? ReceivedBytes { get; init; }
     public long? Messages { get; init; }

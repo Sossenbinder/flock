@@ -13,6 +13,7 @@ export const S = {
   doctor: null,         // last doctor report (or { running: true } / { error })
   history: null,        // last /api/history
   historyRepo: "",
+  rates: null,          // machine -> traffic rates, polled during a live fleet run
 };
 
 export const hooks = {

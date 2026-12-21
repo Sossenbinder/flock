@@ -4,7 +4,7 @@
 import { S, hooks } from "./state.js";
 import { $, esc, narrow, getJson, postJson, copyText, toast, copyBox, shellQuote } from "./util.js";
 import { loadRuns, select, renderRunsShell, renderRunPage, scheduleRender, openShard, openDrawer, closeDrawer, stopRun, runState } from "./run.js";
-import { loadFleet, renderFleetShell, renderFleet, drain, runDoctor } from "./fleet.js";
+import { loadFleet, renderFleetShell, renderFleet, drain, wake, runDoctor } from "./fleet.js";
 import { loadHistory, renderHistoryShell } from "./history.js";
 
 // ------------------------------------------------------------------ routing
@@ -202,6 +202,11 @@ document.addEventListener("click", async (ev) => {
   if (drainBtn) {
     drainBtn.disabled = true;
     return drain(drainBtn.dataset.drain, drainBtn.dataset.on === "true");
+  }
+  const wakeBtn = ev.target.closest("[data-wake]");
+  if (wakeBtn) {
+    wakeBtn.disabled = true;
+    return wake(wakeBtn.dataset.wake);
   }
   if (ev.target.closest("[data-doctor]")) return runDoctor();
   if (ev.target.closest("#open-runs")) {

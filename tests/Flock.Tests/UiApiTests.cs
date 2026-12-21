@@ -287,6 +287,76 @@ public sealed class UiApiTests : IAsyncLifetime
         Assert.Empty(samples.Gone(FleetSnapshot.Unavailable("store down")));
     }
 
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Fleet_view_shows_where_each_machine_got_code_nuget_and_browsers_its_traffic_and_wake_on_lan()
+    {
+        const string runId = "20261221-030000-netnet";
+        var log = RunEventLog.Create(_state.Path, runId, _repo.Path, "Sample");
+        log.Append(new RunEvent { Type = EventTypes.RunStarted, RunId = runId, Repo = _repo.Path, RepoName = "Sample", Commit = "abc", Mode = "fleet", Hosts = [], Shards = [] });
+        log.Append(new RunEvent
+        {
+            Type = EventTypes.CodeTransferred, Host = "m1", Bytes = 5000, PeerBytes = 4000, DurationSeconds = 1.5,
+            Sources = [new TransferSource(TransferSource.Client, 1000), new TransferSource("m2", 4000)],
+        });
+        log.Append(new RunEvent { Type = EventTypes.PrepareStats, Host = "m1", ContentSeconds = 2.5, NugetBytes = 300, NugetPeerBytes = 9000, NugetPeer = "m2", NugetPeerSeconds = 0.75 });
+        log.Append(new RunEvent { Type = EventTypes.ToolsInstalled, Host = "m1", Reason = "installed without root: chromium",
+            Sources = [new TransferSource("m2", 120_000, 3.5, "~/.cache/ms-playwright/chromium-1200")] });
+        log.Append(new RunEvent { Type = EventTypes.NetworkStats, Host = "m1", SentBytes = 700, ReceivedBytes = 14_000, Messages = 42 });
+        log.Finish(RunStates.Passed);
+        log.Dispose();
+        _fleet.Registry = [new Fleet.RegisteredMachine("m1", "dev@m1", Mac: "02:00:00:00:00:01", Broadcast: "192.168.1.255"),
+            new Fleet.RegisteredMachine("desktop", "dev@desktop", Mac: "02:00:00:00:00:02")];
+        _fleet.Machines = [Row("m1", 0.5, DateTimeOffset.UtcNow) with { Traffic = new Fleet.Traffic(1000, 2000, 10, 20) }];
+
+        using var doc = JsonDocument.Parse(await _http.GetStringAsync("/api/fleet", Ct));
+        Assert.True(doc.RootElement.GetProperty("wakeOnRun").GetBoolean());
+        var machines = doc.RootElement.GetProperty("machines").EnumerateArray().ToList();
+        Assert.Equal(["m1", "desktop"], machines.Select(m => m.GetProperty("machine").GetProperty("name").GetString()));
+        var m1 = machines[0];
+        Assert.Equal(["client", "m2"], m1.GetProperty("lastTransfer").GetProperty("sources").EnumerateArray().Select(x => x.GetProperty("from").GetString()));
+        Assert.Equal(9000, m1.GetProperty("lastNuget").GetProperty("peerBytes").GetInt64());
+        Assert.Equal("m2", m1.GetProperty("lastNuget").GetProperty("peer").GetString());
+        Assert.Equal(300, m1.GetProperty("lastNuget").GetProperty("downloaded").GetInt64());
+        Assert.Equal("m2", m1.GetProperty("lastBrowsers").GetProperty("sources")[0].GetProperty("from").GetString());
+        Assert.Equal(14_000, m1.GetProperty("lastTraffic").GetProperty("received").GetInt64());
+        Assert.Equal("192.168.1.255", m1.GetProperty("wake").GetProperty("broadcast").GetString());
+        var desktop = machines[1].GetProperty("machine");
+        Assert.True(desktop.GetProperty("registered").GetBoolean());
+        Assert.Equal("offline", desktop.GetProperty("state").GetString());
+
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync("/api/fleet/machines/desktop/wake", new { })).StatusCode);
+        Assert.Contains("no MAC", await ErrorOf(await PostAsync("/api/fleet/machines/nope/wake", new { })));
+        Assert.Equal(["desktop"], _fleet.Wakes);
+    }
+
+    [Fact]
+    public void Traffic_rates_come_from_two_readings_of_a_machines_counters()
+    {
+        var samples = new FleetSamples();
+        var t0 = DateTimeOffset.UtcNow;
+        FleetSnapshot With(long sent, long received, DateTimeOffset at) =>
+            new("c", "s", null, [Row("m", 0.1, at) with { Traffic = new Fleet.Traffic(sent, received, 0, 0) }], []);
+        samples.Record(With(1_000, 10_000, t0), t0);
+        samples.Record(With(1_500, 11_000, t0.AddSeconds(1)), t0.AddSeconds(1)); // too soon: not a rate
+        samples.Record(With(5_000, 50_000, t0.AddSeconds(4)), t0.AddSeconds(4));
+        var rate = Assert.Single(samples.RatesOf("m"));
+        Assert.Equal(1_000, rate.Sent);
+        Assert.Equal(10_000, rate.Received);
+        // The agent restarted: its counters start from zero; no negative rate, the next reading starts again.
+        samples.Record(With(100, 100, t0.AddSeconds(8)), t0.AddSeconds(8));
+        samples.Record(With(300, 500, t0.AddSeconds(10)), t0.AddSeconds(10));
+        Assert.Equal([10_000d, 200d], samples.RatesOf("m").Select(r => r.Received));
+    }
+
+    [Fact]
+    public void Code_sources_name_the_client_and_each_peer_largest_first()
+    {
+        Assert.Equal([new TransferSource("client", 100), new TransferSource("b", 900), new TransferSource("a", 50)],
+            Fleet.FleetRun.TransferSources(100, new Dictionary<string, long> { ["a"] = 50, ["b"] = 900, ["c"] = 0 }));
+        Assert.Equal([new TransferSource("a", 50)], Fleet.FleetRun.TransferSources(0, new Dictionary<string, long> { ["a"] = 50 }));
+        Assert.Equal([new TransferSource("client", 0)], Fleet.FleetRun.TransferSources(0, new Dictionary<string, long>()));
+    }
+
     private static FleetMachineRow Row(string name, double cpu, DateTimeOffset at) =>
         new(name, "online", false, 2, 1, 8, cpu, 16000, 8000, true, "10.0.100", "0.1.0", [], [], [], [], at);
 
@@ -313,7 +383,20 @@ public sealed class UiApiTests : IAsyncLifetime
         public List<(string, bool)> Drains { get; } = [];
         public string? DoctorError { get; set; }
 
-        public Task<FleetSnapshot> ReadAsync(CancellationToken ct) => Task.FromResult(new FleetSnapshot("home-p4", "127.0.0.1:6390", null, Machines, []));
+        public IReadOnlyList<Fleet.RegisteredMachine> Registry { get; set; } = [];
+        public List<string> Wakes { get; } = [];
+
+        public Task<FleetSnapshot> ReadAsync(CancellationToken ct) =>
+            Task.FromResult(OrleansFleetSource.WithRegistry(new FleetSnapshot("home-p5", "127.0.0.1:6390", null, Machines, []), Registry, wakeOnRun: true));
+
+        public Task<string?> WakeAsync(string machine, CancellationToken ct)
+        {
+            if (Registry.All(r => r.Name != machine || r.Mac is null))
+                return Task.FromResult<string?>($"no MAC address recorded for {machine}");
+            lock (Wakes)
+                Wakes.Add(machine);
+            return Task.FromResult<string?>(null);
+        }
 
         public Task<string?> SetDrainAsync(string machine, bool drain, CancellationToken ct)
         {

@@ -829,3 +829,27 @@ select, input[type="text"] {
 .block.queued .s { color: var(--faint); }
 .block.queued.tail { border-left: 0; border-radius: 0 5px 5px 0; opacity: 0.6; }
 .spark-row { margin-top: 4px; }
+
+/* network (docs/ui.md: where code, NuGet and browsers came from, cluster traffic) */
+.chip.peer { border-color: color-mix(in srgb, var(--build) 45%, var(--border)); color: var(--build); background: var(--build-soft); }
+.chip.client { border-color: color-mix(in srgb, var(--run) 35%, var(--border)); color: var(--run); background: var(--run-soft); }
+.meter-box.net { grid-column: 1 / -1; }
+.spark.net .line { stroke: var(--pass); }
+.spark.net .area { fill: color-mix(in srgb, var(--pass) 14%, transparent); }
+.rate { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.net-head { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); border-top: 1px solid var(--border); padding-top: 10px; }
+.net-head .faint { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.kv dd.chips, .kv dd .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
+table.net { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.net th { text-align: left; font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--faint); padding: 9px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+table.net td { padding: 8px 12px; border-top: 1px solid var(--border); vertical-align: top; }
+table.net td .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+@media (max-width: 760px) {
+  table.net thead { display: none; }
+  table.net tr { display: block; padding: 8px 12px; border-top: 1px solid var(--border); }
+  table.net td { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 8px; padding: 3px 0; border: 0; }
+  table.net td::before { content: attr(data-label); color: var(--faint); font-size: 12px; }
+  table.net td.machine { display: block; font-weight: 600; }
+  table.net td.machine::before { content: none; }
+}
+.meter-box.net .spark { width: 100%; }

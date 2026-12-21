@@ -80,6 +80,7 @@ public static class FleetRun
                     {
                         Type = EventTypes.CodeTransferred, Host = machine, Bytes = r.FromClient + fromPeers, PeerBytes = fromPeers,
                         DurationSeconds = Math.Round(r.Took.TotalSeconds, 2),
+                        Sources = TransferSources(r.FromClient, r.FromPeers),
                     });
                     return;
                 }
@@ -280,6 +281,17 @@ public static class FleetRun
         if (outcome.Cancelled && !ct.IsCancellationRequested && notRun.Count == 0 && attempts.Count == 0)
             return new FleetRunResult(schedule, hostSummaries, ExitCodes.Failed);
         return new FleetRunResult(schedule, hostSummaries, null);
+    }
+
+    /// <summary>
+    /// Where a machine's code came from, for <c>codeTransferred</c>: the client (also when nothing was sent at all) and
+    /// each peer that sent something, largest first.
+    /// </summary>
+    public static IReadOnlyList<TransferSource> TransferSources(long fromClient, IReadOnlyDictionary<string, long> fromPeers)
+    {
+        var peers = fromPeers.Where(p => p.Value > 0).OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => new TransferSource(p.Key, p.Value)).ToList();
+        return fromClient > 0 || peers.Count == 0 ? [new TransferSource(TransferSource.Client, fromClient), .. peers] : peers;
     }
 
     /// <summary>

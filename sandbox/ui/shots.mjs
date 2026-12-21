@@ -31,7 +31,8 @@ for (const size of sizes) {
     page.on("requestfailed", (r) => { if (!r.url().includes("/stream") && r.failure()?.errorText !== "net::ERR_ABORTED") { problems++; console.log(`request failed: ${r.url()} ${r.failure()?.errorText}`); } });
     for (const path of pages) {
       await page.goto(base + path, { waitUntil: "domcontentloaded" });
-      await page.waitForTimeout(path.startsWith("/fleet") ? 3500 : 2200);
+      // FLOCK_UI_WAIT: milliseconds to let a page settle (live rates need two readings 5 s apart).
+      await page.waitForTimeout(Number(process.env.FLOCK_UI_WAIT ?? (path.startsWith("/fleet") ? 3500 : 2200)));
       // FLOCK_UI_CLICK: a selector to click before the screenshot (e.g. "[data-doctor]"), then wait for it to settle.
       if (process.env.FLOCK_UI_CLICK && await page.$(process.env.FLOCK_UI_CLICK)) {
         await page.click(process.env.FLOCK_UI_CLICK);

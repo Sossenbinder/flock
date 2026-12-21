@@ -14,7 +14,8 @@
 #   ui-fleet.sh start <agent>         start one agent again
 #   ui-fleet.sh down                  stop everything; rm -rf sandbox/ui/.state starts over
 #
-# The demo repository is sandbox/sample with two changes: Payments' planted failure keeps its marker under .state
+# client/machines.json gives agent-c and a never-seen "desktop" Wake-on-LAN entries; agent-c has its own empty NuGet
+# folder, so its first run copies packages from a peer. The demo repository is sandbox/sample with two changes: Payments' planted failure keeps its marker under .state
 # (fails on the first attempt, passes on the retry, so every run shows a flaky test), and with --fail one Billing test
 # fails on every attempt.
 set -euo pipefail
@@ -75,6 +76,14 @@ setup() {
   done
   write_config client "$state/client" 1 11419 30419
   mkdir -p "$state/redis/data"
+  # Wake-on-LAN entries for the fleet view (fake, locally administered MACs; loopback broadcast): agent-c, and a
+  # "desktop" the fleet has never seen. SSH to them fails on purpose (the doctor shows that).
+  cat > "$state/client/machines.json" <<'EOF'
+[
+  { "name": "agent-c", "ssh": "ssh://dev@127.0.0.1:1", "mac": "02:00:00:00:00:0c", "broadcast": "127.255.255.255" },
+  { "name": "desktop", "ssh": "ssh://dev@127.0.0.1:1", "mac": "02:00:00:00:00:0d", "broadcast": "127.255.255.255" }
+]
+EOF
 
   local dst="$state/client/work/sample"
   mkdir -p "$dst"
@@ -132,6 +141,8 @@ start_agent() {
   # setsid: the agent outlives this script; its own HOME keeps it away from ~/.config/flock.
   # The shared NuGet cache of the real home, resolved before HOME changes (prefix assignments apply left to right).
   local nuget="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
+  # agent-c starts with its own empty NuGet folder: its first run copies the packages from a peer (decision 39).
+  [ "$n" = agent-c ] && nuget="$dir/nuget" && mkdir -p "$nuget"
   HOME="$dir/home" NUGET_PACKAGES="$nuget" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     FLOCK_FLEET_FILE="$dir/fleet.json" FLOCK_ORLEANS_LOG=Warning \
     setsid dotnet "$out/Flock.dll" agent >"$dir/agent.log" 2>&1 < /dev/null &
