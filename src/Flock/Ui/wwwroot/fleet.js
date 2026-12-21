@@ -88,7 +88,7 @@ function wakeButton(m, wake) {
 
 function machineCard(x, f, doctor) {
   if (x.machine.registered) return registeredCard(x, f, doctor);
-  const { machine: m, shards, coordinates, samples, lastTransfer, lastNuget, lastBrowsers, lastTraffic, rates, wake } = x;
+  const { machine: m, shards, coordinates, samples, lastTransfer, lastNuget, lastBrowsers, lastImages, lastTraffic, rates, wake } = x;
   const used = m.memoryTotalMb ? 1 - m.memoryAvailableMb / m.memoryTotalMb : 0;
   const state = m.state === "online" && m.draining ? "draining" : m.state;
   const now = Date.now();
@@ -119,6 +119,7 @@ function machineCard(x, f, doctor) {
     lastTransfer ? `<dt>Code</dt><dd>${codeHtml(lastTransfer)}${lastRun(lastTransfer)}</dd>` : "",
     lastNuget ? `<dt>NuGet</dt><dd>${nugetHtml(lastNuget)}${lastRun(lastNuget)}</dd>` : "",
     lastBrowsers ? `<dt>Browsers</dt><dd>${browsersHtml(lastBrowsers.sources)}${lastRun(lastBrowsers)}</dd>` : "",
+    lastImages ? `<dt>Images</dt><dd>${browsersHtml(lastImages.sources)}${lastRun(lastImages)}</dd>` : "",
     lastTraffic ? `<dt>Run traffic</dt><dd>${trafficHtml(lastTraffic)}${lastRun(lastTraffic)}</dd>` : "",
     wake ? `<dt>Wake-on-LAN</dt><dd>${wakeHtml(wake, f.wakeOnRun)}</dd>` : "",
   ].join("");

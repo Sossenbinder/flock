@@ -432,7 +432,8 @@ public static class FleetRun
                 else if (raw.Type == EventTypes.PrepareStats)
                     log($"[{raw.Host}] prepared: code complete after {raw.ContentSeconds:0.0} s, worktree {raw.FilesWritten} file(s) " +
                         $"({FormatBytes(raw.Bytes ?? 0)}) in {raw.WorktreeSeconds:0.0} s, NuGet downloaded {FormatBytes(raw.NugetBytes ?? 0)}" +
-                        (raw.NugetPeer is { } peer ? $", {FormatBytes(raw.NugetPeerBytes ?? 0)} from {peer} in {raw.NugetPeerSeconds:0.0} s" : ""));
+                        (raw.NugetPeer is { } peer ? $", {FormatBytes(raw.NugetPeerBytes ?? 0)} from {peer} in {raw.NugetPeerSeconds:0.0} s" : "") +
+                        (raw.Images is { Count: > 0 } im ? $", {im.Count} Docker image(s) ({FormatBytes(im.Sum(i => i.Bytes))}) from {string.Join(", ", im.Select(i => i.From).Distinct())} in {im.Max(i => i.Seconds):0.0} s" : ""));
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
                     log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
                 else if (raw.Type is EventTypes.BuildFinished)

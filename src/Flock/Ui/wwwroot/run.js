@@ -59,6 +59,7 @@ export function apply(m, e) {
         downloaded: e.nugetBytes, peerBytes: e.nugetPeerBytes, peer: e.nugetPeer, peerSeconds: e.nugetPeerSeconds,
         contentSeconds: e.contentSeconds, worktreeSeconds: e.worktreeSeconds, filesWritten: e.filesWritten, bytesWritten: e.bytes,
       };
+      if (e.images?.length) host(m, e.host).images = [...(host(m, e.host).images || []), ...e.images];
       break;
     case "networkStats":
       if (m.hosts.has(e.host)) host(m, e.host).traffic = { sent: e.sentBytes, received: e.receivedBytes, messages: e.messages };
@@ -560,9 +561,9 @@ async function pollRates() {
   }
 }
 
-/** Per machine: where its code, NuGet packages and browsers came from, how long it waited, and its cluster traffic. */
+/** Per machine: where its code, NuGet packages, browsers and Docker images came from, how long it waited, and its cluster traffic. */
 function renderNetwork(m, live) {
-  const hosts = [...m.hosts.values()].filter((h) => h.transfer || h.nuget || h.browsers || h.traffic);
+  const hosts = [...m.hosts.values()].filter((h) => h.transfer || h.nuget || h.browsers || h.images || h.traffic);
   if (!hosts.length) return "";
   const rate = (h) => {
     const rates = freshRates(S.rates?.[h.name]);
@@ -574,19 +575,20 @@ function renderNetwork(m, live) {
   const fromClient = sum((h) => h.transfer?.sources ? h.transfer.sources.filter((x) => x.from === "client").reduce((a, x) => a + x.bytes, 0)
     : (h.transfer?.bytes ?? 0) - (h.transfer?.peerBytes ?? 0));
   const fromPeers = sum((h) => h.transfer?.sources ? h.transfer.sources.filter((x) => x.from !== "client").reduce((a, x) => a + x.bytes, 0) : h.transfer?.peerBytes)
-    + sum((h) => h.nuget?.peerBytes) + sum((h) => (h.browsers || []).reduce((a, x) => a + x.bytes, 0));
+    + sum((h) => h.nuget?.peerBytes) + sum((h) => [...(h.browsers || []), ...(h.images || [])].reduce((a, x) => a + x.bytes, 0));
   const row = (h) => `<tr>
       <td class="machine">${esc(h.name)}</td>
       <td data-label="Code"><span>${h.transfer ? codeHtml(h.transfer) : `<span class="faint">–</span>`}</span></td>
       <td data-label="Ready"><span>${h.nuget?.contentSeconds != null ? `${esc(fmtDur(h.nuget.contentSeconds) || "0s")}<span class="faint"> · ${h.nuget.filesWritten ?? 0} files written</span>` : `<span class="faint">–</span>`}</span></td>
       <td data-label="NuGet"><span>${h.nuget ? nugetHtml(h.nuget) : `<span class="faint">–</span>`}</span></td>
       <td data-label="Browsers"><span>${h.browsers?.length ? browsersHtml(h.browsers) : `<span class="faint">–</span>`}</span></td>
+      <td data-label="Images"><span>${h.images?.length ? browsersHtml(h.images) : `<span class="faint">–</span>`}</span></td>
       <td data-label="Traffic"><span>${h.traffic ? trafficHtml(h.traffic) : rate(h) || `<span class="faint">${live ? "…" : "–"}</span>`}</span></td>
     </tr>`;
   return `<div class="section-title">Network <span class="count">${esc(fmtBytes(fromClient))} from here · ${esc(fmtBytes(fromPeers))} between machines</span>
       <span class="right faint hide-narrow">⇄ from a peer · ↓ from here or the feeds</span></div>
     <section class="card table-wrap"><table class="net">
-      <thead><tr><th>Machine</th><th>Code</th><th title="until its code was complete">Ready after</th><th>NuGet</th><th>Browsers</th><th>${live ? "Traffic now" : "Cluster traffic"}</th></tr></thead>
+      <thead><tr><th>Machine</th><th>Code</th><th title="until its code was complete">Ready after</th><th>NuGet</th><th>Browsers</th><th title="Docker images copied from a peer; what no peer has, the tests pull">Images</th><th>${live ? "Traffic now" : "Cluster traffic"}</th></tr></thead>
       <tbody>${hosts.map(row).join("")}</tbody></table></section>`;
 }
 

@@ -41,11 +41,17 @@ public interface IContentGrain : IGrainWithStringKey
     /// <summary>The manifest of a Playwright browser folder this machine has (<see cref="ToolShare"/>), or null.</summary>
     [ResponseTimeout("00:02:00")]
     Task<string?> ToolFolder(string requirement);
+
+    /// <summary>The Docker images this machine offers for a repository it ran (<see cref="ImageShare"/>).</summary>
+    Task<ImageOffer[]> Images(string repo);
+
+    /// <summary>One of those images as <c>docker save</c> writes it, in pieces (id empty, total -1).</summary>
+    IAsyncEnumerable<ContentChunk> Image(string repo, string image, CancellationToken ct = default);
 }
 
 [Reentrant]
 [OnMachine]
-public sealed class ContentGrain(ContentStore store, IGrainFactory grains) : Grain, IContentGrain
+public sealed class ContentGrain(ContentStore store, ImageShare images, IGrainFactory grains) : Grain, IContentGrain
 {
     public Task<string[]> Missing(string[] ids) => Task.Run(() => store.Missing(ids));
 
@@ -59,6 +65,10 @@ public sealed class ContentGrain(ContentStore store, IGrainFactory grains) : Gra
 
     public Task<string?> ToolFolder(string requirement) =>
         Task.Run(() => ToolShare.Offer(store, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), requirement));
+
+    public Task<ImageOffer[]> Images(string repo) => Task.Run(() => images.OfferedAsync(repo));
+
+    public IAsyncEnumerable<ContentChunk> Image(string repo, string image, CancellationToken ct = default) => images.SaveAsync(repo, image, ct);
 
     /// <summary>Reads from the peer run in this many lanes at once, each over its own share of the blobs.</summary>
     public const int CopyLanes = 4;

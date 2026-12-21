@@ -44,8 +44,10 @@ public static class ExitCodes
 /// (<see cref="Flock.Fleet.Worktree"/>).
 /// </param>
 /// <param name="extraEnvironment">Exported to every shard and to the warm environment's AppHost (fleet: <c>FLOCK_AGENT</c>).</param>
+/// <param name="beforeEnvironment">The warm environment starts after this (fleet: its Docker images from a peer); the build does not wait.</param>
 public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<string> log, IRunEventSink? events = null,
-    Func<int, CancellationToken, Task<ScriptResult>>? prepareWorktree = null, IReadOnlyDictionary<string, string>? extraEnvironment = null)
+    Func<int, CancellationToken, Task<ScriptResult>>? prepareWorktree = null, IReadOnlyDictionary<string, string>? extraEnvironment = null,
+    Task? beforeEnvironment = null)
     : IHostExecutor, IAsyncDisposable
 {
     public const int WorktreePoolSize = 2;
@@ -137,7 +139,12 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
         }
         var host = new RemoteEnvHost(remote, Repo, run.RunId, spec.AppHost, () => WorkDir) { ExtraEnvironment = extraEnvironment };
-        return Task.Run(() => new WarmEnvironment(host, Name, run.EnvKey, spec, events, log).PrepareAsync(ct), ct);
+        return Task.Run(async () =>
+        {
+            if (beforeEnvironment is not null)
+                await beforeEnvironment.WaitAsync(ct);
+            return await new WarmEnvironment(host, Name, run.EnvKey, spec, events, log).PrepareAsync(ct);
+        }, ct);
     }
 
     private async Task BuildTestsAsync(CancellationToken ct)

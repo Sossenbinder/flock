@@ -143,6 +143,8 @@ public sealed class UploadRestartTests : IDisposable
         public Task<Traffic> Traffic() => throw new NotSupportedException();
         public Task<string?> PackageManifest(string repo) => throw new NotSupportedException();
         public Task<string?> ToolFolder(string requirement) => throw new NotSupportedException();
+        public Task<ImageOffer[]> Images(string repo) => throw new NotSupportedException();
+        public IAsyncEnumerable<ContentChunk> Image(string repo, string image, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     public class Factory : System.Reflection.DispatchProxy
@@ -216,6 +218,8 @@ public sealed class InventoryRaceTests : IDisposable
         public Task<Traffic> Traffic() => throw new NotSupportedException();
         public Task<string?> PackageManifest(string repo) => throw new NotSupportedException();
         public Task<string?> ToolFolder(string requirement) => throw new NotSupportedException();
+        public Task<ImageOffer[]> Images(string repo) => throw new NotSupportedException();
+        public IAsyncEnumerable<ContentChunk> Image(string repo, string image, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     public class Factory : System.Reflection.DispatchProxy

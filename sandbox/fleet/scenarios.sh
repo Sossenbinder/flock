@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join peers network peercache wake kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join peers network peercache images wake kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -154,6 +154,56 @@ scenario_peercache() {
   say "run 2: wall $((SECONDS - t0)) s"
   grep -E "\] code:|prepared:|built src/|copied from|installed without root|PASSED|FAILED" "$log.2" | tee -a "$log"
   docker logs --since 30m flock-fleet-agent-2 2>&1 | grep -E "NuGet:|copied from" | tail -4 | tee -a "$log"
+}
+
+scenario_images() {
+  # Docker images from a peer, between two machines with a Docker daemon each (FLEET_DOCKER). Run 1: agent-1 alone pulls
+  # what the tests need and notes it. Run 2: agent-2 with an empty Docker copies it from agent-1 while it builds; its own
+  # daemon must not have pulled anything. Run 3: agent-2 alone runs every test on the copied images.
+  begin images
+  export FLEET_DOCKER="agent-1 agent-2"
+  local t0 a since pulled
+  ensure redis client
+  ensure_down agent-1 agent-2 agent-3
+  for a in 1 2; do
+    docker rm -f "flock-fleet-docker-agent-$a" >/dev/null 2>&1 || true
+    docker volume rm "flock-fleet-docker-agent-$a" >/dev/null 2>&1 || true
+    rm -rf "$state/agent-$a/flock-home/store/images"
+  done
+  rm -rf "$state/agent-2/flock-home/FlockImages"
+  say "agent-1 and agent-2: an empty Docker daemon each"
+  since="$(date +%s)"
+  "$F" start agent-1 >/dev/null; joined agent-1
+  t0=$SECONDS
+  FLOCK_REPO=images "$F" fl test --plan plan.json > "$log.1" 2>&1 || true
+  say "run 1, agent-1 alone: wall $((SECONDS - t0)) s"
+  grep -E "prepared:|environment|passed|PASSED|FAILED" "$log.1" | tee -a "$log"
+  "$F" start agent-2 >/dev/null; joined agent-2
+  t0=$SECONDS
+  FLOCK_REPO=images "$F" fl test --plan plan.json > "$log.2" 2>&1 || true
+  say "run 2, with agent-2 new: wall $((SECONDS - t0)) s"
+  grep -E "prepared:|environment|passed|PASSED|FAILED" "$log.2" | tee -a "$log"
+  docker logs flock-fleet-agent-2 2>&1 | grep "Docker image" | tee -a "$log" || true
+  ensure_down agent-1
+  t0=$SECONDS
+  FLOCK_REPO=images "$F" fl test --plan plan.json > "$log.3" 2>&1 || true
+  say "run 3, agent-2 alone: wall $((SECONDS - t0)) s"
+  grep -E "prepared:|passed|PASSED|FAILED" "$log.3" | tee -a "$log"
+  for a in 1 2; do
+    pulled="$(docker exec "flock-fleet-docker-agent-$a" docker events --since "$since" --until "$(date +%s)" --filter type=image --filter event=pull --format '{{.Actor.ID}}' | tr '\n' ' ')"
+    say "agent-$a pulled from the registry: ${pulled:-nothing}"
+  done
+  docker exec flock-fleet-docker-agent-2 docker images | tee -a "$log"
+  ensure_down agent-1 agent-2
+  docker rm -f flock-fleet-docker-agent-{1,2} >/dev/null 2>&1 || true
+  sleep 1
+  docker volume rm flock-fleet-docker-agent-{1,2} flock-fleet-docker-agent-{1,2}-run >/dev/null || true
+  unset FLEET_DOCKER
+}
+
+joined() { # agent: wait until it is in the fleet
+  for _ in $(seq 60); do docker logs "flock-fleet-$1" 2>&1 | grep -q "is in the fleet" && sleep 3 && return 0; sleep 0.5; done
+  say "$1 did not join"
 }
 
 scenario_wake() {
@@ -815,7 +865,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join peers network peercache wake kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
+all=(normal ssh-compare join peers network peercache images wake kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

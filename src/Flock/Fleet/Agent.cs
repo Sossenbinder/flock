@@ -86,13 +86,14 @@ public static class AgentCommand
         monitor.Sample();
         // One store for the agent's life: it outlives a silo that rejoins, and its "last received" with it.
         var store = new ContentStore(Path.Combine(flockHome, "store"));
+        var images = new ImageShare(Path.Combine(flockHome, "store", "images"));
 
         var backoff = TimeSpan.FromSeconds(5);
         var generation = 0;
         while (!ct.IsCancellationRequested)
         {
             generation++;
-            using var host = BuildHost(cfg, tls, options, monitor, store, advertise);
+            using var host = BuildHost(cfg, tls, options, monitor, store, images, advertise);
             var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Flock.Agent");
             try
             {
@@ -130,13 +131,14 @@ public static class AgentCommand
         return ExitCodes.Passed;
     }
 
-    private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, ContentStore store,
+    private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, ContentStore store, ImageShare images,
         System.Net.IPAddress advertise)
     {
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         FleetLogging.Configure(builder.Logging);
         builder.Services.AddSingleton(monitor);
         builder.Services.AddSingleton(store);
+        builder.Services.AddSingleton(images);
         builder.Services.AddSingleton(tls);
         builder.Services.AddSingleton(options);
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(60));
@@ -205,6 +207,7 @@ public sealed class AgentWorker(
     AgentOptions options,
     ResourceMonitor monitor,
     ContentStore store,
+    ImageShare images,
     ILogger<AgentWorker> logger) : BackgroundService
 {
     private readonly SemaphoreSlim _slots = new(options.Slots, options.Slots);
@@ -382,8 +385,13 @@ public sealed class AgentWorker(
         await using var sink = new GrainEventSink(run, logger);
         var extra = new Dictionary<string, string>(StringComparer.Ordinal) { ["FLOCK_AGENT"] = Name };
         var prep = new PrepareTimes();
+        // Docker images from peers, alongside the code and the build; the warm environment and the shards wait for them.
+        using var imagesCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var docker = _docker;
+        var fetching = docker ? Task.Run(() => FetchImagesAsync(plan.RepoName, imagesCts.Token), CancellationToken.None) : Task.FromResult(new List<TransferSource>());
+        var watching = docker ? Task.Run(() => WatchImagesAsync(plan.RepoName, imagesCts.Token), CancellationToken.None) : Task.CompletedTask;
         var executor = new RemoteHostExecutor(remote, context, m => logger.LogInformation("{Message}", m), sink,
-            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra);
+            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra, fetching);
         _joined[spec.RunId] = 1;
         try
         {
@@ -393,12 +401,14 @@ public sealed class AgentWorker(
             try
             {
                 await executor.PrepareAsync(ct);
+                var copiedImages = await fetching;
                 sink.Append(new RunEvent
                 {
                     Type = EventTypes.PrepareStats, Host = Name, ContentSeconds = Math.Round(prep.ContentSeconds, 2),
                     WorktreeSeconds = Math.Round(prep.WorktreeSeconds, 2), FilesWritten = prep.FilesWritten, Bytes = prep.BytesWritten,
                     NugetBytes = Math.Max(0, DirectorySize.Of(nuget) - nuget0 - prep.NugetPeerBytes),
                     NugetPeerBytes = prep.NugetPeerBytes, NugetPeerSeconds = Math.Round(prep.NugetPeerSeconds, 2), NugetPeer = prep.NugetPeer,
+                    Images = copiedImages.Count > 0 ? copiedImages : null,
                 });
                 if (executor.WorktreeIndex is { } built)
                     _ = Task.Run(() => RecordPackages(plan.RepoName, Path.Combine(options.FlockHome, plan.RepoName, $"wt-{built}"), nuget, packagesBefore),
@@ -470,8 +480,48 @@ public sealed class AgentWorker(
             _joined.TryRemove(spec.RunId, out _);
             // Tell the run we are out (drained, done, or gave up), so it stops counting this machine.
             await OnceAsync(async () => { await run.Leave(Name, SiloId); return true; }, TimeSpan.FromSeconds(5));
+            await imagesCts.CancelAsync();
+            await Task.WhenAll(fetching, watching);
             await executor.DisposeAsync();
             await sink.FlushAsync();
+        }
+    }
+
+    /// <summary>A machine waits at most this long for images from peers; the tests pull what is still missing.</summary>
+    public static readonly TimeSpan ImagesWait = TimeSpan.FromMinutes(5);
+
+    /// <summary>Copies the Docker images this repository uses and this machine lacks from its peers (<see cref="ImageShare"/>). Never throws.</summary>
+    private async Task<List<TransferSource>> FetchImagesAsync(string repo, CancellationToken ct)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(ImagesWait);
+        try
+        {
+            var machines = await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines().WaitAsync(TimeSpan.FromSeconds(5), budget.Token);
+            return await images.FetchAsync(grains, [.. machines.Where(m => m.Online && m.Status.Docker && m.Status.Name != Name).Select(m => m.Status.Name)], repo,
+                m => logger.LogInformation("[{Name}] {Message}", Name, m), budget.Token);
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                logger.LogWarning("[{Name}] Docker images: not copied from peers, the tests pull them: {Error}", Name,
+                    budget.IsCancellationRequested ? $"not done after {ImagesWait.TotalMinutes:0} minutes" : AgentCommand.FirstLine(ex));
+            return [];
+        }
+    }
+
+    /// <summary>Notes which images this repository's containers use while the agent is in the run. Never throws.</summary>
+    private async Task WatchImagesAsync(string repo, CancellationToken ct)
+    {
+        try
+        {
+            await images.RecordContainersAsync(repo, Path.Combine(options.FlockHome, repo, "env", "containers"), ct);
+            await images.WatchAsync(repo, DateTimeOffset.UtcNow, ct);
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                logger.LogWarning("[{Name}] Docker images: could not note what {Repo} uses: {Error}", Name, repo, AgentCommand.FirstLine(ex));
         }
     }
 

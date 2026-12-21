@@ -17,6 +17,8 @@
 # FLEET_TRANSIENT="<agent> ..." (at setup): mark these agents transient in their fleet.json (coordinators avoid them).
 # FLEET_AGENT_MEMORY=<size> (at start): one memory limit for every agent (NEXT's Cloud.Tests needs more than 6g).
 # FLEET_PLAYWRIGHT=<dir> (at start): a host Playwright browser cache (~/.cache/ms-playwright) for the agents, read-only.
+# FLEET_DOCKER="<agent> ..." (at start): these agents get a Docker daemon of their own (Docker in Docker, a privileged
+# container) instead of the host's, as real machines have; its images stay in the volume flock-fleet-docker-<agent>.
 #
 # Nodes: redis, agent-1 (4 CPUs, 6 GB, 2 slots), agent-2 (2 CPUs, 4 GB, 1 slot), agent-3 (1 CPU, 3 GB, 1 slot), client,
 # and ssh-target: a plain SSH machine (the SSH sandbox's image, sshd on port 2222) for `flock fleet add-machine`.
@@ -28,6 +30,7 @@ state="${FLOCK_FLEET_STATE:-$here/.state}"
 out="$repo/sandbox/.out/flock"
 image=flock-fleet-node
 redis_image=redis:8.0.2-alpine
+dind_image=docker:29-dind
 redis_port=6390
 ui_port=5191
 uid="$(id -u)"
@@ -141,9 +144,10 @@ SH
 
   # The client's repositories: the SSH sandbox's sample (6 shards), samples/aspire-env (warm environment) and
   # samples/aspire-testing (Aspire.Hosting.Testing: each test class starts its own resources).
-  for r in sample aspire-env aspire-testing; do
+  # sandbox/images uses real Testcontainers (scenarios.sh images).
+  for r in sample images aspire-env aspire-testing; do
     local src dst="$state/client/work/$r"
-    [ "$r" = sample ] && src="$repo/sandbox/sample" || src="$repo/samples/$r"
+    case "$r" in sample|images) src="$repo/sandbox/$r" ;; *) src="$repo/samples/$r" ;; esac
     mkdir -p "$dst"
     rsync -a --delete --exclude bin/ --exclude obj/ --exclude .git/ --exclude .flock/ --exclude run.sh "$src/" "$dst/"
     if [ ! -d "$dst/.git" ]; then
@@ -162,6 +166,21 @@ PY
   echo "ready: aspire run --project $here/AppHost   (or: fleet.sh start redis agent-1 agent-2 client)"
 }
 
+own_docker() { case " ${FLEET_DOCKER:-} " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# A Docker daemon of the agent's own, on Docker's bridge network: the agent (on the host network) reaches its socket
+# through a shared volume and published ports at the container's address.
+start_docker() { # agent
+  local d="flock-fleet-docker-$1"
+  docker rm -f "$d" >/dev/null 2>&1 || true
+  docker volume create --label flock.fleet=sandbox "$d" >/dev/null
+  docker volume create --label flock.fleet=sandbox "$d-run" >/dev/null
+  docker run -d --rm --privileged --name "$d" --label flock.fleet=sandbox -v "$d:/var/lib/docker" -v "$d-run:/var/run" \
+    "$dind_image" sh -c "rm -f /var/run/docker.pid /var/run/docker.sock; exec dockerd --host unix:///var/run/docker.sock --group $gid" >/dev/null
+  for _ in $(seq 60); do docker exec "$d" docker info >/dev/null 2>&1 && return 0; sleep 0.5; done
+  die "the Docker daemon of $1 did not start: docker logs $d"
+}
+
 docker_args() { # node -> docker run arguments (without the command)
   local n="$1" c
   c="$(container "$n")"
@@ -178,18 +197,22 @@ docker_args() { # node -> docker run arguments (without the command)
       mem="${FLEET_AGENT_MEMORY:-$mem}"
       local bin="$out"
       [ "$n" = agent-p2 ] && bin="$out-p2"
-      local dir="$state/$n" sock_gid
+      local dir="$state/$n" sock_gid d="flock-fleet-docker-$n"
       sock_gid="$(stat -c %g /var/run/docker.sock)"
+      local daemon=(-v /var/run/docker.sock:/var/run/docker.sock -e TESTCONTAINERS_HOST_OVERRIDE=localhost)
+      own_docker "$n" && daemon=(-v "$d-run:/run/own-docker" -e DOCKER_HOST=unix:///run/own-docker/docker.sock
+        -e TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
+        -e "TESTCONTAINERS_HOST_OVERRIDE=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$d")")
       # Host PID namespace: PIDs stay unique across agents, which flock's warm-environment cleanup relies on
       # (Aspire labels containers with the PID of the process that created them).
       echo "${common[@]}" --pid host --cpus "$cpus" --memory "$mem" --memory-swap "$mem" \
         --user "$uid:$gid" --group-add "$sock_gid" \
-        -v /var/run/docker.sock:/var/run/docker.sock \
+        "${daemon[@]}" \
         -v "$dir:$dir" -v "$state/shared:/shared" -v "$dir/name:/etc/flock-sandbox-name:ro" \
         -v "$bin:/opt/flock:ro" ${FLEET_DOTNET:+-v "$FLEET_DOTNET:$FLEET_DOTNET:ro"} \
         ${FLEET_PLAYWRIGHT:+-v "$FLEET_PLAYWRIGHT:$dir/home/.cache/ms-playwright:ro"} \
         -e "HOME=$dir/home" -e "NUGET_PACKAGES=$dir/nuget" -e "FLOCK_FLEET_FILE=$dir/fleet.json" \
-        -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" ${FLOCK_AGENT_ORPHAN_SECONDS:+-e "FLOCK_AGENT_ORPHAN_SECONDS=$FLOCK_AGENT_ORPHAN_SECONDS"} \
+        -e "FLOCK_ORLEANS_LOG=${FLOCK_ORLEANS_LOG:-Warning}" ${FLOCK_AGENT_ORPHAN_SECONDS:+-e "FLOCK_AGENT_ORPHAN_SECONDS=$FLOCK_AGENT_ORPHAN_SECONDS"} \
         "$image" dotnet /opt/flock/Flock.dll agent
       ;;
     client)
@@ -219,6 +242,7 @@ case "$cmd" in
   start)
     for n in "$@"; do
       docker rm -f "$(container "$n")" >/dev/null 2>&1 || true
+      if own_docker "$n"; then start_docker "$n"; fi
       # shellcheck disable=SC2046
       docker run -d --rm $(docker_args "$n") >/dev/null
       echo "$(date +%T) started $n"
@@ -249,6 +273,7 @@ case "$cmd" in
     exec docker exec -i -w "$repo_dir" "$(container client)" dotnet /opt/flock/Flock.dll "$@"
     ;;
   logs) docker logs -f "$(container "${1:?node}")" ;;
-  down) docker ps -aq --filter label=flock.fleet=sandbox | xargs -r docker rm -f >/dev/null; echo "removed the sandbox containers" ;;
+  down) docker ps -aq --filter label=flock.fleet=sandbox | xargs -r docker rm -f >/dev/null
+           docker volume ls -q --filter label=flock.fleet=sandbox | xargs -r docker volume rm >/dev/null; echo "removed the sandbox containers" ;;
   *) sed -n '2,17p' "$0"; exit 2 ;;
 esac

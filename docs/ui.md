@@ -41,7 +41,7 @@ Three tabs (a bottom tab bar on a phone), and a theme switch (auto, dark, light;
   past it, with a dashed tail to its expected end; queued shards appear as dashed blocks where and when the forecast
   puts them. Click a failed block for that attempt's failed tests. Fleet machines show a CPU sparkline from the run's
   `machineStatus` events and the code transfer's size and time. On a phone the timeline becomes one list per machine.
-- **Network** (fleet runs): per machine, where its code, NuGet packages and Playwright browsers came from (↓ the
+- **Network** (fleet runs): per machine, where its code, NuGet packages, Playwright browsers and Docker images came from (↓ the
   client or the package feeds, ⇄ a peer, by name), how much and how fast, how long it waited until its code was
   complete, and its cluster traffic: live rates while the run goes (from each machine's counters, as
   `flock fleet traffic` reads them), the run's totals once it has ended. The header sums what left this machine
@@ -58,7 +58,7 @@ One card per machine, every 3 s: state (online, stale, offline, **draining**; tr
 CPU and memory sparklines (about 10 minutes: `flock ui` samples the fleet every 5 s while a page is open), flock
 version and build (**out of date** when it is not this flock's build; another fleet protocol in red), .NET and Docker,
 tools present and missing, warm environments, and what it runs now. **Network:** live cluster traffic (sent and
-received per second, with a sparkline), and from this machine's newest run with it: code, NuGet and browsers by source
+received per second, with a sparkline), and from this machine's newest run with it: code, NuGet, browsers and Docker images by source
 (the client, the feeds, or which peer) with bytes and time, and the run's cluster traffic. **Wake-on-LAN:** the MAC and
 broadcast address machines.json has for it and whether `wakeOnRun` is on, and a **Wake** button while it is offline.
 Machines that machines.json lists but the fleet has not seen since its machine list started appear as offline cards
@@ -99,7 +99,7 @@ Read: `GET /api/runs`, `/api/runs/{id}`, `/api/runs/{id}/stream`, `/api/runs/{id
 | `GET /api/config` | `actions` (false with `--lan`), flock version, build and protocol, modes, the `flock test` command per mode |
 | `GET /api/history[?repo=&limit=]` | `runs` (digests: state, mode, wall time, counts, retries, machines, flaky tests, failed shards), `slowestClasses`, `flakiestTests`, `repos` |
 | `GET /api/runs/{id}/failures` | `tests` (with `fullyQualifiedName`, `message`, `stackTrace`, `command`), `shards` (failed without a test), `retrying`, `rerunCommand`, `rerunPlan` |
-| `GET /api/fleet` | as before, plus `wakeOnRun`, and per machine `samples` (cpu, memory, busy), `rates` (sent and received bytes per second), `wake` (mac, broadcast), `lastTransfer` (with `sources`), `lastNuget`, `lastBrowsers`, `lastTraffic`, and `draining`, `protocol`, `build`, `traffic` (counters), `gone`, `registered` |
+| `GET /api/fleet` | as before, plus `wakeOnRun`, and per machine `samples` (cpu, memory, busy), `rates` (sent and received bytes per second), `wake` (mac, broadcast), `lastTransfer` (with `sources`), `lastNuget`, `lastBrowsers`, `lastImages`, `lastTraffic`, and `draining`, `protocol`, `build`, `traffic` (counters), `gone`, `registered` |
 | `GET /api/launches` | runs this `flock ui` started: running, exit code, output tail |
 
 Actions (`POST`, JSON body, header `X-Flock-Action: 1`):

@@ -20,6 +20,10 @@ sandbox/fleet/fleet.sh fl test --plan plan.json --fleet   # flock in the client 
 sandbox/fleet/scenarios.sh all                    # every scenario, logs and numbers in sandbox/fleet/.state/results/
 ```
 
+`FLEET_DOCKER="agent-1 agent-2" fleet.sh start agent-1 agent-2` gives those agents a Docker daemon of their own (Docker in
+Docker, a privileged container per agent) instead of the host's; `scenarios.sh images` uses it to copy images between
+them. Testcontainers works there, an Aspire AppHost does not (its containers listen on the daemon's own loopback).
+
 `scenarios.sh bare` is the owner's setup from nothing: two `flock-bare-node` machines (`bare/Dockerfile`: Ubuntu
 24.04 with sshd, git, curl and the Docker CLI, no .NET and no ICU) as "server" (sshd 2223, Redis 6392, agent
 11151/30051) and "desktop" (sshd 2224, transient, agent 11152/30052), and a fresh "laptop" HOME in the client

@@ -283,6 +283,7 @@ public static class UiServer
         var nuget = Newest(recent.Select(r => r.Nuget));
         var traffic = Newest(recent.Select(r => r.Traffic));
         var browsers = Newest(recent.Select(r => r.Browsers));
+        var images = Newest(recent.Select(r => r.Images));
         // Machines the fleet lists, then ones this view saw before that it no longer lists, then ones only machines.json knows.
         var listed = snapshot.Machines.Where(m => !m.Registered).ToList();
         var gone = samples.Gone(snapshot with { Machines = listed });
@@ -316,6 +317,7 @@ public static class UiServer
                 LastTransfer = transfers.GetValueOrDefault(m.Name),
                 LastNuget = nuget.GetValueOrDefault(m.Name),
                 LastBrowsers = browsers.GetValueOrDefault(m.Name),
+                LastImages = images.GetValueOrDefault(m.Name),
                 LastTraffic = traffic.GetValueOrDefault(m.Name),
             }),
             Runs = snapshot.Runs.Select(r => new

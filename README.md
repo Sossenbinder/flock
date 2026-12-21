@@ -179,7 +179,8 @@ no machine has yet once, and machines copy the rest from each other, so a run se
 opens no port and needs no SSH. Agents write only the changed files into their worktrees, so builds stay
 incremental. TRX files come back from the same stores. A machine that lacks a repository's NuGet packages or a
 required Playwright browser copies them from a peer that has them before it goes to the internet (in the sandbox, a new
-agent got NEXT's 3.9 GB of packages from another agent instead of nuget.org). Agents install a required Playwright browser
+agent got NEXT's 3.9 GB of packages from another agent instead of nuget.org), and so it does with the Docker images the
+repository's Testcontainers and Aspire containers use. Agents install a required Playwright browser
 themselves, without root. events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
 connection is mutual TLS with a CA that the first `add-machine --store` (or `flock fleet init`) creates. The owner's
 setup, as one copy-paste block: docs/fleet.md, "What's left". Design, decisions and measured scenarios:

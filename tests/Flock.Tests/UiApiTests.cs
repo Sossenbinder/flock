@@ -298,7 +298,8 @@ public sealed class UiApiTests : IAsyncLifetime
             Type = EventTypes.CodeTransferred, Host = "m1", Bytes = 5000, PeerBytes = 4000, DurationSeconds = 1.5,
             Sources = [new TransferSource(TransferSource.Client, 1000), new TransferSource("m2", 4000)],
         });
-        log.Append(new RunEvent { Type = EventTypes.PrepareStats, Host = "m1", ContentSeconds = 2.5, NugetBytes = 300, NugetPeerBytes = 9000, NugetPeer = "m2", NugetPeerSeconds = 0.75 });
+        log.Append(new RunEvent { Type = EventTypes.PrepareStats, Host = "m1", ContentSeconds = 2.5, NugetBytes = 300, NugetPeerBytes = 9000, NugetPeer = "m2", NugetPeerSeconds = 0.75,
+            Images = [new TransferSource("m2", 150_000_000, 4.5, "postgres:18.3")] });
         log.Append(new RunEvent { Type = EventTypes.ToolsInstalled, Host = "m1", Reason = "installed without root: chromium",
             Sources = [new TransferSource("m2", 120_000, 3.5, "~/.cache/ms-playwright/chromium-1200")] });
         log.Append(new RunEvent { Type = EventTypes.ToolsInstalled, Host = "m1", Reason = "installed without root: firefox",
@@ -321,6 +322,7 @@ public sealed class UiApiTests : IAsyncLifetime
         Assert.Equal(300, m1.GetProperty("lastNuget").GetProperty("downloaded").GetInt64());
         // Both browser copies of the run, as the run page shows them.
         Assert.Equal(["m2", "m3"], m1.GetProperty("lastBrowsers").GetProperty("sources").EnumerateArray().Select(x => x.GetProperty("from").GetString()));
+        Assert.Equal(["postgres:18.3"], m1.GetProperty("lastImages").GetProperty("sources").EnumerateArray().Select(x => x.GetProperty("what").GetString()));
         Assert.Equal(14_000, m1.GetProperty("lastTraffic").GetProperty("received").GetInt64());
         Assert.Equal("192.168.1.255", m1.GetProperty("wake").GetProperty("broadcast").GetString());
         var desktop = machines[1].GetProperty("machine");

@@ -52,7 +52,7 @@ public sealed record RunShardInfo(string Id, string Project, double? EstimatedSe
 
 /// <summary>
 /// Where a machine got something during a run (<c>codeTransferred</c>, <c>toolsInstalled</c>): <see cref="From"/> is
-/// <c>client</c> or the peer machine's name; <see cref="What"/> names the tool for a browser.
+/// <c>client</c> or the peer machine's name; <see cref="What"/> names the browser or the Docker image.
 /// </summary>
 public sealed record TransferSource(string From, long Bytes, double? Seconds = null, string? What = null)
 {
@@ -140,6 +140,8 @@ public sealed record RunEvent
     public string? NugetPeer { get; init; }
     /// <summary>codeTransferred: bytes per source (the client and each peer); toolsInstalled: browsers copied from peers.</summary>
     public IReadOnlyList<TransferSource>? Sources { get; init; }
+    /// <summary>prepareStats: Docker images copied from peers (bytes as they travelled; <c>what</c> is the image).</summary>
+    public IReadOnlyList<TransferSource>? Images { get; init; }
     public long? SentBytes { get; init; }
     public long? ReceivedBytes { get; init; }
     public long? Messages { get; init; }

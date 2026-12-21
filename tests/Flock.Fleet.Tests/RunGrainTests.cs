@@ -92,6 +92,8 @@ public sealed class FleetClusterFixture : IAsyncLifetime
             FleetConfig.AddFleetPlacement(silo, transient: false);
             // Each silo plays one machine with its own store, named after the silo (as an agent's silo is named after its machine).
             silo.Services.AddSingleton(sp => new ContentStore(Path.Combine(StoreRoot, sp.GetRequiredService<ILocalSiloDetails>().Name)));
+            // ... and its own Docker, a script (FakeDocker).
+            silo.Services.AddSingleton(sp => FakeDocker.ShareOf(sp.GetRequiredService<ILocalSiloDetails>().Name));
             silo.Services.AddGrainStorage(FleetStorage.Name, (sp, _) => ActivatorUtilities.CreateInstance<SharedStorage>(sp));
             silo.Services.Configure<RunGrainOptions>(o =>
             {

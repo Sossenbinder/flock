@@ -1,0 +1,8 @@
+{
+  "repoName": "FlockImages",
+  "requires": ["docker"],
+  "shards": [
+    { "id": "current", "project": "Sample.Tests/Sample.Tests.csproj", "filter": "FullyQualifiedName~Sample.Tests.CurrentPostgresTests", "estimatedSeconds": 10 },
+    { "id": "previous", "project": "Sample.Tests/Sample.Tests.csproj", "filter": "FullyQualifiedName~Sample.Tests.PreviousPostgresTests", "estimatedSeconds": 10 }
+  ]
+}

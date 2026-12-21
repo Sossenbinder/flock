@@ -18,6 +18,9 @@ public sealed record TrafficInfo(string RunId, long Sent, long Received, long? M
 /// <summary>Playwright browsers a machine copied from peers in one run (<c>toolsInstalled</c>).</summary>
 public sealed record BrowsersInfo(string RunId, IReadOnlyList<TransferSource> Sources, DateTimeOffset At);
 
+/// <summary>Docker images a machine copied from peers in one run (<c>prepareStats</c>).</summary>
+public sealed record ImagesInfo(string RunId, IReadOnlyList<TransferSource> Sources, DateTimeOffset At);
+
 /// <summary>
 /// One run of the history in <c>flock ui</c>: what its meta.json and events.jsonl say, read once per change of the
 /// events file (a finished run is read once).
@@ -57,6 +60,9 @@ public sealed record RunDigest(
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyDictionary<string, BrowsersInfo> Browsers { get; init; } = new Dictionary<string, BrowsersInfo>();
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, ImagesInfo> Images { get; init; } = new Dictionary<string, ImagesInfo>();
+
     public static RunDigest From(RunMeta meta, string state, IReadOnlyList<RunEvent> events)
     {
         var started = events.FirstOrDefault(e => e.Type == EventTypes.RunStarted);
@@ -72,6 +78,7 @@ public sealed record RunDigest(
         var nuget = new Dictionary<string, NugetInfo>(StringComparer.Ordinal);
         var traffic = new Dictionary<string, TrafficInfo>(StringComparer.Ordinal);
         var browsers = new Dictionary<string, BrowsersInfo>(StringComparer.Ordinal);
+        var images = new Dictionary<string, ImagesInfo>(StringComparer.Ordinal);
         var retries = 0;
         foreach (var e in events)
         {
@@ -92,6 +99,9 @@ public sealed record RunDigest(
                     break;
                 case EventTypes.PrepareStats when e.Host is not null:
                     nuget[e.Host] = new NugetInfo(meta.RunId, e.NugetBytes ?? 0, e.NugetPeerBytes ?? 0, e.NugetPeer, e.NugetPeerSeconds, e.ContentSeconds, e.Ts);
+                    if (e.Images is { Count: > 0 } copiedImages)
+                        images[e.Host] = new ImagesInfo(meta.RunId,
+                            [.. images.TryGetValue(e.Host, out var had) ? had.Sources : [], .. copiedImages], e.Ts);
                     break;
                 case EventTypes.NetworkStats when e.Host is not null:
                     traffic[e.Host] = new TrafficInfo(meta.RunId, e.SentBytes ?? 0, e.ReceivedBytes ?? 0, e.Messages, e.Ts);
@@ -124,6 +134,7 @@ public sealed record RunDigest(
             Nuget = nuget,
             Traffic = traffic,
             Browsers = browsers,
+            Images = images,
         };
     }
 }

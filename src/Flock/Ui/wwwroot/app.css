@@ -849,6 +849,7 @@ table.net td .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   table.net tr { display: block; padding: 8px 12px; border-top: 1px solid var(--border); }
   table.net td { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 8px; padding: 3px 0; border: 0; }
   table.net td::before { content: attr(data-label); color: var(--faint); font-size: 12px; }
+  table.net td .chip { white-space: normal; overflow-wrap: anywhere; height: auto; }
   table.net td.machine { display: block; font-weight: 600; }
   table.net td.machine::before { content: none; }
 }

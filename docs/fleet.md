@@ -9,7 +9,13 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 11 (latest, overnight): **networking measured, and a new machine's downloads from its peers.** Each run now
+Round 12 (latest): **Docker images from peers.** A new machine streams the images a repository's tests use straight from
+a peer's Docker into its own while it builds, instead of pulling them. NEXT's set (neo4j enterprise, postgres 18.3 and
+16-alpine, minio; 944 MiB on the wire, about 2.9 GB unpacked) took 20.3 s from the other agent against 39.4 s from the
+registry, both three at a time. Measured with a Docker daemon per agent, which the sandbox can now do
+(`FLEET_DOCKER`, `scenarios.sh images`). Decision 43; NEXT itself has not run this way (see the open points).
+
+Round 11 (overnight): **networking measured, and a new machine's downloads from its peers.** Each run now
 reports, per machine, how long it waited for the code, what NuGet downloaded and what came from a peer, and its
 cluster traffic; `flock fleet traffic` shows any interval. The baseline showed that warm and daily runs barely touch
 the network (NEXT: about 7 KB/s per agent), and that a new machine's cost is the internet: 3.9 GB of NuGet packages
@@ -462,7 +468,7 @@ Each decision with its reason. "Verified" means checked in this session against 
     with a completeness marker, the repository's build says which it used, and a hard link offers them at no disk
     cost, so they share well. Docker images are per machine anyway, pulled once per image version, and could not be
     measured here (the sandbox's agents share one Docker daemon); a peer copy would be `docker save`/`load` of
-    1.5 GB images. Left for later, as is pre-pulling a repository's images while a machine is idle.
+    1.5 GB images. Done in round 12: decision 43.
 40. **Rejected, with the numbers** (round 11):
     - *SSH connection reuse and parallel git pushes*: there is no SSH or git at run time since round 10.
     - *Trimming Orleans calls* (status every 2 s, renewals every 5 s): a warm NEXT run moves about 4.5 MiB per agent
@@ -477,6 +483,23 @@ Each decision with its reason. "Verified" means checked in this session against 
 42. **A blob's last use is kept in memory, not as its file's timestamp** (round 11, from the review). Shared package
     files are hard links into the store; touching them would make MSBuild see a changed reference. A restarted agent
     goes by the files' write times, and what worktrees and offered manifests name is always kept.
+43. **Docker images are streamed from a peer, `docker save` into `docker load`** (round 12).
+    - *Not through the content store*: that would keep every image twice on both machines. The stream goes through grain
+      calls in 1 MiB pieces (three images at once, a few pieces read ahead on both sides), so it needs no port, registry
+      or root; a registry mirror would need the Docker daemon's configuration changed on every machine.
+    - *Which images*: the agent listens to Docker's `create` events while it is in a run and notes the images of
+      containers with Testcontainers' or Aspire's labels; for Aspire it also checks that the process that created the
+      container carries `FLOCK_AGENT`, so somebody's own Aspire session on the laptop does not count. Containers started
+      any other way (`docker run` in a script, compose) are not noted: the tests pull those images as before. Another
+      Testcontainers run at the same moment on the same daemon would be noted too; the cost is one image too many.
+      The list is per repository (`~/.flock/store/images/<repo>.json`), and an image unused for 30 days leaves it.
+    - *Only images from a registry are offered*, never one built on that machine: elsewhere it would be somebody's old
+      build under a current name. Docker 29 says which is which (`Identity`), the classic store by its registry digest;
+      older containerd stores do not say, and offer nothing. A machine passes on what it got from a peer.
+    - *An image that exists under the name is never replaced*, whatever its version, and platforms must match.
+    - *Who waits*: the code, NuGet and the build do not; the warm environment and the first shard do, for at most five
+      minutes. Any failure leaves the image to the tests' own pull; Docker keeps nothing of a load that broke off.
+    - *Not shared*: images named by digest (Testcontainers' 2 MB ryuk), which Docker cannot load under a name.
 
 ## Scenario results
 
@@ -780,7 +803,7 @@ client's own traffic and result bytes; `flock fleet traffic` shows any interval.
 | Cold run, wall | 34 s | 847 s |
 | Code from the laptop / between machines | 4.7 MiB in 0.1 s / 9.2 MiB | 321.7 MiB in 2.8 s / 321.1 MiB in 4.3 s (about 150 MiB each on the wire, Brotli) |
 | NuGet from nuget.org | 109 MiB per agent (328 MiB) | **3,901 MiB per agent (7.8 GB)**; first build with restore 148 and 173 s |
-| Docker images (not pulled: the sandbox shares the host's daemon) | none | about 3 GB per new machine: neo4j enterprise 1.56 GB, postgres 18.3 647 MB, postgres 16 alpine 420 MB, minio 216 MB, ryuk |
+| Docker images (not pulled: the sandbox shares the host's daemon) | none | about 3 GB unpacked per new machine (944 MiB to download, measured in round 12): neo4j enterprise 1.56 GB, postgres 18.3 647 MB, postgres 16 alpine 420 MB, minio 216 MB, ryuk |
 | Playwright browser | not required | 120 MiB download, 273 MB installed, 7.5 s from the CDN |
 | Results back | 34.6 KiB | 11.3 MiB TRX (about 1.5 MiB on the wire) |
 | Cluster traffic, client | 1.5 MiB sent | 148.9 MiB sent, 2.9 MiB received |
@@ -834,6 +857,22 @@ then downloads only what no peer had. A required Playwright browser (`~/.cache/m
 the same way from any peer that has that exact folder, before Playwright's CDN; nothing else of a peer's home is ever
 offered. With a fast internet line the gain is in bytes more than in time; on a slower line, or several machines at
 once, it is in both.
+
+### Docker images (round 12)
+
+`scenarios.sh images`: two agents with a Docker daemon each (Docker in Docker), a repository whose two test classes use
+Testcontainers with postgres 18.3 and 17.5-alpine. One laptop, other sessions running (load 47 to 75 on 24 CPUs).
+
+| | From the registry | From the other agent |
+| --- | --- | --- |
+| The scenario's two images (262 MiB) | 16.1 s, one after the other | 4.2 and 5.9 s, while it built; agent-2's daemon pulled nothing |
+| Each shard, images missing / there | 19 to 23 s, pull included | 6 to 9 s (run 3: agent-2 alone, on the copied images; 2 passed) |
+| NEXT's images: neo4j 5.26.8 enterprise, postgres 18.3, postgres 16-alpine, minio (944 MiB) | 39.4 s, three at a time | 20.3 s, three at a time |
+
+Each agent process stayed below 350 MB. The copy goes over loopback here: on a gigabit LAN 944 MiB take at least 8 s,
+and on slow Wi-Fi with a fast internet line the registry can win. `samples/aspire-env` and `samples/aspire-testing`
+(Aspire's containers) each noted exactly `postgres:18.3`, with another Aspire session's Grafana, Loki and others on the
+same daemon.
 
 ## One command per machine: `flock fleet add-machine`
 
@@ -1302,9 +1341,9 @@ Open points, none blocking:
 - In a repository without earlier flock runs, the first `flock test` runs each project as one shard (no timings yet).
 - Machines without systemd run the agent detached; it does not survive a reboot there.
 - Agents install Playwright's browsers only; SDKs come from `add-machine --repo`, system packages from root.
-- Docker images still come from the registry on each machine (about 3 GB for NEXT, once per image version). A peer copy
-  (`docker save`/`load`) or pulling a repository's images while a machine is idle would help a new machine; neither
-  could be measured in the sandbox, whose agents share one Docker daemon.
+- Docker images from peers (round 12) were measured with NEXT's images but not in a NEXT run: with a Docker daemon per
+  agent the sandbox cannot run an Aspire AppHost, whose containers listen on the daemon's own loopback. On real machines
+  daemon and agent share it. When an image version changes, machines that start the same run still each pull it once.
 - A machine offers only the packages it knows a repository uses: what its builds' assets and deps.json files name and
   what appeared during its builds. Packages it had installed before it recorded anything and that no file names (the
   Aspire packs of a warm environment it has not rebuilt since: 260 MiB for NEXT in one run) come from nuget.org for the
