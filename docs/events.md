@@ -56,7 +56,7 @@ client recorded them; build and environment events carry the agent's clock.
 
 ## `flock ui` API
 
-`flock ui [--port 5180] [--lan]` serves the live run view and a read-only JSON API over the same files. It binds to
+`flock ui [--port 5180] [--lan]` serves the web view ([ui.md](ui.md)) and a JSON API over the same files. It binds to
 127.0.0.1 and refuses requests whose `Host` is not a loopback name; `--lan` binds to 0.0.0.0 and prints the LAN URLs
 (anyone on the network can then read run results, failure messages and stack traces).
 
@@ -66,3 +66,5 @@ client recorded them; build and environment events carry the agent's clock.
 | `GET /api/runs/{id}` | `{meta, events}`: the events so far |
 | `GET /api/runs/{id}/stream` | Server-Sent Events: one message per line (`id` = line number), then `event: end` once the run finished or its process is gone. Resumes after `Last-Event-ID` or `?after=N`. |
 | `GET /api/runs/{id}/shards/{shardId}/failures[?attempt=N]` | failed tests of the shard's latest (or given) attempt, with `message` and `stackTrace` from its TRX |
+
+History, run-level failures, the fleet and the actions (start, stop, drain, doctor; loopback only): [ui.md](ui.md#api).

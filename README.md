@@ -4,9 +4,10 @@ Run a repository's .NET tests across your own machines. In the repository, `floc
 (uncommitted changes included), plans shards from its test projects and the timings of earlier runs, sends the code to
 every machine with git, builds there, hands shards out from one queue, longest first, and brings back one result table
 and the TRX files. It runs on the fleet when agents are online, else on the SSH hosts of hosts.json, else on this
-machine alone. `flock ui` shows the run live.
+machine alone. `flock ui` shows the run live, the fleet and the history of runs.
 
 - Design: [docs/outline.md](docs/outline.md)
+- Web UI: [docs/ui.md](docs/ui.md)
 - Plan format: [docs/plan-schema.md](docs/plan-schema.md)
 - Run events and the UI's API: [docs/events.md](docs/events.md)
 
@@ -138,9 +139,9 @@ flock env down [--host a,b]       # stop their AppHosts (persistent containers k
 ```
 
 ```sh
-flock ui                          # live run view at http://localhost:5180
+flock ui                          # runs, fleet and history at http://localhost:5180
          [--port 5180]
-         [--lan]                  # listen on 0.0.0.0 and print the LAN URLs
+         [--lan]                  # listen on 0.0.0.0 and print the LAN URLs (read-only)
 ```
 
 Exit codes: 0 passed, 1 failed, 2 usage or config error, 130 cancelled.
@@ -153,10 +154,18 @@ itself.
 ## Live run view
 
 `flock test` records every state change in `~/.local/state/flock/runs/<runId>/events.jsonl`, for every run, and prints
-the run's URL (`http://localhost:5180/runs/<runId>`) when it starts. `flock ui` serves that view from the same files;
-start it before, during or after a run, the run itself never depends on it. The page lists active and recent runs
-and shows the selected one live: one lane per host with its builds and shard attempts in time order, and the failed
-tests (message and stack trace) of a failed shard on click. Event format and API: [docs/events.md](docs/events.md).
+the run's URL (`http://localhost:5180/runs/<runId>`) when it starts. `flock ui` serves the view from the same files;
+start it before, during or after a run, the run itself never depends on it. Three pages ([docs/ui.md](docs/ui.md)):
+
+- **Runs:** progress, time left (from the plan's class-timing estimates), the failed tests at the top with message,
+  stack and a command to rerun each, a live timeline per machine and slot with retries and flaky tests marked and a
+  forecast of the queued shards, and Stop.
+- **Fleet:** a card per machine (online, draining, transient; CPU and memory sparklines; slots; build out of date;
+  tools; warm environments; last code transfer), Drain/Undrain, and `flock fleet doctor` with copyable fixes.
+- **History:** wall time per run, pass rate, slowest classes and flakiest tests across runs.
+
+On loopback the page can also start `flock test` in a repository (auto, fleet, SSH or local). `--lan` is read-only.
+Light and dark themes; it works on a phone. Event format and API: [docs/events.md](docs/events.md), [docs/ui.md](docs/ui.md).
 
 ## Fleet mode (Orleans)
 
@@ -256,6 +265,12 @@ Found or confirmed in the sandbox (below):
 dotnet build Flock.slnx
 dotnet test --solution Flock.slnx   # xUnit v3 on Microsoft.Testing.Platform (see global.json); fleet tests in tests/Flock.Fleet.Tests
 ```
+
+### Working on `flock ui`
+
+`sandbox/ui/ui-fleet.sh` starts a three-agent fleet as local processes (Redis in one container) next to everything
+else, with a demo repository that produces flaky and failing tests; `sandbox/ui/shots.mjs` takes screenshots of every
+page in both themes at laptop and phone width ([docs/ui.md](docs/ui.md#working-on-it)).
 
 ### Sandbox: two SSH hosts on one machine
 

@@ -26,7 +26,8 @@ export const fmtHm = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digi
 
 export function fmtAgo(ts) {
   const d = (Date.now() - Date.parse(ts)) / 1000;
-  if (d < 60) return "just now";
+  if (d < 10) return "just now";
+  if (d < 60) return `${Math.floor(d)}s ago`;
   if (d < 3600) return `${Math.floor(d / 60)}m ago`;
   if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
   return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });

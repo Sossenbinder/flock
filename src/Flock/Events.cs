@@ -430,7 +430,22 @@ public sealed class RunStore(string stateDir)
         return (active, rest);
     }
 
+    // flock ui asks for the list every few seconds: a run whose events.jsonl did not change is not read again.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, DateTime Written, RunMeta Meta, string State, RunInfo Info)> _infos =
+        new(StringComparer.Ordinal);
+
     private RunInfo Info(RunMeta m, string state)
+    {
+        var file = new FileInfo(EventsPath(m.RunId));
+        var (length, written) = file.Exists ? (file.Length, file.LastWriteTimeUtc) : (0L, DateTime.MinValue);
+        if (_infos.TryGetValue(m.RunId, out var hit) && hit.Length == length && hit.Written == written && hit.Meta == m && hit.State == state)
+            return hit.Info;
+        var info = ReadInfo(m, state);
+        _infos[m.RunId] = (length, written, m, state, info);
+        return info;
+    }
+
+    private RunInfo ReadInfo(RunMeta m, string state)
     {
         var events = EventFileReader.ReadAll(EventsPath(m.RunId));
         var total = events.FirstOrDefault(e => e.Type == EventTypes.RunStarted)?.Shards?.Count ?? 0;

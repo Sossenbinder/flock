@@ -867,8 +867,9 @@ own `events.jsonl`, so no grain changed and the fleet protocol stays 3. Code: `s
 Checked live during NEXT run 1 (above): server showed "coordinator · NEXTtrial 7cc2b0" and its two Cloud.Tests shards
 with running times; desktop, idle, showed its two warm environments.
 
-Not built: drain and undrain buttons (the page is read-only, like the rest of `flock ui`, which `--lan` serves without
-authentication), and shards of other clients' runs (that would need the run grain to list its leases: a grain change).
+Not built: shards of other clients' runs (that would need the run grain to list its leases: a grain change). Since
+the UI round the page has machine cards with sparklines, Drain/Undrain (loopback only) and the doctor inline
+([ui.md](ui.md)); `MachineStatus.Draining` carries the drain flag.
 
 ## Aspire.Hosting.Testing on the fleet
 
@@ -1011,7 +1012,7 @@ What protects what, and what does not.
   protected by mutual TLS only. Run it bound to the LAN address, not 0.0.0.0, if the machine has other networks.
 - **`flock ui --lan`** remains plain HTTP and unauthenticated, as before. It reads local files and, on the Fleet page,
   what the fleet reports about its machines (names, resources, versions, runs), which anyone on the LAN can then see.
-  It has no actions.
+  It has no actions: start, stop, drain and doctor are refused with `--lan` (docs/ui.md).
 - **The warm Aspire dashboard** binds to the LAN address unauthenticated, as in SSH mode (docs/warm-env.md).
 
 ## Open risks
