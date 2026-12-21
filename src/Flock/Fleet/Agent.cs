@@ -505,7 +505,7 @@ public sealed class AgentWorker(
         try
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var m = PackageShare.Record(store, packagesDir, repo, worktree, before);
+            var m = PackageShare.Record(store, packagesDir, repo, worktree, before, Path.Combine(options.FlockHome, repo, "env"));
             logger.LogInformation("[{Name}] NuGet: offering {Folders} package folder(s) of {Repo} to peers ({Bytes}, {Seconds:0.0} s)",
                 Name, m.Entries.Select(e => PackageShare.FolderOf(e.Path)).Distinct().Count(), repo, FleetRun.FormatBytes(m.TotalBytes), sw.Elapsed.TotalSeconds);
         }

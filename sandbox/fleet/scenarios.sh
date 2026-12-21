@@ -142,15 +142,17 @@ scenario_peercache() {
     grep -E "prepared:|PASSED|FAILED" "$log.1" | tee -a "$log"
     docker logs --since 20m flock-fleet-agent-1 2>&1 | grep -E "NuGet: offering" | tail -1 | tee -a "$log"
   fi
-  rm -rf "$state/agent-2/nuget" "$state/agent-2/home/.cache/ms-playwright"
-  say "agent-2: empty NuGet folder, no Playwright browsers"
+  # A new machine: nothing of the repository, no packages, no browsers, an empty content store.
+  local dir=NEXTtrial; [ "$repo" = sample ] && dir=FlockSample
+  rm -rf "$state/agent-2/nuget" "$state/agent-2/home/.cache/ms-playwright" "$state/agent-2/flock-home/store" "$state/agent-2/flock-home/$dir"
+  say "agent-2: empty NuGet folder, content store and worktrees, no Playwright browsers"
   FLEET_PLAYWRIGHT= "$F" start agent-2 >/dev/null
   sleep 15
   say "run 2: agent-1 and agent-2"
   t0=$SECONDS
   FLOCK_REPO="$repo" "$F" fl test "${args[@]}" > "$log.2" 2>&1 || true
   say "run 2: wall $((SECONDS - t0)) s"
-  grep -E "\] code:|prepared:|built src/modules|copied from|installed without root|PASSED|FAILED" "$log.2" | tee -a "$log"
+  grep -E "\] code:|prepared:|built src/|copied from|installed without root|PASSED|FAILED" "$log.2" | tee -a "$log"
   docker logs --since 30m flock-fleet-agent-2 2>&1 | grep -E "NuGet:|copied from" | tail -4 | tee -a "$log"
 }
 

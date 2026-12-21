@@ -48,7 +48,29 @@ public static partial class PackageShare
         return result;
     }
 
-    /// <summary>Libraries of type package (their <c>path</c>) and each framework's download dependencies (packs).</summary>
+    /// <summary>
+    /// The package folders the <c>*.deps.json</c> files directly in <c>&lt;envRoot&gt;/*/bin</c> name: a warm environment's
+    /// AppHost, built into its own folder and not rebuilt while the environment is reused, so its obj/ may not be in the
+    /// current worktree.
+    /// </summary>
+    public static HashSet<string> UsedByEnvironments(string envRoot)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (!Directory.Exists(envRoot))
+            return result;
+        foreach (var bin in Directory.EnumerateDirectories(envRoot).Select(d => Path.Combine(d, "bin")).Where(Directory.Exists))
+            foreach (var deps in Directory.EnumerateFiles(bin, "*.deps.json"))
+            {
+                try { result.UnionWith(FromAssets(File.ReadAllText(deps))); }
+                catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
+            }
+        return result;
+    }
+
+    /// <summary>
+    /// Libraries of type package (their <c>path</c>; an assets file and a deps.json both list them so) and each
+    /// framework's download dependencies (packs).
+    /// </summary>
     public static IEnumerable<string> FromAssets(string json)
     {
         using var doc = JsonDocument.Parse(json);
@@ -204,10 +226,13 @@ public static partial class PackageShare
     /// <paramref name="before"/>, and what earlier builds recorded, as far as they are still installed), and offers them
     /// as a manifest. Returns the manifest.
     /// </summary>
-    public static Manifest Record(ContentStore store, string packagesDir, string repo, string worktree, IReadOnlySet<string> before)
+    public static Manifest Record(ContentStore store, string packagesDir, string repo, string worktree, IReadOnlySet<string> before,
+        string? envRoot = null)
     {
         var installed = Installed(packagesDir);
         var used = UsedBy(worktree);
+        if (envRoot is not null)
+            used.UnionWith(UsedByEnvironments(envRoot));
         used.UnionWith(installed.Where(f => !before.Contains(f)));
         var list = ListPath(store, repo);
         if (File.Exists(list))

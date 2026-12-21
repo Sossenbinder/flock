@@ -142,6 +142,25 @@ public sealed class PackageShareTests : IDisposable
     }
 
     [Fact]
+    public void A_reused_environments_apphost_counts_through_its_deps_json()
+    {
+        var packages = _dir.Combine("nuget");
+        var store = new ContentStore(_dir.Combine("store"));
+        var wt = _dir.Combine("repo", "wt-0");
+        Directory.CreateDirectory(wt);
+        Package(packages, "aspire.hosting", "13.0.0");
+        var bin = _dir.Combine("repo", "env", "abc123", "bin");
+        Directory.CreateDirectory(bin);
+        File.WriteAllText(Path.Combine(bin, "AppHost.deps.json"), """
+            { "libraries": { "Aspire.Hosting/13.0.0": { "type": "package", "path": "aspire.hosting/13.0.0" },
+                             "AppHost/1.0.0": { "type": "project" } } }
+            """);
+        // Installed before this build (the environment was reused), and in no assets file of the worktree.
+        var m = PackageShare.Record(store, packages, "Repo", wt, PackageShare.Installed(packages), _dir.Combine("repo", "env"));
+        Assert.Contains(m.Entries, e => e.Path.StartsWith("aspire.hosting/13.0.0/", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void A_later_build_keeps_what_earlier_builds_recorded_while_it_is_installed()
     {
         var packages = _dir.Combine("nuget");
