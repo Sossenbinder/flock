@@ -51,6 +51,41 @@ public static class FleetCommand
         return ExitCodes.Passed;
     }
 
+    /// <summary>
+    /// <c>flock fleet traffic</c>: what each online machine's agent sends and receives over the cluster during
+    /// <paramref name="seconds"/>, from its own Orleans messaging counters (read through its content grain).
+    /// </summary>
+    public static async Task<int> TrafficAsync(string? fleetFile, int seconds, TextWriter stdout, TextWriter log, CancellationToken ct)
+    {
+        await using var c = await ClientAsync(fleetFile, log, ct);
+        if (c is null)
+            return ExitCodes.Failed;
+        var names = (await c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines()).Where(m => m.Online).Select(m => m.Status.Name).ToList();
+        async Task<Dictionary<string, Traffic>> ReadAll()
+        {
+            var result = new Dictionary<string, Traffic>(StringComparer.Ordinal);
+            foreach (var n in names)
+            {
+                try { result[n] = await c.Grains.GetGrain<IContentGrain>(n).Traffic().WaitAsync(TimeSpan.FromSeconds(5), ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { /* left out */ }
+            }
+            return result;
+        }
+        var before = await ReadAll();
+        await Task.Delay(TimeSpan.FromSeconds(seconds), ct);
+        var after = await ReadAll();
+        stdout.WriteLine($"cluster traffic over {seconds} s (each agent's own Orleans counters):");
+        stdout.WriteLine($"{"MACHINE",-12} {"SENT",-10} {"RECEIVED",-10} {"MESSAGES",-9} BYTES/S");
+        foreach (var (name, end) in after.OrderBy(a => a.Key, StringComparer.Ordinal))
+        {
+            if (!before.TryGetValue(name, out var start))
+                continue;
+            var d = end - start;
+            stdout.WriteLine($"{name,-12} {FleetRun.FormatBytes(d.SentBytes),-10} {FleetRun.FormatBytes(d.ReceivedBytes),-10} {d.SentMessages + d.ReceivedMessages,-9} {(d.SentBytes + d.ReceivedBytes) / Math.Max(1, seconds)}");
+        }
+        return ExitCodes.Passed;
+    }
+
     public static async Task<int> StatusAsync(string? fleetFile, TextWriter stdout, TextWriter log, CancellationToken ct)
     {
         await using var c = await ClientAsync(fleetFile, log, ct);

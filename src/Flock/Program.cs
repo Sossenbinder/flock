@@ -188,9 +188,13 @@ var fleetDoctor = new Command("doctor",
     doctorNamesArg,
 };
 fleetDoctor.SetAction((parse, ct) => Flock.Fleet.FleetDoctor.RunAsync(parse.GetValue(fleetFileOption), parse.GetValue(doctorNamesArg) ?? [], Console.Out, Console.Error, ct));
+var trafficSecondsOption = new Option<int>("--seconds") { Description = "How long to measure", DefaultValueFactory = _ => 30 };
+var fleetTraffic = new Command("traffic", "Show what each machine's agent sends and receives over the cluster, measured over some seconds") { trafficSecondsOption };
+fleetTraffic.SetAction((parse, ct) => Flock.Fleet.FleetCommand.TrafficAsync(parse.GetValue(fleetFileOption), Math.Max(1, parse.GetValue(trafficSecondsOption)),
+    Console.Out, Console.Error, ct));
 var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
 {
-    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetDoctor,
+    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetDoctor, fleetTraffic,
 };
 
 var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };
