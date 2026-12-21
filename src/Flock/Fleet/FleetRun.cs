@@ -110,6 +110,8 @@ public static class FleetRun
         try
         {
             var machines = await fleetGrain.GetMachines();
+            if (cfg.WakeOnRun)
+                await WakeOfflineAsync(machines, o.FleetFile, log, ct);
             log($"fleet {cfg.OrleansClusterId}: {machines.Count(m => m.Online)} agent(s) online"
                 + (machines.Length > 0 ? ": " + string.Join(", ", machines.Where(m => m.Online).Select(Describe)) : ""));
             if (!machines.Any(m => m.Online))
@@ -267,6 +269,26 @@ public static class FleetRun
         if (outcome.Cancelled && !ct.IsCancellationRequested && notRun.Count == 0 && attempts.Count == 0)
             return new FleetRunResult(schedule, hostSummaries, ExitCodes.Failed);
         return new FleetRunResult(schedule, hostSummaries, null);
+    }
+
+    /// <summary>
+    /// <c>"wakeOnRun": true</c>: a Wake-on-LAN packet to each registered machine with a MAC that is not online. It joins
+    /// the run once it is up, like any machine that comes late.
+    /// </summary>
+    private static async Task WakeOfflineAsync(MachineView[] machines, string? fleetFile, Action<string> log, CancellationToken ct)
+    {
+        IReadOnlyList<RegisteredMachine> registry;
+        try { registry = MachineRegistry.Load(fleetFile); }
+        catch (FleetConfigException) { return; }
+        foreach (var m in registry.Where(r => r.Mac is not null && !machines.Any(v => v.Online && v.Status.Name == r.Name)))
+        {
+            try
+            {
+                await WakeOnLan.SendAsync(m.Mac!, [m.Broadcast], WakeOnLan.DefaultPort, ct);
+                log($"[{m.Name}] offline: Wake-on-LAN packet sent to {m.Mac}; it joins the run once it is up");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log($"[{m.Name}] could not send a wake packet: {ex.Message}"); }
+        }
     }
 
     /// <summary>Retries a call for up to 2 minutes: the coordinator may be moving after its silo died.</summary>

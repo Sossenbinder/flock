@@ -39,8 +39,10 @@ public sealed record AddMachineOptions(
 /// <param name="NodeKey">Its node.key is there (not empty).</param>
 /// <param name="KeyMatch">node.key belongs to node.crt (null: openssl is not there to tell).</param>
 /// <param name="FleetJson">Its fleet.json as it is now.</param>
+/// <param name="Mac">The MAC address of the interface its default route uses (for Wake-on-LAN).</param>
+/// <param name="Net4">That interface's IPv4 address with prefix length (<c>192.168.178.71/24</c>), for its broadcast address.</param>
 public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, string? Firewall, string? DotnetPath, string? FlockHash,
-    string? NodeCert, bool NodeKey = false, bool? KeyMatch = null, string? FleetJson = null)
+    string? NodeCert, bool NodeKey = false, bool? KeyMatch = null, string? FleetJson = null, string? Mac = null, string? Net4 = null)
 {
     public static MachineProbe Parse(string stdout)
     {
@@ -51,7 +53,8 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
         return new MachineProbe(Get("user") ?? "?", Get("usersystemd") == "yes",
             Get("linger") switch { "yes" => true, "no" => false, _ => null },
             Get("firewall"), Get("dotnet"), Get("flockhash"), Decode(Get("nodecert")), Get("nodekey") == "yes",
-            Get("keymatch") switch { "yes" => true, "no" => false, _ => null }, Decode(Get("fleetjson")));
+            Get("keymatch") switch { "yes" => true, "no" => false, _ => null }, Decode(Get("fleetjson")),
+            WakeOnLan.ParseMac(Get("mac")) is not null ? Get("mac")!.ToLowerInvariant() : null, Get("net4"));
         static string? Decode(string? b64) => b64 is null ? null : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64));
     }
 }
@@ -304,7 +307,11 @@ public static class AddMachine
         Step($"fleet.json: cluster {local.ClusterId}, store {set.Redis}, advertise {set.Advertise}, ports {set.SiloPort}/{set.GatewayPort}, " +
              $"{set.Slots} slot(s){(set.Transient ? ", transient" : "")}");
         // So that flock fleet update, and flock test for an agent on another build, can do this again by name.
-        try { MachineRegistry.Upsert(o.FleetFile, new RegisteredMachine(o.Name, o.Ssh, o.Sans.Count > 0 ? o.Sans : null, repoFor)); }
+        try
+        {
+            MachineRegistry.Upsert(o.FleetFile, new RegisteredMachine(o.Name, o.Ssh, o.Sans.Count > 0 ? o.Sans : null, repoFor,
+                probe.Mac, WakeOnLan.Broadcast(probe.Net4)));
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FleetConfigException)
         {
             Step($"warning: could not record it in {MachineRegistry.PathFor(o.FleetFile)}: {ex.Message}");
@@ -408,6 +415,11 @@ public static class AddMachine
             && echo keymatch=yes || echo keymatch=no
         fi
         f="$HOME/.config/flock/fleet.json"; [ -f "$f" ] && echo "fleetjson=$(base64 -w0 < "$f")"
+        i="$(ip route show default 2>/dev/null | awk '{ for (k = 1; k < NF; k++) if ($k == "dev") { print $(k + 1); exit } }')"
+        if [ -n "$i" ] && [ -r "/sys/class/net/$i/address" ]; then
+          echo "mac=$(cat "/sys/class/net/$i/address")"
+          echo "net4=$(ip -4 -o addr show dev "$i" 2>/dev/null | awk '{ print $4; exit }')"
+        fi
         exit 0
         """);
 

@@ -192,9 +192,17 @@ var trafficSecondsOption = new Option<int>("--seconds") { Description = "How lon
 var fleetTraffic = new Command("traffic", "Show what each machine's agent sends and receives over the cluster, measured over some seconds") { trafficSecondsOption };
 fleetTraffic.SetAction((parse, ct) => Flock.Fleet.FleetCommand.TrafficAsync(parse.GetValue(fleetFileOption), Math.Max(1, parse.GetValue(trafficSecondsOption)),
     Console.Out, Console.Error, ct));
+var wakeNamesArg = new Argument<string[]>("machines") { Arity = ArgumentArity.ZeroOrMore, Description = "Default: every registered machine with a MAC address" };
+var wakePortOption = new Option<int>("--port") { Description = "UDP port of the magic packet", DefaultValueFactory = _ => Flock.Fleet.WakeOnLan.DefaultPort };
+var fleetWake = new Command("wake", "Wake sleeping machines with Wake-on-LAN (MAC and network from add-machine); fleet.json \"wakeOnRun\": true does it when a run starts")
+{
+    wakeNamesArg, wakePortOption,
+};
+fleetWake.SetAction((parse, ct) => Flock.Fleet.WakeOnLan.CommandAsync(parse.GetValue(fleetFileOption), parse.GetValue(wakeNamesArg) ?? [],
+    parse.GetValue(wakePortOption), Console.Out, Console.Error, ct));
 var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
 {
-    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetDoctor, fleetTraffic,
+    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetDoctor, fleetTraffic, fleetWake,
 };
 
 var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };

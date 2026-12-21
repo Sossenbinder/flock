@@ -23,6 +23,8 @@ public sealed class FleetConfigException(string message) : Exception(message);
 /// <param name="TlsDir">Holds <c>ca.crt</c>, <c>node.crt</c>, <c>node.key</c>.</param>
 /// <param name="Advertise">The address other machines reach this one at (its silo endpoint).</param>
 /// <param name="Name">Machine name (default: the node certificate's common name).</param>
+/// <param name="WakeOnRun">For flock test: send a Wake-on-LAN packet to registered machines that are offline when a
+/// run starts (off by default; <see cref="WakeOnLan"/>).</param>
 public sealed record FleetConfig(
     string ClusterId,
     string Redis,
@@ -35,7 +37,8 @@ public sealed record FleetConfig(
     string? Dotnet = null,
     string? FlockHome = null,
     double ProbeTimeoutSeconds = 3,
-    bool Transient = false)
+    bool Transient = false,
+    bool WakeOnRun = false)
 {
     /// <summary>
     /// Not Orleans' own defaults (11111, 30000): those are what <c>UseLocalhostClustering()</c> binds, so a repository

@@ -5,7 +5,10 @@ using Orleans;
 namespace Flock.Fleet;
 
 /// <summary>A machine <c>flock fleet add-machine</c> set up from this one: what it takes to do it again.</summary>
-public sealed record RegisteredMachine(string Name, string Ssh, IReadOnlyList<string>? Sans = null, string? Repo = null);
+/// <param name="Mac">Its network interface's MAC address, for <c>flock fleet wake</c> (Wake-on-LAN).</param>
+/// <param name="Broadcast">The broadcast address of its network, where the wake packet goes.</param>
+public sealed record RegisteredMachine(string Name, string Ssh, IReadOnlyList<string>? Sans = null, string? Repo = null,
+    string? Mac = null, string? Broadcast = null);
 
 /// <summary>
 /// <c>machines.json</c> next to this machine's fleet.json: every machine add-machine set up from here. The machines'
@@ -46,7 +49,8 @@ public static class MachineRegistry
         var list = Load(fleetFile).ToList();
         var old = list.FirstOrDefault(x => x.Name == m.Name);
         list.RemoveAll(x => x.Name == m.Name);
-        list.Add(m with { Repo = m.Repo ?? old?.Repo, Sans = m.Sans is { Count: > 0 } ? m.Sans : old?.Sans });
+        list.Add(m with { Repo = m.Repo ?? old?.Repo, Sans = m.Sans is { Count: > 0 } ? m.Sans : old?.Sans, Mac = m.Mac ?? old?.Mac,
+            Broadcast = m.Broadcast ?? old?.Broadcast });
         var path = PathFor(fleetFile);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var tmp = $"{path}.{Environment.ProcessId}.tmp";
