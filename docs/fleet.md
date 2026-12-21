@@ -9,7 +9,20 @@ The upfront plan, Fable's review of it, and which review points were adopted or 
 
 ## Summary
 
-Round 10 (latest): **code and results over the cluster.** The fleet no longer uses git or SSH to move code. Each
+Round 11 (latest, overnight): **networking measured, and a new machine's downloads from its peers.** Each run now
+reports, per machine, how long it waited for the code, what NuGet downloaded and what came from a peer, and its
+cluster traffic; `flock fleet traffic` shows any interval. The baseline showed that warm and daily runs barely touch
+the network (NEXT: about 7 KB/s per agent), and that a new machine's cost is the internet: 3.9 GB of NuGet packages
+per machine for NEXT, about 3 GB of Docker images and a 120 MiB browser, against 321 MiB of code that already came from
+a peer. Now a machine copies the packages and browsers it lacks from a peer that has them: a new NEXT agent got 3.9 GB
+of packages from the other agent in 17 s and **794.7 KiB instead of 3,901 MiB from nuget.org**, its code from the other
+agent too (nothing from the laptop), and was ready 2:39 after joining instead of 3:37. The run's manifest leaves the
+laptop once per run (NEXT daily: 587.6 KiB from the laptop instead of 1.15 MiB). Wake-on-LAN (`flock fleet wake`, `"wakeOnRun": true`) is there, off by
+default. Rejected with numbers: SSH reuse and parallel pushes (no SSH since round 10), trimming Orleans calls, sharing
+build output, Docker images from peers (not measurable here). Fable reviewed rounds 10 and 11: 12 findings, all fixed.
+See "Networking" and "Review of round 11".
+
+Round 10: **code and results over the cluster.** The fleet no longer uses git or SSH to move code. Each
 machine keeps a content store behind a grain on its own silo; the laptop sends each file no machine has once, machines
 copy the rest from each other, and agents write only the changed files into their worktrees, so builds stay
 incremental. TRX files come back the same way. Gone with it: the laptop's port 7480, `git push`/`scp` at run time,
@@ -439,6 +452,31 @@ Each decision with its reason. "Verified" means checked in this session against 
     id, size and timestamp in `wt-N.state`) is not touched, and a file with no record is compared by content. That is
     also how a worktree git made migrates without a rebuild (NEXT: 4,972 files, 0 written). Files a test leaves behind
     stay until a manifest deletes that path, where `git clean -fd` removed them before.
+38. **Measure on the cluster's own counters** (round 11). Orleans meters every message (header plus body) per process;
+    an agent's content grain reports its process's totals, so the client prints each machine's cluster traffic for
+    the run, and `flock fleet traffic` shows it over any interval. Each machine also reports how long it waited for
+    the code, wrote its worktree, and what NuGet restore downloaded. Redis' own `INFO stats` covers the store.
+39. **Peers share NuGet packages and Playwright browsers, not Docker images** (round 11). The baseline put a cold
+    machine's network cost in NuGet (3.9 GB for NEXT, per machine, from nuget.org), Docker images (about 3 GB) and the
+    Playwright browser (120 MiB packed); code was 321 MiB and already came from a peer. Packages are immutable folders
+    with a completeness marker, the repository's build says which it used, and a hard link offers them at no disk
+    cost, so they share well. Docker images are per machine anyway, pulled once per image version, and could not be
+    measured here (the sandbox's agents share one Docker daemon); a peer copy would be `docker save`/`load` of
+    1.5 GB images. Left for later, as is pre-pulling a repository's images while a machine is idle.
+40. **Rejected, with the numbers** (round 11):
+    - *SSH connection reuse and parallel git pushes*: there is no SSH or git at run time since round 10.
+    - *Trimming Orleans calls* (status every 2 s, renewals every 5 s): a warm NEXT run moves about 4.5 MiB per agent
+      in 11 minutes (about 7 KB/s, 5,000 messages); Redis about 7 MB per run. Nothing a LAN or Wi-Fi notices.
+    - *One machine builds, the others fetch its bin/ output*: obj/ holds absolute paths of each machine's worktree,
+      so copied outputs are rebuilt or wrong; daily builds are already incremental (1 to 35 s), and a cold build is
+      compiler time once packages are there (115 s on the 2-CPU agent).
+    - *A delta manifest*: the manifest (587 KiB for NEXT) now leaves the laptop once per run and peers copy it.
+41. **Wake-on-LAN is off by default** (round 11). `flock fleet wake` and `"wakeOnRun": true` need the NIC's wake setting
+    (root, once, outside flock) and a machine on the same network; a wake that fails costs nothing, but sending
+    packets on every run is the owner's choice.
+42. **A blob's last use is kept in memory, not as its file's timestamp** (round 11, from the review). Shared package
+    files are hard links into the store; touching them would make MSBuild see a changed reference. A restarted agent
+    goes by the files' write times, and what worktrees and offered manifests name is always kept.
 
 ## Scenario results
 
@@ -724,6 +762,78 @@ Measured on the sandbox (round 10):
 | `join`, `kill`, `security` | 32, 32 and 16 passed; the TLS probe accepts only fleet certificates on Redis, silo and gateway ports |
 | NEXT, plain `flock test` (`.flock.json`, 11 shards), agent-1 with a worktree git had made, agent-2 with none | Snapshot 4,972 files, 321.5 MiB. agent-1: 321.7 MiB from the client in 2.4 s, then **0 files written, 4,972 unchanged** (the migration), Cloud.Tests built in 5 s. agent-2: **321.1 MiB from agent-1** in 3.8 s, 587 KiB from the client, all files written, Cloud.Tests built cold (112 s for the first project). **5,862 passed, 0 failed, 12 skipped, 516 s** (517 s wall) |
 | NEXT again, one line added to a Cloud.Tests file (uncommitted) | Each machine: 2 blobs missing, the file and the manifest (587 KiB raw, Brotli on the wire); 1.1 MiB from the client in all, 396 B between machines. Both warm environments reused; Cloud.Tests recompiled (27 and 35 s, the change is in it), the other projects 0 to 3 s. **5,862 passed (1 flaky, retried), 0 failed, 624 s.** Slower than run 1 for a reason outside the transfer: the planner, now with run 1's timings, made 7 shards instead of 11 (Cloud.Tests in 3, 249 to 307 s each), and one of them was retried whole |
+
+## Networking (round 11)
+
+Where a run's network time and bytes go, per machine, and what changed. Measured with `scenarios.sh network` (cold:
+empty content stores, worktrees and NuGet folders; warm: nothing changed; daily: one line changed) and
+`scenarios.sh peercache`, on the sandbox (one laptop, agents as containers on its loopback and Docker daemon) and on
+NEXT (agent-1 4 CPUs/2 slots, agent-2 2 CPUs/1 slot, 11 GB each). The laptop's internet reached nuget.org at roughly
+60 MB/s and Playwright's CDN at about 16 MB/s that night. Every run reports its own numbers now: per machine a
+`prepared:` line (code wait, worktree write, NuGet downloaded and copied from a peer) and its cluster traffic, then the
+client's own traffic and result bytes; `flock fleet traffic` shows any interval.
+
+**Baseline** (the start of the round, `6aff3e6`; code and results already went over the cluster, round 10):
+
+| | Sample, 3 agents | NEXT, 2 agents |
+| --- | --- | --- |
+| Cold run, wall | 34 s | 847 s |
+| Code from the laptop / between machines | 4.7 MiB in 0.1 s / 9.2 MiB | 321.7 MiB in 2.8 s / 321.1 MiB in 4.3 s (about 150 MiB each on the wire, Brotli) |
+| NuGet from nuget.org | 109 MiB per agent (328 MiB) | **3,901 MiB per agent (7.8 GB)**; first build with restore 148 and 173 s |
+| Docker images (not pulled: the sandbox shares the host's daemon) | none | about 3 GB per new machine: neo4j enterprise 1.56 GB, postgres 18.3 647 MB, postgres 16 alpine 420 MB, minio 216 MB, ryuk |
+| Playwright browser | not required | 120 MiB download, 273 MB installed, 7.5 s from the CDN |
+| Results back | 34.6 KiB | 11.3 MiB TRX (about 1.5 MiB on the wire) |
+| Cluster traffic, client | 1.5 MiB sent | 148.9 MiB sent, 2.9 MiB received |
+| Redis, in plus out | 427 KiB | 6.0 MB |
+| Warm run, wall / code / Redis | 29 s / 0 B / 425 KiB | 684 s / 0 B / 7.2 MB; per agent at most 4.5 MiB in 11 min (about 5,000 messages)¹ |
+| Daily run (one line), wall / code from the laptop | 25 s / 94 KiB | 509 s / 1.15 MiB (two 587 KiB manifests); Cloud.Tests rebuilt in 30 s |
+
+¹ The baseline's traffic figures count message headers twice and add the process's lifetime header total (review
+finding 2), so they are upper bounds; the final figures are right. Wall times of NEXT runs differ mostly by the plan
+(shards from earlier timings) and retries, not by the network.
+
+Before round 10 (git, from earlier rounds): a NEXT agent's first fetch was 241.6 MiB in about 5 s and each further
+run about 2 KiB, from the laptop's port 7480 to every machine separately; a push fleet ran one `git push` over SSH per
+machine (0.4 s for the sample) and one `scp` per TRX file.
+
+So on a warm or daily run the network is a rounding error next to the tests. The cost is a new or wiped machine:
+packages, images and browsers from the internet, several GB, while its code takes seconds.
+
+**Changes, one commit each:**
+
+| Change | Before | After |
+| --- | --- | --- |
+| Instrumentation (`6aff3e6`, `e454f96`) | numbers by hand | per-machine `prepared:` and traffic lines in every run; `flock fleet traffic` |
+| Peer bytes in the UI's transfer figures (`1be4089`) | a machine that copied from a peer showed 31 KiB | total received, with the peers' share |
+| Wake-on-LAN, off by default (`e3c4d75`) | a sleeping desktop stays out of the run | `flock fleet wake`; `"wakeOnRun": true`; `scenarios.sh wake` sees the 102-byte packet |
+| The manifest from a peer (`0c645d9`) | 587 KiB per machine per run from the laptop | once per run; the others copy it. NEXT daily: 587.6 KiB from the laptop instead of 1.15 MiB |
+| NuGet and Playwright from peers, faster peer copies (`1711f69`) | NEXT, a machine with an empty NuGet folder: 3,901 MiB from nuget.org | **6.3 MiB from nuget.org**, 3.64 GB from agent-1 in 47.6 s with one lane, 15.0 s with four; the browser from agent-1 in 7.8 to 23.2 s |
+| Review fixes (`36193a4`) | | see "Review of round 11" |
+| The warm environment's AppHost packages in the offer (`39f9f1b`) | a reused environment's packages missing from the offer | read from `env/*/bin/*.deps.json` too |
+| Every inventory before the client sends (`69f8933`, `bc8803a`) | a new machine that joined a moment before the one that had it all got 321.7 MiB from the laptop | at run start the client takes the inventory of every online agent, joined or not, and waits up to 5 s for it; the new machine copies from the other (tested; sample: 4.6 MiB from agent-1, 0 from the laptop) |
+
+**Final comparison** (same scenarios):
+
+| | Baseline (`6aff3e6`) | Final (`bc8803a`; sample cold, warm and daily on `69f8933`) |
+| --- | --- | --- |
+| Sample cold, 3 agents all new at once | 34 s; code 4.7 MiB from the laptop once; NuGet 109 MiB per agent from nuget.org | 36 s; code 4.6 MiB from the laptop once (agent-3 from it, agent-1 from agent-3, agent-2 from agent-1); NuGet 190.6 MiB per agent from nuget.org (nobody had them yet; the sample's packages grew with the UI branch) |
+| Sample, a new machine next to one that has run it | not measured | 33 s; code 4.6 MiB **from agent-1**, nothing from the laptop; NuGet **0 B** from nuget.org, 190.6 MiB from agent-1 in 0.9 s |
+| Sample warm / daily | 29 s / 25 s; daily 94.4 KiB from the laptop | 27 s / 27 s; daily **31.8 KiB** from the laptop (63.7 KiB between machines) |
+| NEXT, a new machine next to one that has run it | as cold: code 321.7 MiB, NuGet **3,901 MiB** from nuget.org, first build with restore 173 s, prepared after 3:37 | 750 s, 5,894 passed; code 321.7 MiB **from agent-1** in 3.3 s (it joined 2 s before agent-1), nothing from the laptop; NuGet **794.7 KiB** from nuget.org, 3,900.5 MiB from agent-1 in 17.0 s; first build 102 s; prepared 2:39 after joining; browser from agent-1 in 23.2 s (during the test start; the CDN took 7.5 s alone) |
+| NEXT warm | 684 s; per agent at most 4.5 MiB¹; Redis 7.2 MB; results 10.4 MiB | 471 s; per agent 0.6 to 2.3 MiB; Redis 0.9 MB; results 9.3 MiB |
+| NEXT daily (one line) | 509 s; 1.15 MiB from the laptop | 645 s; **587.6 KiB** from the laptop, the second machine copies the manifest and the file from the first |
+| Idle-ish cluster traffic during a run | | 2.5 to 3 KB/s per agent, about 8 messages/s (`flock fleet traffic`) |
+
+How the peer caches work: after an agent built a repository, it records the package folders the repository used (the
+libraries and download dependencies of every `obj/project.assets.json`, plus folders that appeared during its builds,
+which covers MSBuild SDK packages) and offers them as a manifest whose blobs are hard links into its content store, so
+the offer costs no disk. A machine about to build the same repository asks its online peers, copies the folders it
+lacks (4 parallel lanes, 20 s calls that resume) and installs each one whole: built in a temporary folder next to its
+place, then moved there; a folder that exists, complete or not, is never touched (a restore may be writing it). Restore
+then downloads only what no peer had. A required Playwright browser (`~/.cache/ms-playwright/<browser>-<build>`) comes
+the same way from any peer that has that exact folder, before Playwright's CDN; nothing else of a peer's home is ever
+offered. With a fast internet line the gain is in bytes more than in time; on a slower line, or several machines at
+once, it is in both.
 
 ## One command per machine: `flock fleet add-machine`
 
@@ -1163,6 +1273,9 @@ flock test
 ```
 
 Notes:
+- A desktop that sleeps can be woken for runs: `flock fleet wake desktop`, or `"wakeOnRun": true` in the laptop's
+  fleet.json (off by default). It needs Wake-on-LAN on in the desktop's firmware and NIC (`sudo ethtool -s <nic> wol g`,
+  once), and add-machine run once more for the desktop to record its MAC address.
 - The laptop opens no port and needs no SSH for a run: code and results travel over its own connection to the fleet,
   and the desktop copies most of a run's code from the server rather than over the laptop's link.
 - A machine without ffmpeg (root; `flock fleet doctor` prints the command) gets no Cloud.Tests shard. The agents
@@ -1189,8 +1302,15 @@ Open points, none blocking:
 - In a repository without earlier flock runs, the first `flock test` runs each project as one shard (no timings yet).
 - Machines without systemd run the agent detached; it does not survive a reboot there.
 - Agents install Playwright's browsers only; SDKs come from `add-machine --repo`, system packages from root.
-- Every run sends the manifest from the laptop to every machine (about 120 bytes per file before Brotli: 587 KiB for
-  NEXT), since an agent needs it before it knows what to wait for. A peer could serve it to the later machines.
+- Docker images still come from the registry on each machine (about 3 GB for NEXT, once per image version). A peer copy
+  (`docker save`/`load`) or pulling a repository's images while a machine is idle would help a new machine; neither
+  could be measured in the sandbox, whose agents share one Docker daemon.
+- A machine offers only the packages it knows a repository uses: what its builds' assets and deps.json files name and
+  what appeared during its builds. Packages it had installed before it recorded anything and that no file names (the
+  Aspire packs of a warm environment it has not rebuilt since: 260 MiB for NEXT in one run) come from nuget.org for the
+  next new machine, until a machine that downloaded them offers them (in the final run 794.7 KiB were left).
+- With a fast internet line a peer copy saves bytes more than time (the sandbox's line reached nuget.org at about
+  60 MB/s; Playwright's CDN beat a peer copy that ran during builds).
 - Files a test writes into a worktree outside the manifest's paths stay there across runs (`git clean -fd` removed
   them before round 10).
 - Leaving and rejoining a run after a coordinator outage longer than 3 minutes is unit-tested, not live-tested
@@ -1286,6 +1406,39 @@ The owner's steps, counted for two machines:
 | Commands | install, `fleet init`, 2 x add-machine, 2 machine root lines, the laptop's firewall line, `flock test`: 8 | install, 2 x add-machine (the first with `--store`), 2 machine root lines, `flock test`: 6 |
 | Root steps on the laptop | open 7480 to 7483 | none |
 | Chromium for Cloud.Tests | by hand, at the exact build | the agents install it; only its shared libraries need root |
+
+## Review of round 11 (Fable, on `a2d05bf..` with the working tree, code only)
+
+The diff covered rounds 10 and 11 (round 10's transfer code had no review). 12 findings, all fixed in `36193a4` or
+`1711f69`; tests where there is logic:
+
+1. Installing a shared folder deleted an existing target, so it could pull a package out from under a restore or a
+   browser out from under a running test. Now an existing target is never touched, and tool installs share the gate.
+   Tested (a half-restored package folder stays; an installed browser is not replaced).
+2. Orleans traffic counted header bytes twice and added the process's lifetime header total on every snapshot. Now
+   only the message-size histograms (header plus body) count. Tested with an upper bound.
+3. A peer copy gave up when a call finished no blob, even though the blob was progressing across budgets. It now goes
+   on while bytes move. Tested (a 5 MiB blob with a budget of one tick, twice at once).
+4. A collection could take freshly linked package blobs before their manifest was written. Blob use is tracked in
+   memory, collections and installs share one gate, and an offer is made only while all its blobs are there. Tested.
+5. A machine that got packages from a peer kept them twice (store and packages folder). Installs now hard-link. Tested
+   (link count).
+6. Asking for a blob touched the file's timestamp, and a blob can be a hard link to a package's DLL, which MSBuild
+   would then see as changed. Nothing touches files now (decision 42). Tested.
+7. A folder with a symlink was copied without it, yet looked complete. Such a folder is not offered. Tested.
+8. Two copies of one blob from one peer at once shared a temporary file and failed each other. One copy per blob at a
+   time per machine; the other waits. Tested together with 3.
+9. A blob restarted halfway through sending failed for good ("rejected twice"). The rest of it is read but not sent,
+   then it goes again from 0. Tested with a fake store that restarts once; the test fails without the fix.
+10. A machine that joined again while its first transfer was still retrying got a second transfer, and the stale one
+    could mark it gone. One transfer per machine at a time; traffic counts from each join.
+11. The end of a run waited for transfers stuck in a long copy call. It waits at most 5 s.
+12. Minor: the writer-lock map never shrank (pruned); `CopyResult.Bytes` documented as wire bytes; a one-part path in
+    a peer's manifest threw (ignored now); `flock fleet wake` threw on a hand-edited broadcast address (skipped); a
+    compressed chunk could inflate without limit (4 MiB cap, tested).
+
+Checked without findings: path validation of everything a peer or the client sends, worktree symlink handling, the
+termination of the transfer rounds, a peer dying mid-copy, TRX verification, the Wake-on-LAN packet and broadcast math.
 
 ## Review of round 8 (Fable, on `bdc439e..c9f022f`, code only)
 

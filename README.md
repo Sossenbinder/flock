@@ -177,7 +177,9 @@ is online, or with `--fleet`) connects as an Orleans client. Code and results tr
 machine keeps a content store (one file per git blob id) behind a grain on its own silo, the laptop sends each file
 no machine has yet once, and machines copy the rest from each other, so a run sends only what changed and the laptop
 opens no port and needs no SSH. Agents write only the changed files into their worktrees, so builds stay
-incremental. TRX files come back from the same stores. Agents install a required Playwright browser
+incremental. TRX files come back from the same stores. A machine that lacks a repository's NuGet packages or a
+required Playwright browser copies them from a peer that has them before it goes to the internet (in the sandbox, a new
+agent got NEXT's 3.9 GB of packages from another agent instead of nuget.org). Agents install a required Playwright browser
 themselves, without root. events.jsonl and `flock ui` work as in SSH mode. Membership and run state live in Redis; every
 connection is mutual TLS with a CA that the first `add-machine --store` (or `flock fleet init`) creates. The owner's
 setup, as one copy-paste block: docs/fleet.md, "What's left". Design, decisions and measured scenarios:
@@ -200,6 +202,8 @@ flock agent                                       # on each machine (~/.config/f
 flock fleet install-agent --start                 # or: run it as a systemd user unit (no root; samples/flock-agent.service)
 flock fleet status                                # machines, resources, warm environments, active runs
 flock fleet drain desktop [--off]                 # finish current shards, take no new ones
+flock fleet traffic [--seconds 30]                # what each machine sends and receives over the cluster
+flock fleet wake [desktop]                        # Wake-on-LAN (MAC from add-machine); "wakeOnRun": true does it per run
 flock test [--fleet] [--host a,b] [--agent-wait 120]
 ```
 
