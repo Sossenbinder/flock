@@ -91,7 +91,10 @@ function trendChart(runs, median) {
   }).join("");
   const med = median != null ? `<line class="median" x1="${padL}" x2="${W}" y1="${y(median)}" y2="${y(median)}"><title>median ${esc(fmtDur(median))}</title></line>` : "";
   const first = runs[0], last = runs[runs.length - 1];
-  const labels = `<text x="${padL}" y="${H - 5}">${esc(fmtDay(first.startedAt))}</text>${runs.length > 1 ? `<text x="${padL + (runs.length - 0.5) * slot}" y="${H - 5}" text-anchor="${runs.length >= 12 ? "end" : "middle"}">${esc(fmtDay(last.startedAt))}</text>` : ""}`;
+  // First and last date under the bars; with few runs (bars close together) one label for the range.
+  const labels = runs.length >= 8
+    ? `<text x="${padL}" y="${H - 5}">${esc(fmtDay(first.startedAt))}</text><text x="${padL + runs.length * slot}" y="${H - 5}" text-anchor="end">${esc(fmtDay(last.startedAt))}</text>`
+    : `<text x="${padL}" y="${H - 5}">${esc(runs.length > 1 ? `${fmtDay(first.startedAt)} – ${fmtDay(last.startedAt)}` : fmtDay(first.startedAt))}</text>`;
   return `<svg class="chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Wall time per run">${grid.join("")}${bars}${med}${labels}</svg>`;
 }
 

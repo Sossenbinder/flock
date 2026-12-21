@@ -1,6 +1,7 @@
 // Screenshots of flock ui for docs/ui.md and reviews: every page in both themes, at laptop and phone width.
 //   node sandbox/ui/shots.mjs <base-url> <out-dir> [path ...]     (needs the playwright package: npm i playwright)
-// Default paths: /, /fleet, /history. Prints console errors and failed requests, and exits 1 when there were any.
+// Default paths: /, /fleet, /history. Prints console errors, failed requests and pages wider than the screen, and
+// exits 1 when there were any.
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 
@@ -32,6 +33,8 @@ for (const size of sizes) {
         await page.click(process.env.FLOCK_UI_CLICK);
         await page.waitForTimeout(Number(process.env.FLOCK_UI_CLICK_WAIT ?? 6000));
       }
+      const [scroll, inner] = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+      if (scroll > inner) { problems++; console.log(`${path} (${size.name}/${theme}) is ${scroll - inner}px wider than the screen`); }
       const name = `${(path.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "run")}-${size.name}-${theme}.png`;
       await page.screenshot({ path: `${out}/${name}`, fullPage: true });
       console.log(`${out}/${name}`);
