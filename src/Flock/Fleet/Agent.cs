@@ -381,14 +381,23 @@ public sealed class AgentWorker(
             spec.BaseRunsettings, spec.EnvKey, spec.EnvKeyError);
         await using var sink = new GrainEventSink(run, logger);
         var extra = new Dictionary<string, string>(StringComparer.Ordinal) { ["FLOCK_AGENT"] = Name };
+        var prep = new PrepareTimes();
         var executor = new RemoteHostExecutor(remote, context, m => logger.LogInformation("{Message}", m), sink,
-            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, c), extra);
+            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra);
         _joined[spec.RunId] = 1;
         try
         {
+            var nuget = DirectorySize.NugetPackages();
+            var nuget0 = DirectorySize.Of(nuget);
             try
             {
                 await executor.PrepareAsync(ct);
+                sink.Append(new RunEvent
+                {
+                    Type = EventTypes.PrepareStats, Host = Name, ContentSeconds = Math.Round(prep.ContentSeconds, 2),
+                    WorktreeSeconds = Math.Round(prep.WorktreeSeconds, 2), FilesWritten = prep.FilesWritten, Bytes = prep.BytesWritten,
+                    NugetBytes = Math.Max(0, DirectorySize.Of(nuget) - nuget0),
+                });
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -458,7 +467,16 @@ public sealed class AgentWorker(
     /// them, <see cref="ContentDistribution"/>), then builds the worktree from them. Gives up after
     /// <see cref="ContentWait"/> without a byte arriving, so a slow first transfer of a big repository is not cut off.
     /// </summary>
-    private async Task<ScriptResult> PrepareWorktreeAsync(RunSpec spec, string repo, int wt, CancellationToken ct)
+    /// <summary>Where a machine's preparation spent its time before the build (for <see cref="EventTypes.PrepareStats"/>).</summary>
+    private sealed class PrepareTimes
+    {
+        public double ContentSeconds;
+        public double WorktreeSeconds;
+        public int FilesWritten;
+        public long BytesWritten;
+    }
+
+    private async Task<ScriptResult> PrepareWorktreeAsync(RunSpec spec, string repo, int wt, PrepareTimes prep, CancellationToken ct)
     {
         if (spec.ManifestId is not { } manifestId || !ContentId.IsValid(manifestId))
             return new ScriptResult(1, "", "the run names no manifest (its client is older than fleet protocol 5)");
@@ -487,6 +505,7 @@ public sealed class AgentWorker(
             await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
         }
         var received = sw.Elapsed;
+        prep.ContentSeconds = received.TotalSeconds;
         var dir = Path.Combine(options.FlockHome, repo, $"wt-{wt}");
         MaterializeResult r;
         try { r = await Worktree.MaterializeAsync(store, manifest, dir, ct); }
@@ -494,6 +513,7 @@ public sealed class AgentWorker(
         {
             return new ScriptResult(1, "", $"could not write wt-{wt}: {ex.Message}");
         }
+        (prep.WorktreeSeconds, prep.FilesWritten, prep.BytesWritten) = ((sw.Elapsed - received).TotalSeconds, r.Written, r.BytesWritten);
         logger.LogInformation("[{Name}] wt-{Wt}: {Written} file(s) written ({Bytes}), {Kept} unchanged, {Deleted} deleted; content complete after {Wait:0.0} s",
             Name, wt, r.Written, FleetRun.FormatBytes(r.BytesWritten), r.Kept, r.Deleted, received.TotalSeconds);
 

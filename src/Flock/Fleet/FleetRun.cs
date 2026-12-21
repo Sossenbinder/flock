@@ -32,6 +32,8 @@ public static class FleetRun
         using var host = await ConnectAsync(cfg, tls, log, ct);
         if (host is null)
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
+        var traffic0 = OrleansTraffic.Instance.Snapshot();
+        long resultBytes = 0;
         var grains = host.Services.GetRequiredService<IClusterClient>();
         var grain = grains.GetGrain<IRunGrain>(run.RunId);
         var fleetGrain = grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
@@ -48,6 +50,8 @@ public static class FleetRun
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
 
         var syncs = new List<Task>();
+        // Each machine's cluster traffic from when it joined (its content grain reports its process's counters).
+        var machineTraffic = new System.Collections.Concurrent.ConcurrentDictionary<string, Traffic>(StringComparer.Ordinal);
         var reports = new List<SyncReport>();
         // Transfers end with the run: a machine still waiting for content then has nothing to wait for.
         using var syncCt = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -58,6 +62,8 @@ public static class FleetRun
             {
                 try
                 {
+                    if (!machineTraffic.ContainsKey(machine))
+                        machineTraffic.TryAdd(machine, await grains.GetGrain<IContentGrain>(machine).Traffic());
                     var r = await content.SyncAsync(machine, syncCt.Token);
                     lock (reports)
                         reports.Add(r);
@@ -81,7 +87,9 @@ public static class FleetRun
                 return null;
             try
             {
-                await ContentDistribution.FetchAsync(grains.GetGrain<IContentGrain>(machine), id, Path.Combine(run.LocalRunDir, machine, name), ct);
+                var path = Path.Combine(run.LocalRunDir, machine, name);
+                await ContentDistribution.FetchAsync(grains.GetGrain<IContentGrain>(machine), id, path, ct);
+                Interlocked.Add(ref resultBytes, new FileInfo(path).Length);
                 return name;
             }
             catch (Exception ex)
@@ -227,6 +235,24 @@ public static class FleetRun
             if (reports.Count > 0)
                 log($"code transfer: {FormatBytes(reports.Sum(r => r.FromClient))} sent from here, " +
                     $"{FormatBytes(reports.Sum(r => r.FromPeers.Values.Sum()))} between machines");
+        foreach (var (machine, start) in machineTraffic.OrderBy(m => m.Key, StringComparer.Ordinal))
+        {
+            try
+            {
+                var t = await grains.GetGrain<IContentGrain>(machine).Traffic().WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None) - start;
+                log($"[{machine}] cluster traffic during the run: {FormatBytes(t.SentBytes)} sent, {FormatBytes(t.ReceivedBytes)} received " +
+                    $"({t.SentMessages + t.ReceivedMessages} messages)");
+                events.Append(new RunEvent
+                {
+                    Type = EventTypes.NetworkStats, Host = machine, SentBytes = t.SentBytes, ReceivedBytes = t.ReceivedBytes,
+                    Messages = t.SentMessages + t.ReceivedMessages,
+                });
+            }
+            catch (Exception) { /* the machine is gone; its numbers with it */ }
+        }
+        var traffic = OrleansTraffic.Instance.Snapshot() - traffic0;
+        log($"cluster traffic here: {FormatBytes(traffic.SentBytes)} sent, {FormatBytes(traffic.ReceivedBytes)} received " +
+            $"({traffic.SentMessages + traffic.ReceivedMessages} messages); results {FormatBytes(resultBytes)}");
 
         var attempts = outcome.Attempts.Select(a => ToShardAttempt(a, shards, run.LocalRunDir)).ToList();
         var statuses = outcome.Machines.Select(m => new HostRunStatus(m.Name, m.Prepared, m.Error)).ToList();
@@ -353,6 +379,9 @@ public static class FleetRun
                 }
                 else if (raw.Type == EventTypes.ToolsInstalled)
                     log($"[{raw.Host}] {raw.Reason}");
+                else if (raw.Type == EventTypes.PrepareStats)
+                    log($"[{raw.Host}] prepared: code complete after {raw.ContentSeconds:0.0} s, worktree {raw.FilesWritten} file(s) " +
+                        $"({FormatBytes(raw.Bytes ?? 0)}) in {raw.WorktreeSeconds:0.0} s, NuGet downloaded {FormatBytes(raw.NugetBytes ?? 0)}");
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
                     log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
                 else if (raw.Type is EventTypes.BuildFinished)

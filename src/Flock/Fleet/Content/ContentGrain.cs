@@ -31,6 +31,9 @@ public interface IContentGrain : IGrainWithStringKey
     /// </summary>
     [ResponseTimeout("00:02:00")]
     Task<CopyResult> CopyFrom(string peer, string[] ids, TimeSpan budget);
+
+    /// <summary>What this machine's agent process has exchanged over the cluster so far (<see cref="OrleansTraffic"/>).</summary>
+    Task<Traffic> Traffic();
 }
 
 [Reentrant]
@@ -42,6 +45,8 @@ public sealed class ContentGrain(ContentStore store, IGrainFactory grains) : Gra
     public Task<PutResult> Put(string writer, ContentChunk[] chunks) => Task.Run(() => store.Put(writer, chunks));
 
     public Task<ContentChunk[]> Read(ContentRead[] reads) => Task.Run(() => store.Read(reads));
+
+    public Task<Traffic> Traffic() => Task.FromResult(OrleansTraffic.Instance.Snapshot());
 
     public async Task<CopyResult> CopyFrom(string peer, string[] ids, TimeSpan budget)
     {

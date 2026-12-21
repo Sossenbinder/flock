@@ -2,7 +2,7 @@
 # Repeatable fleet scenarios on the sandbox (sandbox/fleet/README.md). Each writes .state/results/<scenario>.log (the
 # client's output, plus the node actions with their times) and prints a summary computed from the run's events.jsonl.
 #
-#   scenarios.sh <scenario>...   normal join peers kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
+#   scenarios.sh <scenario>...   normal join peers network kill kill-coordinator placement warm-env transfer redis-restart pause churn mismatch auto concurrent samename firstrun update push doctor tools (after bare or firstrun)
 #   scenarios.sh all
 set -euo pipefail
 
@@ -85,6 +85,44 @@ scenario_join() {
   mark "start agent-3"
   "$F" start agent-3 | tee -a "$log"
   finish_run
+}
+
+redis_bytes() { # Redis' own counters: bytes in plus out since it started
+  docker exec flock-fleet-redis redis-cli --tls --cacert /tls/ca.crt --cert /tls/node.crt --key /tls/node.key -p 6390 INFO stats 2>/dev/null \
+    | tr -d '\r' | awk -F: '/^total_net_(input|output)_bytes/ { s += $2 } END { print s + 0 }'
+}
+
+scenario_network() {
+  # Where a run's network time and bytes go, per machine: cold (empty content stores and worktrees; with
+  # NETWORK_COLD_NUGET=1 also empty NuGet folders), warm (nothing changed) and daily (one line changed).
+  # NETWORK_REPO=sample (default) or next (its .flock.json plan; start agents with FLEET_DOTNET, FLEET_AGENT_MEMORY and
+  # FLEET_PLAYWRIGHT as in docs/fleet.md); NETWORK_AGENTS (default "agent-1 agent-2 agent-3").
+  local repo="${NETWORK_REPO:-sample}" agents="${NETWORK_AGENTS:-agent-1 agent-2 agent-3}" dir args=() n phase r0 t0 file
+  case "$repo" in sample) dir=FlockSample; args=(--plan plan.json); file=Sample.Tests/AccountsTests.cs ;;
+                  next) dir=NEXTtrial; file=src/tests/Cloud.Tests/AssemblyInfo.cs ;; *) say "unknown repo $repo"; return 1 ;; esac
+  begin "network-$repo"
+  local work="$state/client/work/$repo"
+  ensure redis client
+  for n in agent-1 agent-2 agent-3; do case " $agents " in *" $n "*) ;; *) ensure_down "$n" ;; esac; done
+  for phase in cold warm daily; do
+    if [ "$phase" = cold ]; then
+      for n in $agents; do
+        running "$n" && "$F" stop "$n" >/dev/null
+        rm -rf "$state/$n/flock-home/$dir" "$state/$n/flock-home/store"
+        if [ "${NETWORK_COLD_NUGET:-0}" = 1 ]; then rm -rf "$state/$n/nuget.old"; [ -d "$state/$n/nuget" ] && mv "$state/$n/nuget" "$state/$n/nuget.old"; fi
+        "$F" start "$n" >/dev/null
+      done
+      sleep 15
+    fi
+    [ "$phase" = daily ] && echo "// network scenario $(date +%s)" >> "$work/$file"
+    r0="$(redis_bytes)"; t0=$SECONDS
+    say "$phase run"
+    FLOCK_REPO="$repo" "$F" fl test "${args[@]}" > "$log.$phase" 2>&1 || true
+    say "$phase: wall $((SECONDS - t0)) s, Redis $(( ($(redis_bytes) - r0) / 1024 )) KiB in+out"
+    grep -E "snapshot:|\] code:|git fetch|git push|prepared:|cluster traffic|code transfer|built .*Tests|environment .*(started|reused)|PASSED|FAILED" "$log.$phase" | tee -a "$log"
+  done
+  git -C "$work" checkout -q -- "$file"
+  for n in $agents; do rm -rf "$state/$n/nuget.old"; done
 }
 
 scenario_peers() {
@@ -722,7 +760,7 @@ scenario_security() {
   finish_run
 }
 
-all=(normal ssh-compare join peers kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
+all=(normal ssh-compare join peers network kill kill-coordinator placement warm-env transfer redis-restart pause churn drain mismatch security add-machine transient diagnostics bootstrap bare firstrun update auto concurrent push doctor tools samename)
 [ $# -gt 0 ] || { sed -n '2,7p' "$0"; exit 2; }
 [ "$1" = all ] && set -- "${all[@]}"
 for s in "$@"; do

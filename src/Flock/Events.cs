@@ -37,6 +37,10 @@ public static class EventTypes
     public const string MachineStatus = "machineStatus";
     /// <summary>An agent fetched the run's snapshot from the client: <c>bytes</c> is what git sent.</summary>
     public const string CodeTransferred = "codeTransferred";
+    /// <summary>A fleet machine is prepared: how long it waited for the code, wrote its worktree, and what restore downloaded.</summary>
+    public const string PrepareStats = "prepareStats";
+    /// <summary>What a fleet machine exchanged over the cluster's connections while it was in the run.</summary>
+    public const string NetworkStats = "networkStats";
     public const string RunCancelled = "runCancelled";
     /// <summary>The run grain became active on a silo (<c>host</c>): at the start, and again after its silo died.</summary>
     public const string CoordinatorActivated = "coordinatorActivated";
@@ -114,6 +118,15 @@ public sealed record RunEvent
     // machineStatus: required tools this machine was checked for (docs/plan-schema.md, requires)
     public IReadOnlyList<string>? Tools { get; init; }
     public IReadOnlyList<string>? MissingTools { get; init; }
+
+    // prepareStats / networkStats (fleet)
+    public double? ContentSeconds { get; init; }
+    public double? WorktreeSeconds { get; init; }
+    public int? FilesWritten { get; init; }
+    public long? NugetBytes { get; init; }
+    public long? SentBytes { get; init; }
+    public long? ReceivedBytes { get; init; }
+    public long? Messages { get; init; }
 }
 
 /// <summary>meta.json next to events.jsonl: what the run list needs without reading every event.</summary>

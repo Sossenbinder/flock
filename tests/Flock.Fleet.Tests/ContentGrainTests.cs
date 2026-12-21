@@ -71,3 +71,34 @@ public sealed class ContentGrainTests(FleetClusterFixture fixture)
         await Assert.ThrowsAnyAsync<Exception>(() => Grains.GetGrain<IContentGrain>("no-such-machine").Missing([unknown]));
     }
 }
+
+[Collection(nameof(FleetCluster))]
+public sealed class TrafficTests(FleetClusterFixture fixture)
+{
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Orleans_traffic_is_counted_in_bytes_and_messages()
+    {
+        var before = OrleansTraffic.Instance.Snapshot();
+        var machine = fixture.Cluster.GetActiveSilos().First().Name;
+        var data = new byte[200_000];
+        Random.Shared.NextBytes(data);
+        var id = ContentId.Of(data);
+        await fixture.Cluster.Client.GetGrain<IContentGrain>(machine).Put("traffic", [ContentChunk.Pack(id, 0, data.Length, data)]);
+        var delta = OrleansTraffic.Instance.Snapshot() - before;
+        // The test cluster's client and silos share this process: the chunk is counted going out and coming in.
+        Assert.True(delta.SentBytes >= data.Length, $"sent {delta.SentBytes}");
+        Assert.True(delta.ReceivedBytes >= data.Length, $"received {delta.ReceivedBytes}");
+        Assert.True(delta.SentMessages >= 1);
+    }
+
+    [Fact]
+    public void A_directory_size_is_the_sum_of_its_files_and_zero_when_missing()
+    {
+        using var dir = new TempDir();
+        Directory.CreateDirectory(dir.Combine("a", "b"));
+        File.WriteAllBytes(dir.Combine("a", "x"), new byte[10]);
+        File.WriteAllBytes(dir.Combine("a", "b", ".hidden"), new byte[5]);
+        Assert.Equal(15, DirectorySize.Of(dir.Path));
+        Assert.Equal(0, DirectorySize.Of(dir.Combine("none")));
+    }
+}
