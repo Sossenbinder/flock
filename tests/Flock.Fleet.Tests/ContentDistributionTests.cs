@@ -257,5 +257,15 @@ public sealed class InventoryRaceTests : IDisposable
         Assert.Equal(0, reports[1].FromClient);
         Assert.True(reports[1].FromPeers["full"] > 0);
         Assert.Empty(empty.Store.Missing([.. manifest.Ids, content.ManifestId]));
+
+        // The new machine joins first and the full one has not joined at all: the run's survey of online machines finds it.
+        var fresh = new Machine(new ContentStore(_dir.Combine("fresh")), TimeSpan.Zero, machines);
+        machines["fresh"] = fresh;
+        ((Factory)(object)factory).Grains["fresh"] = fresh;
+        var next = new ContentDistribution(factory, repo, manifest, "next");
+        next.Survey(["full", "fresh"]);
+        var r = await next.SyncAsync("fresh", CancellationToken.None);
+        Assert.Equal(0, r.FromClient);
+        Assert.Empty(fresh.Store.Missing([.. manifest.Ids, next.ManifestId]));
     }
 }

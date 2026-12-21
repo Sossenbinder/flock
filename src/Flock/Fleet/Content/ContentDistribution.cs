@@ -4,7 +4,9 @@ using System.Text;
 namespace Flock.Fleet;
 
 /// <summary>How one machine got a run's content: files and raw bytes from this client and from each peer.</summary>
-public sealed record SyncReport(string Machine, int Files, int AlreadyThere, long FromClient, IReadOnlyDictionary<string, long> FromPeers, TimeSpan Took);
+/// <param name="PeerErrors">Why copying from a peer stopped (the client then sent the rest itself).</param>
+public sealed record SyncReport(string Machine, int Files, int AlreadyThere, long FromClient, IReadOnlyDictionary<string, long> FromPeers, TimeSpan Took,
+    IReadOnlyList<string>? PeerErrors = null);
 
 /// <summary>
 /// The client's half of getting a run's snapshot onto the machines in it (docs/fleet.md, "Code and results"). For each
@@ -53,6 +55,39 @@ public sealed class ContentDistribution
 
     public string ManifestId { get; }
 
+    /// <summary>
+    /// Takes the inventory of machines that are online but may not have joined the run yet, so that a machine joining
+    /// first copies from one that has it all instead of getting it from the client. Runs in the background; each
+    /// joining machine waits up to <see cref="InventoryWait"/> for these.
+    /// </summary>
+    public void Survey(IEnumerable<string> machines)
+    {
+        foreach (var machine in machines)
+        {
+            lock (_gate)
+                if (_has.ContainsKey(machine))
+                    continue;
+            Interlocked.Increment(ref _counting);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var all = _sizes.Keys.ToList();
+                    var missing = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var batch in all.Chunk(2000))
+                        missing.UnionWith(await _grains.GetGrain<IContentGrain>(machine).Missing(batch).WaitAsync(InventoryWait));
+                    lock (_gate)
+                        _has.TryAdd(machine, all.Where(id => !missing.Contains(id)).ToHashSet(StringComparer.Ordinal));
+                }
+                catch (Exception) { /* not reachable now: it serves nothing this run */ }
+                finally
+                {
+                    Interlocked.Decrement(ref _counting);
+                }
+            });
+        }
+    }
+
     /// <summary>Sends it the manifest first (its agent waits for it), then everything else it lacks.</summary>
     public async Task<SyncReport> SyncAsync(string machine, CancellationToken ct)
     {
@@ -84,6 +119,7 @@ public sealed class ContentDistribution
         long fromClient = 0;
         var fromPeers = new Dictionary<string, long>(StringComparer.Ordinal);
         var badPeers = new HashSet<string>(StringComparer.Ordinal);
+        var peerErrors = new List<string>();
         try
         {
             // The manifest goes alone and first (with it the agent knows what to wait for), from a machine that has it
@@ -108,7 +144,10 @@ public sealed class ContentDistribution
                             fromPeers[p.Key] = fromPeers.GetValueOrDefault(p.Key) + bytes;
                         if (error is not null)
                             lock (badPeers)
+                            {
                                 badPeers.Add(p.Key);
+                                peerErrors.Add($"{p.Key}: {error}");
+                            }
                         return copied;
                     }).ToList();
                     var uploaded = UploadAsync(machine, upload, ct);
@@ -129,7 +168,7 @@ public sealed class ContentDistribution
             }
             throw;
         }
-        return new SyncReport(machine, missing.Count, all.Count - missing.Count, fromClient, fromPeers, sw.Elapsed);
+        return new SyncReport(machine, missing.Count, all.Count - missing.Count, fromClient, fromPeers, sw.Elapsed, peerErrors);
     }
 
     /// <summary>What to copy from which peer, and what to send from here (marked as on its way to this machine).</summary>

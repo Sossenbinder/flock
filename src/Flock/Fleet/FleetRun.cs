@@ -48,6 +48,9 @@ public static class FleetRun
             o.Hosts is { Count: > 0 } only ? only.ToArray() : null, ManifestId: content.ManifestId);
         if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
+        // Which online machines already have the code, before any of them joins: the first to join copies from them.
+        try { content.Survey((await fleetGrain.GetMachines()).Where(m => m.Online).Select(m => m.Status.Name)); }
+        catch (Exception) { /* the joins tell it as they come */ }
 
         var syncs = new List<Task>();
         var syncing = new Dictionary<string, Task>(StringComparer.Ordinal);
@@ -70,6 +73,8 @@ public static class FleetRun
                     lock (reports)
                         reports.Add(r);
                     log($"[{machine}] code: {DescribeSync(r)}");
+                    foreach (var e in r.PeerErrors ?? [])
+                        log($"[{machine}] copying from {e}; sent from here instead");
                     var fromPeers = r.FromPeers.Values.Sum();
                     events.Append(new RunEvent
                     {
