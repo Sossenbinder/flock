@@ -337,6 +337,12 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.Equal("abcd", view.Status.Environments[0].EnvKey);
 
         await machine.SetDrain(true);
+        // The fleet shows it at once (flock fleet status, flock ui), before the agent's next report.
+        Assert.True(Assert.Single(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines(), m => m.Status.Name == "m-status").Status.Draining);
         Assert.True(await machine.Report(status));
+        Assert.True(Assert.Single(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines(), m => m.Status.Name == "m-status").Status.Draining);
+        await machine.SetDrain(false);
+        Assert.False(await machine.Report(status));
+        Assert.False(Assert.Single(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines(), m => m.Status.Name == "m-status").Status.Draining);
     }
 }

@@ -22,11 +22,18 @@ public sealed record UiOptions(int Port = UiCommand.DefaultPort, bool Lan = fals
 
     /// <summary>The fleet view's machines (flock ui: this machine's fleet.json; default: none).</summary>
     public IFleetSource? Fleet { get; init; }
+
+    /// <summary><c>--fleet-file</c>, passed on to the runs the page starts.</summary>
+    public string? FleetFile { get; init; }
+
+    /// <summary>How often the fleet is sampled for the sparklines while a page is open.</summary>
+    public TimeSpan FleetSampleInterval { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>
-/// <c>flock ui</c>: a read-only web view of the runs in the state directory. It only reads files that
-/// <c>flock test</c> writes, so runs never depend on it.
+/// <c>flock ui</c>: a web view of the runs in the state directory and of the fleet. It reads files that
+/// <c>flock test</c> writes, so runs never depend on it. On loopback (not <c>--lan</c>) it can also start and stop
+/// runs, drain machines and run the fleet doctor (docs/ui.md).
 /// </summary>
 public static class UiCommand
 {
@@ -102,8 +109,106 @@ public static class UiServer
             app.Use(RejectForeignHosts);
 
         var fleet = o.Fleet ?? new NoFleetSource();
+        var history = new RunHistory(store);
+        var samples = new FleetSamples();
+        var actions = new UiActions(store, o.FleetFile);
+        var lastSeen = DateTimeOffset.MinValue;
+        app.Use((http, next) =>
+        {
+            if (http.Request.Path.StartsWithSegments("/api"))
+                lastSeen = DateTimeOffset.UtcNow;
+            // The page's modules change with every flock build: always ask (an unchanged one costs a small request).
+            if (http.Request.Path.StartsWithSegments("/assets"))
+                http.Response.Headers.CacheControl = "no-cache";
+            return next();
+        });
+        // The sparklines need a history: sample the fleet while a page was open in the last minutes.
+        if (o.Fleet is not null)
+            _ = SampleFleetAsync(fleet, samples, () => DateTimeOffset.UtcNow - lastSeen < TimeSpan.FromMinutes(5), o.FleetSampleInterval, stopping);
+
+        app.MapGet("/api/config", () => HttpResults.Json(new
+        {
+            actions = !o.Lan,
+            version = Flock.Fleet.FleetProtocol.FlockVersion,
+            build = Flock.Fleet.FleetProtocol.FlockBuild,
+            protocol = Flock.Fleet.FleetProtocol.Version,
+            modes = UiActions.Modes,
+            testCommand = UiActions.Modes.ToDictionary(m => m, m => UiActions.Shell(actions.TestCommand(m))),
+        }, EventJson.Options));
+
         app.MapGet("/api/fleet", async (CancellationToken ct) =>
-            HttpResults.Json(await FleetAsync(store, fleet, ct), EventJson.Options));
+            HttpResults.Json(await FleetAsync(store, fleet, history, samples, ct), EventJson.Options));
+
+        app.MapPost("/api/fleet/machines/{name}/drain", async (string name, HttpContext http, CancellationToken ct) =>
+        {
+            if (Refuse(http, o) is { } refused)
+                return refused;
+            var body = await ReadBodyAsync(http, ct);
+            var drain = body.TryGetProperty("drain", out var d) && d.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
+                ? d.GetBoolean() : true;
+            return await fleet.SetDrainAsync(name, drain, ct) is { } error
+                ? HttpResults.Json(new { error }, EventJson.Options, statusCode: StatusCodes.Status409Conflict)
+                : HttpResults.Json(new { machine = name, draining = drain }, EventJson.Options);
+        });
+
+        app.MapPost("/api/fleet/doctor", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (Refuse(http, o) is { } refused)
+                return refused;
+            var body = await ReadBodyAsync(http, ct);
+            var repo = body.TryGetProperty("repo", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.String ? r.GetString() : null;
+            try
+            {
+                var report = await fleet.DoctorAsync(repo, ct);
+                return HttpResults.Json(new
+                {
+                    report.Header, report.Store, report.Repository, report.Machines, report.Empty, report.Problems, at = DateTimeOffset.Now,
+                }, EventJson.Options);
+            }
+            catch (Flock.Fleet.FleetDoctor.DoctorException ex)
+            {
+                return HttpResults.Json(new { error = ex.Message }, EventJson.Options, statusCode: StatusCodes.Status409Conflict);
+            }
+        });
+
+        app.MapGet("/api/history", (string? repo, int? limit) =>
+        {
+            var runs = history.Runs(Math.Clamp(limit ?? 200, 1, 1000), string.IsNullOrEmpty(repo) ? null : repo);
+            return HttpResults.Json(new
+            {
+                runs,
+                slowestClasses = history.SlowestClasses(runs),
+                flakiestTests = RunHistory.FlakiestTests(runs),
+                repos = history.Repos(),
+            }, EventJson.Options);
+        });
+
+        app.MapGet("/api/launches", () => HttpResults.Json(actions.Launches(), EventJson.Options));
+
+        app.MapPost("/api/runs", async (HttpContext http, CancellationToken ct) =>
+        {
+            if (Refuse(http, o) is { } refused)
+                return refused;
+            var body = await ReadBodyAsync(http, ct);
+            string? Str(string name) => body.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+            var (launch, error) = actions.Start(Str("repo"), Str("mode"));
+            return error is not null
+                ? HttpResults.Json(new { error }, EventJson.Options, statusCode: StatusCodes.Status400BadRequest)
+                : HttpResults.Json(launch, EventJson.Options, statusCode: StatusCodes.Status202Accepted);
+        });
+
+        app.MapPost("/api/runs/{id}/stop", (string id, HttpContext http) =>
+        {
+            if (Refuse(http, o) is { } refused)
+                return refused;
+            return actions.Stop(id) is { } error
+                ? HttpResults.Json(new { error }, EventJson.Options, statusCode: StatusCodes.Status409Conflict)
+                : HttpResults.Json(new { runId = id, stopping = true }, EventJson.Options);
+        });
+
+        app.MapGet("/api/runs/{id}/failures", (string id) => RunFailures.Read(store, id) is { } failures
+            ? HttpResults.Json(failures, EventJson.Options)
+            : HttpResults.NotFound(new { error = $"no run '{id}'" }));
 
         app.MapGet("/api/runs", () =>
         {
@@ -131,6 +236,7 @@ public static class UiServer
         app.MapGet("/", () => Asset("index.html"));
         app.MapGet("/runs/{id}", (string id) => Asset("index.html"));
         app.MapGet("/fleet", () => Asset("index.html"));
+        app.MapGet("/history", () => Asset("index.html"));
         app.MapGet("/assets/{name}", (string name) => Asset(name));
 
         return app;
@@ -140,9 +246,13 @@ public static class UiServer
     /// The fleet view: machines and runs as the fleet reports them, plus, from this machine's own active runs'
     /// events, which shard runs where right now and which machine holds each run's coordinator.
     /// </summary>
-    private static async Task<object> FleetAsync(RunStore store, IFleetSource fleet, CancellationToken ct)
+    private static async Task<object> FleetAsync(RunStore store, IFleetSource fleet, RunHistory history, FleetSamples samples, CancellationToken ct)
     {
         var snapshot = await fleet.ReadAsync(ct);
+        samples.Record(snapshot);
+        // The newest code transfer to each machine, from this machine's newest runs.
+        var transfers = history.Runs(20).SelectMany(r => r.Transfers)
+            .GroupBy(t => t.Host, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.MaxBy(t => t.At), StringComparer.Ordinal);
         var running = new List<RunningShard>();
         var coordinators = new Dictionary<string, string>(StringComparer.Ordinal);
         var active = store.List().Active;
@@ -159,11 +269,13 @@ public static class UiServer
             snapshot.Cluster,
             snapshot.Store,
             snapshot.Problem,
-            Machines = snapshot.Machines.Select(m => new
+            Machines = snapshot.Machines.Concat(samples.Gone(snapshot)).Select(m => new
             {
                 Machine = m,
                 Shards = running.Where(r => r.Machine == m.Name).ToList(),
                 Coordinates = coordinators.Where(c => c.Value == m.Name).Select(c => c.Key).ToList(),
+                Samples = samples.Of(m.Name),
+                LastTransfer = transfers.GetValueOrDefault(m.Name),
             }),
             Runs = snapshot.Runs.Select(r => new
             {
@@ -174,6 +286,63 @@ public static class UiServer
                 Coordinator = coordinators.GetValueOrDefault(r.RunId),
             }),
         };
+    }
+
+    private static async Task SampleFleetAsync(IFleetSource fleet, FleetSamples samples, Func<bool> inUse, TimeSpan interval, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(interval, ct);
+                if (!inUse())
+                    continue;
+                try
+                {
+                    samples.Record(await fleet.ReadAsync(ct));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // The fleet view shows the problem; the sampler just tries again.
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// The page's actions change things, so they need more than a GET: not with <c>--lan</c>, only from the page itself
+    /// (a header a cross-site form cannot send without a CORS preflight, which this server never answers), and an
+    /// <c>Origin</c>, when the browser sends one, that is this server.
+    /// </summary>
+    private static IResult? Refuse(HttpContext http, UiOptions o)
+    {
+        if (o.Lan)
+            return HttpResults.Json(new { error = "flock ui --lan is read-only" }, EventJson.Options, statusCode: StatusCodes.Status403Forbidden);
+        if (http.Request.Headers["X-Flock-Action"] != "1")
+            return HttpResults.Json(new { error = "missing X-Flock-Action header" }, EventJson.Options, statusCode: StatusCodes.Status403Forbidden);
+        var origin = http.Request.Headers.Origin.ToString();
+        if (origin.Length > 0 && (!Uri.TryCreate(origin, UriKind.Absolute, out var u) || u.Authority != http.Request.Host.Value))
+            return HttpResults.Json(new { error = "cross-origin request" }, EventJson.Options, statusCode: StatusCodes.Status403Forbidden);
+        return null;
+    }
+
+    private static readonly System.Text.Json.JsonElement EmptyBody = System.Text.Json.JsonDocument.Parse("{}").RootElement.Clone();
+
+    /// <summary>The request's JSON object, or an empty one (no body, not JSON, not an object).</summary>
+    private static async Task<System.Text.Json.JsonElement> ReadBodyAsync(HttpContext http, CancellationToken ct)
+    {
+        try
+        {
+            using var doc = await System.Text.Json.JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object ? doc.RootElement.Clone() : EmptyBody;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return EmptyBody;
+        }
     }
 
     public static int BoundPort(WebApplication app)

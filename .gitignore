@@ -11,3 +11,4 @@ sandbox/.out/
 *.key
 *.pfx
 sandbox/fleet/.state/
+sandbox/ui/.state/

@@ -80,8 +80,10 @@ public static class FleetCommand
         {
             var s = m.Status;
             var state = StateOf(m, DateTimeOffset.UtcNow);
-            if (state == "online" && s.Transient)
-                state = "online*";
+            if (state == "online" && s.Draining)
+                state = "draining";
+            if (state is "online" or "draining" && s.Transient)
+                state += "*";
             var envs = s.Environments.Length == 0 ? "-" : string.Join(" ", s.Environments.Select(e => $"{e.Repo}/{e.EnvKey}:{(e.Ready ? "warm" : e.Alive ? "starting" : "down")}"));
             stdout.WriteLine($"{s.Name,-12} {state,-8} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version,-8} {envs}");
             if (s.Tools is { Length: > 0 } || s.MissingTools is { Length: > 0 })
@@ -182,7 +184,7 @@ public static class FleetCommand
         return "\"" + (exec ? v.Replace("$", "$$") : v) + "\"";
     }
 
-    private static IReadOnlyList<string> CurrentFlockCommand()
+    internal static IReadOnlyList<string> CurrentFlockCommand()
     {
         var process = Environment.ProcessPath ?? "flock";
         var entry = System.Reflection.Assembly.GetEntryAssembly()?.Location;

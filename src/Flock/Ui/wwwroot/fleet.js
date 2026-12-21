@@ -1,0 +1,179 @@
+// The fleet page: one card per machine from /api/fleet (polled every 3 s while open), drain buttons, and the fleet
+// doctor's findings inline.
+
+import { S } from "./state.js";
+import { $, esc, plural, fmtDur, fmtAgo, fmtBytes, fmtTime, getJson, postJson, copyBox, toast, sparkline, pct } from "./util.js";
+
+export async function loadFleet() {
+  if (S.route !== "fleet") return;
+  try {
+    S.fleet = await getJson("/api/fleet");
+  } catch (err) {
+    S.fleet = { problem: `flock ui is not answering (${err.message})`, machines: [], runs: [] };
+  }
+  if (S.route === "fleet") renderFleet();
+}
+
+export function renderFleetShell(page) {
+  page.innerHTML = `<div class="narrow-page" id="fleet"></div>`;
+  renderFleet();
+}
+
+const lastHtml = { value: "" };
+
+export function renderFleet() {
+  const root = $("fleet");
+  if (!root) return;
+  document.title = "Fleet · flock";
+  const f = S.fleet;
+  if (!f) {
+    root.innerHTML = `<div class="placeholder">Reading the fleet…</div>`;
+    lastHtml.value = "";
+    return;
+  }
+  const machines = f.machines || [];
+  const online = machines.filter((x) => x.machine.state === "online").length;
+  const draining = machines.filter((x) => x.machine.draining).length;
+  const busy = machines.reduce((n, x) => n + (x.machine.state === "offline" ? 0 : x.machine.busySlots), 0);
+  const slots = machines.reduce((n, x) => n + (x.machine.state === "offline" ? 0 : x.machine.slots), 0);
+  const doctor = S.doctor;
+  const html = `
+    <div class="page-head">
+      <h1>Fleet</h1>
+      ${f.cluster ? `<span class="mono muted">${esc(f.cluster)} · store ${esc(f.store)}</span>` : ""}
+      <div class="actions">
+        ${machines.length ? `<span class="badge ${online === machines.length ? "online" : "stale"}">${online} of ${plural(machines.length, "machine")} online</span>` : ""}
+        ${draining ? `<span class="badge draining">${draining} draining</span>` : ""}
+        ${slots ? `<span class="badge plain">${busy} of ${plural(slots, "slot")} busy</span>` : ""}
+        ${S.config.actions ? `<button class="btn" type="button" data-doctor ${doctor?.running ? "disabled" : ""}>${doctor?.running ? "Checking…" : "Run doctor"}</button>` : ""}
+      </div>
+    </div>
+    ${f.problem ? `<div class="banner">${esc(f.problem)}</div>` : ""}
+    ${renderDoctorSummary(doctor)}
+    ${machines.length ? `<div class="machines">${machines.map((x) => machineCard(x, f, doctor)).join("")}</div>` : ""}
+    <div class="section-title">Runs in the fleet <span class="count">${(f.runs || []).length || ""}</span></div>
+    ${(f.runs || []).length ? `<div class="card list">${f.runs.map(fleetRun).join("")}</div>` : `<div class="placeholder">No run in progress</div>`}`;
+  if (html === lastHtml.value) return;
+  lastHtml.value = html;
+  root.innerHTML = html;
+}
+
+function machineCard({ machine: m, shards, coordinates, samples, lastTransfer }, f, doctor) {
+  const used = m.memoryTotalMb ? 1 - m.memoryAvailableMb / m.memoryTotalMb : 0;
+  const state = m.state === "online" && m.draining ? "draining" : m.state;
+  const now = Date.now();
+  const runName = (id) => {
+    const r = (f.runs || []).find((x) => x.runId === id);
+    return r ? `${r.repoName} ${id.slice(-6)}` : id;
+  };
+  const cpu = samples.map((s) => s.cpu);
+  const mem = samples.map((s) => s.memory);
+  const pips = Array.from({ length: m.slots }, (_, i) => `<i class="${i < m.busySlots ? "busy" : ""}"></i>`).join("");
+  const running = shards.map((s) =>
+    `<span class="chip run" title="${esc(s.runId)}">${esc(s.shard)}${s.attempt > 1 ? ` · attempt ${s.attempt}` : ""} · ${esc(fmtDur((now - Date.parse(s.since)) / 1000))}</span>`);
+  const coord = coordinates.map((id) => `<span class="chip" title="${esc(id)}">coordinator · ${esc(runName(id))}</span>`);
+  const tools = [
+    ...m.tools.map((t) => `<span class="chip" title="present">${esc(t)}</span>`),
+    ...m.missingTools.map((t) => `<span class="chip missing" title="missing: shards that need it go elsewhere">${esc(t)} missing</span>`),
+  ];
+  const build = m.otherBuild
+    ? `<span class="flag" title="another flock build than this one (${esc(S.config.build)}); flock test updates it before its next fleet run, or: flock fleet update ${esc(m.name)}">out of date</span>`
+    : `<span class="faint">current</span>`;
+  const proto = m.protocol && m.protocol !== S.config.protocol ? ` <span class="flag bad">protocol ${m.protocol}, this flock speaks ${S.config.protocol}</span>` : m.protocol ? ` · protocol ${m.protocol}` : "";
+  const transfer = lastTransfer
+    ? `${lastTransfer.bytes != null ? fmtBytes(lastTransfer.bytes) : "code"}${lastTransfer.seconds != null ? ` in ${lastTransfer.seconds}s` : ""}${lastTransfer.bytes && lastTransfer.seconds ? ` (${fmtBytes(lastTransfer.bytes / Math.max(0.01, lastTransfer.seconds))}/s)` : ""} · ${fmtAgo(lastTransfer.at)}`
+    : null;
+  const machineDoctor = doctor?.machines?.find((x) => x.name === m.name);
+  const drainBtn = S.config.actions && m.state !== "offline"
+    ? `<button class="btn small ${m.draining ? "" : "danger"}" type="button" data-drain="${esc(m.name)}" data-on="${m.draining ? "false" : "true"}"
+        title="${m.draining ? "take shards again" : "finish what it runs, then take no new shards (until undrained or its agent restarts)"}">${m.draining ? "Undrain" : "Drain"}</button>` : "";
+  return `<article class="card machine ${esc(m.state)}" data-machine="${esc(m.name)}">
+      <div class="head">
+        <span class="dot ${esc(state)}"></span><h3>${esc(m.name)}</h3>
+        <span class="badge ${esc(state)}">${esc(state)}</span>
+        ${m.transient ? `<span class="badge plain" title="comes and goes: run coordinators are placed elsewhere">transient</span>` : ""}
+        ${drainBtn}
+      </div>
+      <div class="slots" title="${m.busySlots} of ${plural(m.slots, "slot")} busy">${pips}<span class="faint" style="margin-left:6px;font-size:12px">${m.busySlots}/${m.slots} slots</span></div>
+      <div class="meters">
+        <div class="meter-box"><div class="label"><span>CPU · ${m.cpus}</span><b>${pct(m.cpuLoad)}</b></div>${sparkline(cpu, { w: 150, h: 30 })}</div>
+        <div class="meter-box"><div class="label"><span>Memory</span><b>${(m.memoryAvailableMb / 1024).toFixed(1)} GB free</b></div>${sparkline(mem, { w: 150, h: 30, cls: "mem" })}</div>
+      </div>
+      <dl class="kv">
+        <dt>flock</dt><dd><span class="mono">${esc(m.version)}${m.build ? ` · ${esc(m.build)}` : ""}</span> ${build}${proto}</dd>
+        <dt>.NET</dt><dd>${esc(m.dotnet ?? "–")}${m.docker ? " · docker" : ` · <span class="flag">no docker</span>`}</dd>
+        ${tools.length ? `<dt>Tools</dt><dd class="chips">${tools.join("")}</dd>` : ""}
+        ${m.environments.length ? `<dt>Warm</dt><dd>${m.environments.map((e) => `<div>${esc(e)}</div>`).join("")}</dd>` : ""}
+        ${transfer ? `<dt>Last code</dt><dd title="${esc(lastTransfer.runId)}">${esc(transfer)}</dd>` : ""}
+        <dt>Now</dt><dd class="chips">${[...coord, ...running].join("") || (m.busySlots ? `<span class="faint">${plural(m.busySlots, "shard")} of another machine's run</span>` : `<span class="faint">idle</span>`)}</dd>
+        <dt>Seen</dt><dd class="faint">${esc(fmtAgo(m.at))}${m.gone ? " · no longer in the fleet's machine list (its agent stopped); shown from what this page saw" : ""}</dd>
+      </dl>
+      ${machineDoctor ? renderChecks(machineDoctor) : ""}
+    </article>`;
+}
+
+function renderChecks(md) {
+  const bad = md.checks.filter((c) => !c.ok);
+  const good = md.checks.filter((c) => c.ok);
+  const check = (c) => `<div class="check ${c.ok ? "ok" : "fail"}">
+      <span class="mark">${c.ok ? "✓" : "✗"}</span>
+      <span class="what"><b>${esc(c.item)}</b>: ${esc(c.detail)}${c.root ? `<span class="root">root</span>` : ""}</span>
+      ${!c.ok && c.fix ? copyBox(c.fix) : ""}
+    </div>`;
+  return `<div class="checks">
+      <div class="faint" style="font-size:12px">doctor: ${bad.length ? `<span class="flag bad">${plural(bad.length, "problem")}</span>` : `<span style="color:var(--pass)">all good</span>`}</div>
+      ${bad.map(check).join("")}
+      ${md.rootOneLiner && bad.filter((c) => c.root).length > 1 ? `<div class="check fail"><span class="mark">#</span><span class="what">all root fixes at once</span>${copyBox(md.rootOneLiner)}</div>` : ""}
+      ${good.length ? `<details><summary class="faint" style="font-size:12px;cursor:pointer">${good.length} ok</summary>${good.map(check).join("")}</details>` : ""}
+    </div>`;
+}
+
+function renderDoctorSummary(d) {
+  if (!d) return "";
+  if (d.running) return `<div class="banner" style="background:var(--run-soft);color:var(--run);border-color:var(--border)">Running flock fleet doctor: SSH to every machine in machines.json…</div>`;
+  if (d.error) return `<div class="banner error">Doctor: ${esc(d.error)}</div>`;
+  const listed = new Set((S.fleet?.machines || []).map((x) => x.machine.name));
+  const unlisted = (d.machines || []).filter((x) => !listed.has(x.name));
+  return `<section class="card" style="padding:12px 16px;margin-bottom:16px">
+      <div style="display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center">
+        <b>Doctor</b>
+        <span class="${d.problems ? "flag bad" : ""}" style="${d.problems ? "" : "color:var(--pass)"}">${d.problems ? plural(d.problems, "problem") : "all good"}</span>
+        <span class="faint">${esc(d.header)} · checked ${esc(fmtTime(d.at))}</span>
+      </div>
+      <div class="checks" style="margin-top:10px">
+        <div class="check ${d.store.ok ? "ok" : "fail"}"><span class="mark">${d.store.ok ? "✓" : "✗"}</span><span class="what"><b>store</b>: ${esc(d.store.detail)}</span>${!d.store.ok && d.store.fix ? copyBox(d.store.fix) : ""}</div>
+        ${d.repository ? `<div class="faint" style="font-size:12.5px">${esc(d.repository)}</div>` : ""}
+        ${d.empty ? `<div class="faint" style="font-size:12.5px">${esc(d.empty)}</div>` : ""}
+      </div>
+      ${unlisted.map((x) => `<div style="margin-top:10px"><b>${esc(x.name)}</b> <span class="faint">(${esc(x.ssh)}, not reporting to the fleet)</span>${renderChecks(x)}</div>`).join("")}
+    </section>`;
+}
+
+function fleetRun(r) {
+  return `<div class="li">
+      <span>${r.local ? `<a href="/runs/${encodeURIComponent(r.runId)}" data-run="${esc(r.runId)}">${esc(r.repoName)}</a>` : `<b>${esc(r.repoName)}</b>`} <span class="mono faint">${esc(r.runId)}</span></span>
+      <span class="faint">since ${esc(fmtTime(r.startedAt))}</span>
+      <span class="sub">${r.local ? "started here" : "started on another machine"}${r.coordinator ? ` · coordinator on <b>${esc(r.coordinator)}</b>` : ""}</span>
+    </div>`;
+}
+
+export async function drain(name, on) {
+  try {
+    await postJson(`/api/fleet/machines/${encodeURIComponent(name)}/drain`, { drain: on });
+    toast(on ? `${name} finishes what it runs and takes no new shards` : `${name} takes shards again`);
+  } catch (err) {
+    toast(`Could not ${on ? "drain" : "undrain"} ${name}: ${err.message}`, { error: true });
+  }
+  loadFleet();
+}
+
+export async function runDoctor() {
+  S.doctor = { running: true };
+  renderFleet();
+  try {
+    S.doctor = await postJson("/api/fleet/doctor", {});
+  } catch (err) {
+    S.doctor = { error: err.message };
+  }
+  renderFleet();
+}

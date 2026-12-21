@@ -24,7 +24,60 @@ public static class FleetDoctor
         echo "now=$(date +%s.%N)"
         """;
 
+    /// <summary>One machine's findings; <paramref name="RootOneLiner"/> runs all of its root fixes in one <c>ssh -t</c>.</summary>
+    public sealed record MachineReport(string Name, string Ssh, IReadOnlyList<Check> Checks, string? RootOneLiner);
+
+    /// <summary>Everything <c>flock fleet doctor</c> found (also what <c>flock ui</c> shows).</summary>
+    /// <param name="Repository">What the repository the checks used needs, or why there was none.</param>
+    /// <param name="Empty">Set when machines.json lists no machine: what to do instead.</param>
+    public sealed record Report(string Header, Check Store, string Repository, IReadOnlyList<MachineReport> Machines, string? Empty)
+    {
+        public int Problems => (Store.Ok ? 0 : 1) + Machines.Sum(m => m.Checks.Count(c => !c.Ok));
+    }
+
+    /// <summary>A fleet.json, certificate or machine name problem: a usage error, before anything is checked.</summary>
+    public sealed class DoctorException(string message) : Exception(message);
+
     public static async Task<int> RunAsync(string? fleetFile, IReadOnlyList<string> names, TextWriter stdout, TextWriter log, CancellationToken ct)
+    {
+        Report report;
+        try
+        {
+            report = await CheckAsync(fleetFile, names, Environment.CurrentDirectory, ct);
+        }
+        catch (DoctorException ex)
+        {
+            log.WriteLine($"flock: {ex.Message}");
+            return ExitCodes.Usage;
+        }
+
+        stdout.WriteLine(report.Header);
+        Print(stdout, [report.Store]);
+        if (report.Empty is { } empty)
+        {
+            stdout.WriteLine(empty);
+            return report.Store.Ok ? ExitCodes.Passed : ExitCodes.Failed;
+        }
+        stdout.WriteLine(report.Repository);
+        foreach (var m in report.Machines)
+        {
+            stdout.WriteLine();
+            stdout.WriteLine(m.Name);
+            Print(stdout, m.Checks);
+            if (m.RootOneLiner is { } line && m.Checks.Count(c => !c.Ok && c.Root && c.Fix is not null) > 1)
+                stdout.WriteLine($"  all root fixes on {m.Name} at once: {line}");
+        }
+        var problems = report.Problems;
+        stdout.WriteLine();
+        stdout.WriteLine(problems == 0 ? "all good" : $"{Scheduler.Plural(problems, "problem")}; the fixes are above");
+        return problems == 0 ? ExitCodes.Passed : ExitCodes.Failed;
+    }
+
+    /// <summary>
+    /// Checks the store and the machines of machines.json (all, or <paramref name="names"/>), read-only. .NET and tools
+    /// are checked for the repository at <paramref name="repoDir"/> when it is one, else for flock itself.
+    /// </summary>
+    public static async Task<Report> CheckAsync(string? fleetFile, IReadOnlyList<string> names, string? repoDir, CancellationToken ct)
     {
         FleetConfig cfg;
         FleetTls tls;
@@ -37,71 +90,56 @@ public static class FleetDoctor
         }
         catch (Exception ex) when (ex is FleetConfigException or FleetCertException)
         {
-            log.WriteLine($"flock: {ex.Message}");
-            return ExitCodes.Usage;
+            throw new DoctorException(ex.Message);
         }
         using var _ = tls;
         var unknown = names.Where(n => registry.All(m => m.Name != n)).ToList();
         if (unknown.Count > 0)
-        {
-            log.WriteLine($"flock: not in {MachineRegistry.PathFor(fleetFile)}: {string.Join(", ", unknown)}");
-            return ExitCodes.Usage;
-        }
+            throw new DoctorException($"not in {MachineRegistry.PathFor(fleetFile)}: {string.Join(", ", unknown)}");
         var todo = names.Count == 0 ? registry : registry.Where(m => names.Contains(m.Name)).ToList();
 
-        var problems = 0;
         // The store first: without it nothing else works.
         var report = await FleetDiagnostics.ReadAsync(cfg, tls, ct);
         var store = report.StoreProblem is { } sp
             ? new Check("store", false, $"{sp}: {cfg.Redis}", "flock fleet init --store-ssh <user@server> (starts Redis there again)")
             : new Check("store", true, $"answers at {cfg.Redis}");
-        stdout.WriteLine($"fleet {cfg.ClusterId} (this flock: {FleetProtocol.FlockVersion}, build {FleetProtocol.FlockBuild}, protocol {FleetProtocol.Version})");
-        Print(stdout, [store]);
-        problems += store.Ok ? 0 : 1;
+        var header = $"fleet {cfg.ClusterId} (this flock: {FleetProtocol.FlockVersion}, build {FleetProtocol.FlockBuild}, protocol {FleetProtocol.Version})";
         if (todo.Count == 0)
-        {
-            stdout.WriteLine($"no machines in {MachineRegistry.PathFor(fleetFile)}; flock fleet add-machine records each machine it sets up");
-            return store.Ok ? ExitCodes.Passed : ExitCodes.Failed;
-        }
+            return new Report(header, store, "", [],
+                $"no machines in {MachineRegistry.PathFor(fleetFile)}; flock fleet add-machine records each machine it sets up");
 
         MachineView[] views = [];
         if (report.StoreProblem is null && await FleetUpdate.OnlineAsync(cfg, tls, fleetFile, _ => { }, ct) is { } online)
             views = online.Machines;
 
-        // What the repository here needs, when this runs inside one.
+        // What the repository needs, when the checks run inside one.
         SetupRequirements? req = null;
         IReadOnlyList<string> requires = [];
         string? repoRoot = null;
+        string repository;
         try
         {
-            repoRoot = await Git.TopLevelAsync(Environment.CurrentDirectory, ct);
+            repoRoot = await Git.TopLevelAsync(repoDir ?? Environment.CurrentDirectory, ct);
             var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
             var plan = (await AutoPlan.CreateAsync(repoRoot, head, _ => { }, ct)).Plan;
             req = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
             requires = plan.Shards.SelectMany(s => s.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
-            stdout.WriteLine($"repository {Path.GetFileName(repoRoot)}: needs {req.DescribeSdk()}" +
-                             (requires.Count > 0 ? $"; tools {string.Join(", ", requires)}" : ""));
+            repository = $"repository {Path.GetFileName(repoRoot)}: needs {req.DescribeSdk()}" +
+                         (requires.Count > 0 ? $"; tools {string.Join(", ", requires)}" : "");
         }
         catch (Exception ex) when (ex is GitException or PlanException)
         {
-            stdout.WriteLine("not inside a repository with test projects: .NET and tools are checked for flock itself only");
+            repository = "not inside a repository with test projects: .NET and tools are checked for flock itself only";
         }
 
         var results = await Task.WhenAll(todo.Select(m => CheckMachineAsync(m, cfg, views, report.Members, req ?? AddMachine.FlockRequirements,
             requires, repoRoot, ct)));
-        foreach (var (m, checks) in todo.Zip(results))
+        var machines = todo.Zip(results).Select(x =>
         {
-            stdout.WriteLine();
-            stdout.WriteLine(m.Name);
-            Print(stdout, checks);
-            problems += checks.Count(c => !c.Ok);
-            var root = checks.Where(c => !c.Ok && c.Root && c.Fix is not null).Select(c => new RootStep(c.Item, c.Fix!)).ToList();
-            if (AddMachine.RootOneLiner(m.Ssh, root) is { } line && root.Count > 1)
-                stdout.WriteLine($"  all root fixes on {m.Name} at once: {line}");
-        }
-        stdout.WriteLine();
-        stdout.WriteLine(problems == 0 ? "all good" : $"{Scheduler.Plural(problems, "problem")}; the fixes are above");
-        return problems == 0 ? ExitCodes.Passed : ExitCodes.Failed;
+            var root = x.Second.Where(c => !c.Ok && c.Root && c.Fix is not null).Select(c => new RootStep(c.Item, c.Fix!)).ToList();
+            return new MachineReport(x.First.Name, x.First.Ssh, x.Second, AddMachine.RootOneLiner(x.First.Ssh, root));
+        }).ToList();
+        return new Report(header, store, repository, machines, null);
     }
 
     private static void Print(TextWriter stdout, IEnumerable<Check> checks)

@@ -22,7 +22,11 @@ public sealed record FleetMachineRow(
     IReadOnlyList<string> Environments,
     IReadOnlyList<string> Runs,
     DateTimeOffset At,
-    bool OtherBuild = false);
+    bool OtherBuild = false,
+    bool Draining = false,
+    int Protocol = 0,
+    string? Build = null,
+    bool Gone = false);
 
 public sealed record FleetRunRow(string RunId, string RepoName, DateTimeOffset StartedAt);
 
@@ -36,6 +40,13 @@ public sealed record FleetSnapshot(string? Cluster, string? Store, string? Probl
 public interface IFleetSource : IAsyncDisposable
 {
     Task<FleetSnapshot> ReadAsync(CancellationToken ct);
+
+    /// <summary><c>flock fleet drain</c> (<paramref name="drain"/> false: <c>--off</c>). Null when done, else why not.</summary>
+    Task<string?> SetDrainAsync(string machine, bool drain, CancellationToken ct) => Task.FromResult<string?>("no fleet");
+
+    /// <summary><c>flock fleet doctor</c>, with .NET and tools checked for <paramref name="repoDir"/>.</summary>
+    Task<Flock.Fleet.FleetDoctor.Report> DoctorAsync(string? repoDir, CancellationToken ct) =>
+        throw new Flock.Fleet.FleetDoctor.DoctorException("no fleet configured for this view");
 }
 
 /// <summary>
@@ -102,8 +113,32 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 m.Status.CpuLoad, m.Status.MemoryTotalMb, m.Status.MemoryAvailableMb, m.Status.Docker, m.Status.Dotnet, m.Status.Version,
                 m.Status.Tools ?? [], m.Status.MissingTools ?? [],
                 m.Status.Environments.Select(e => $"{e.Repo}/{e.EnvKey}: {(e.Ready ? "warm" : e.Alive ? "starting" : "down")}").ToList(),
-                m.Status.Runs, m.Status.At, m.Status.Build is { } b && b != FleetProtocol.FlockBuild)).ToList(),
+                m.Status.Runs, m.Status.At, m.Status.Build is { } b && b != FleetProtocol.FlockBuild, m.Status.Draining,
+                m.Status.Protocol, m.Status.Build)).ToList(),
             runs.Select(r => new FleetRunRow(r.RunId, r.RepoName, r.StartedAt)).ToList());
+
+    public async Task<string?> SetDrainAsync(string machine, bool drain, CancellationToken ct)
+    {
+        var snapshot = await ReadAsync(ct);
+        if (snapshot.Problem is { } problem)
+            return problem;
+        if (snapshot.Machines.All(m => m.Name != machine))
+            return $"no machine '{machine}' in the fleet";
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (_client is not { } c)
+                return _lastProblem ?? "not connected";
+            await c.Grains.GetGrain<IMachineGrain>(machine).SetDrain(drain).WaitAsync(TimeSpan.FromSeconds(10), ct);
+            return null;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public Task<FleetDoctor.Report> DoctorAsync(string? repoDir, CancellationToken ct) => FleetDoctor.CheckAsync(fleetFile, [], repoDir, ct);
 
     public async ValueTask DisposeAsync()
     {
@@ -113,6 +148,54 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
             await c.DisposeAsync();
         _client = null;
         _lifetime.Dispose();
+    }
+}
+
+/// <summary>CPU and memory of each machine over the last minutes, for the fleet view's sparklines.</summary>
+public sealed class FleetSamples(int keep = 120)
+{
+    public sealed record Sample(DateTimeOffset At, double Cpu, double Memory, int Busy);
+
+    private readonly Dictionary<string, List<Sample>> _byMachine = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FleetMachineRow> _last = new(StringComparer.Ordinal);
+    private readonly Lock _gate = new();
+
+    /// <summary>
+    /// Machines this view saw before that the fleet no longer lists, as offline rows. The fleet keeps its machine list
+    /// in memory, so a machine that stops can drop out of it (when the fleet grain moves to another silo).
+    /// </summary>
+    public IReadOnlyList<FleetMachineRow> Gone(FleetSnapshot snapshot)
+    {
+        if (snapshot.Problem is not null)
+            return [];
+        lock (_gate)
+            return _last.Values.Where(r => snapshot.Machines.All(m => m.Name != r.Name))
+                .Select(r => r with { State = "offline", BusySlots = 0, CpuLoad = 0, Runs = [], Gone = true })
+                .OrderBy(r => r.Name, StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>Adds each machine's last report once (a report seen again adds nothing).</summary>
+    public void Record(FleetSnapshot snapshot)
+    {
+        lock (_gate)
+            foreach (var m in snapshot.Machines)
+            {
+                _last[m.Name] = m;
+                if (!_byMachine.TryGetValue(m.Name, out var list))
+                    _byMachine[m.Name] = list = [];
+                if (list.Count > 0 && list[^1].At >= m.At)
+                    continue;
+                var memory = m.MemoryTotalMb > 0 ? 1 - (double)m.MemoryAvailableMb / m.MemoryTotalMb : 0;
+                list.Add(new Sample(m.At, Math.Round(m.CpuLoad, 3), Math.Round(memory, 3), m.BusySlots));
+                if (list.Count > keep)
+                    list.RemoveRange(0, list.Count - keep);
+            }
+    }
+
+    public IReadOnlyList<Sample> Of(string machine)
+    {
+        lock (_gate)
+            return _byMachine.TryGetValue(machine, out var list) ? [.. list] : [];
     }
 }
 

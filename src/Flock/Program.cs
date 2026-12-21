@@ -67,10 +67,10 @@ test.SetAction((parse, ct) =>
 
 var portOption = new Option<int>("--port") { Description = "Port to listen on", DefaultValueFactory = _ => UiCommand.DefaultPort };
 var lanOption = new Option<bool>("--lan") { Description = "Listen on all interfaces (0.0.0.0) instead of 127.0.0.1" };
-var ui = new Command("ui", "Serve the live run view of flock test runs") { portOption, lanOption };
+var ui = new Command("ui", "Serve the web view of runs, history and the fleet; on loopback it can also start and stop runs and drain machines") { portOption, lanOption };
 ui.SetAction((parse, ct) =>
     UiCommand.RunAsync(new UiOptions(parse.GetValue(portOption), parse.GetValue(lanOption))
-        { Fleet = new OrleansFleetSource(parse.GetValue(fleetFileOption)) }, Console.Out, Console.Error, ct));
+        { Fleet = new OrleansFleetSource(parse.GetValue(fleetFileOption)), FleetFile = parse.GetValue(fleetFileOption) }, Console.Out, Console.Error, ct));
 
 List<string>? HostNames(string? value) =>
     value?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();

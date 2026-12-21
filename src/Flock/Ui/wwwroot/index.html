@@ -2,39 +2,47 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>flock</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='3' width='9' height='3' rx='1' fill='%233b82f6'/%3E%3Crect x='4' y='8' width='11' height='3' rx='1' fill='%2322a06b'/%3E%3C/svg%3E">
+  <script>
+    // Before the stylesheet applies: the theme the user picked (auto when none), so the page never flashes.
+    try { const t = localStorage.getItem("flock-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+  </script>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-  <div class="app">
-    <aside class="sidebar" id="sidebar" aria-label="Runs">
-      <div class="brand">
-        <span class="logo" aria-hidden="true"><i></i><i></i></span>
-        <span>flock</span>
-        <button class="icon-btn only-narrow" id="close-runs" aria-label="Close run list">&times;</button>
-      </div>
-      <a class="fleet-link" id="fleet-link" href="/fleet" data-fleet>Fleet</a>
-      <nav id="run-list" class="run-list"></nav>
-    </aside>
-    <main class="main">
-      <div class="topbar only-narrow">
-        <button class="btn" id="open-runs" aria-controls="sidebar">Runs</button>
-        <span class="topbar-title" id="topbar-title">flock</span>
-      </div>
-      <section id="run" class="run" aria-live="polite"></section>
-    </main>
-  </div>
+  <header class="topbar">
+    <a class="brand" href="/" data-nav="/"><span class="logo" aria-hidden="true"><i></i><i></i></span><span>flock</span></a>
+    <nav class="tabs" aria-label="Views">
+      <a href="/" data-nav="/" data-tab="runs">Runs</a>
+      <a href="/fleet" data-nav="/fleet" data-tab="fleet">Fleet</a>
+      <a href="/history" data-nav="/history" data-tab="history">History</a>
+    </nav>
+    <span class="spacer"></span>
+    <a class="live-pill" id="live-pill" href="/" data-nav="/" hidden></a>
+    <button class="btn primary" id="start-run" type="button" hidden>Start run</button>
+    <button class="icon-btn" id="theme" type="button" aria-label="Theme"></button>
+  </header>
+
+  <div class="page" id="page"></div>
+
+  <nav class="bottom-tabs" aria-label="Views">
+    <a href="/" data-nav="/" data-tab="runs"><span class="ico runs" aria-hidden="true"></span>Runs</a>
+    <a href="/fleet" data-nav="/fleet" data-tab="fleet"><span class="ico fleet" aria-hidden="true"></span>Fleet</a>
+    <a href="/history" data-nav="/history" data-tab="history"><span class="ico history" aria-hidden="true"></span>History</a>
+  </nav>
+
   <div class="scrim" id="scrim" hidden></div>
-  <aside class="drawer" id="drawer" hidden aria-label="Failed tests">
+  <aside class="drawer" id="drawer" hidden aria-label="Details" role="dialog">
     <div class="drawer-head">
       <div id="drawer-title"></div>
-      <button class="icon-btn" id="drawer-close" aria-label="Close">&times;</button>
+      <button class="icon-btn" id="drawer-close" type="button" aria-label="Close">&times;</button>
     </div>
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
-  <script src="/assets/app.js"></script>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script type="module" src="/assets/app.js"></script>
 </body>
 </html>

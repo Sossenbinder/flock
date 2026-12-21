@@ -130,17 +130,22 @@ public sealed class MachineGrain(IGrainFactory grains) : Grain, IMachineGrain
 
     public async Task<bool> Report(MachineStatus status)
     {
-        _status = status;
-        await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).ReportMachine(status);
+        _status = status with { Draining = _drain };
+        await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).ReportMachine(_status);
         return _drain;
     }
 
     public Task<MachineStatus?> GetStatus() => Task.FromResult(_status);
 
-    public Task SetDrain(bool drain)
+    public async Task SetDrain(bool drain)
     {
         _drain = drain;
-        return Task.CompletedTask;
+        // Shown at once (flock fleet status, flock ui), not only at the agent's next report.
+        if (_status is not null && _status.Draining != drain)
+        {
+            _status = _status with { Draining = drain };
+            await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).ReportMachine(_status);
+        }
     }
 }
 

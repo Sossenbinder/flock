@@ -47,6 +47,7 @@ public sealed record WarmEnvInfo(string Repo, string EnvKey, bool Alive, bool Re
 
 /// <summary>What an agent publishes about its machine every few seconds.</summary>
 /// <param name="CpuLoad">CPU in use over the last seconds, 0..1 of the machine's (or container's) CPU quota.</param>
+/// <param name="Draining">Set by the machine's grain, not the agent: <c>flock fleet drain</c> is on (no new shards).</param>
 [GenerateSerializer, Immutable]
 public sealed record MachineStatus(
     string Name,
@@ -68,7 +69,8 @@ public sealed record MachineStatus(
     string[]? MissingTools = null,
     bool Transient = false,
     string? Build = null,
-    string? FlockHome = null);
+    string? FlockHome = null,
+    bool Draining = false);
 
 /// <summary>A machine as the fleet sees it: its last status and whether its silo is still a cluster member.</summary>
 [GenerateSerializer, Immutable]
