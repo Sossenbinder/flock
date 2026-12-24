@@ -84,6 +84,13 @@ public static class FleetDiagnostics
         }
     }
 
+    /// <summary>Whether something listens at the store's address (3 s): enough to tell a network without it.</summary>
+    public static async Task<bool> StoreAnswersAsync(FleetConfig cfg, CancellationToken ct)
+    {
+        var at = cfg.Redis.LastIndexOf(':');
+        return at < 0 || !int.TryParse(cfg.Redis[(at + 1)..], out var port) || await FleetDoctor.CanConnectAsync(cfg.Redis[..at].Trim('[', ']'), port, ct);
+    }
+
     public static MemberInfo? ParseEntry(int protocol, string json)
     {
         try

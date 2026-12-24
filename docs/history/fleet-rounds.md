@@ -16,7 +16,8 @@ Docker daemon and firewall (`sandbox/machines/`) took the documented setup liter
   join yet; image sharing offered nothing on Ubuntu's own Docker 29.1, which does not say whether an image was pulled; two
   updates in parallel raced on `.flock/test-projects.json`; an agent whose `~/.flock/store` was deleted while it ran never
   received code again; a new certificate authority left the laptop's own agent on the old certificate; the browser that agents
-  install could not start for want of `libnss3.so`; setup left a core file in the home directory (.NET without ICU).
+  install could not start for want of `libnss3.so`; setup left a core file in the home directory (.NET without ICU);
+  an agent that cannot reach the store took two minutes to stop, at every shutdown of a laptop away from home (now 2 s).
 - *NEXT on those machines*, set up from nothing: 5,861 passed and 1 failed in 727 s (the browser), then, with the libraries, and the
   desktop emptied as a new machine, **5,862 passed, 0 failed in 589 s** (4 tests on the second try). The
   desktop got everything from the server: 321.7 MiB of code, 4,576.7 MiB of packages in 37 s (0 B from nuget.org), 5 Docker images

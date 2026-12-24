@@ -96,7 +96,8 @@ public static class AgentCommand
         while (!ct.IsCancellationRequested)
         {
             generation++;
-            using var host = BuildHost(cfg, tls, options, monitor, store, images, advertise);
+            // Not disposed when the process ends: without the store that waits another minute for it.
+            var host = BuildHost(cfg, tls, options, monitor, store, images, advertise);
             var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Flock.Agent");
             try
             {
@@ -114,6 +115,9 @@ public static class AgentCommand
                 logger.LogError("agent {Name}: could not join the fleet: {Error}; trying again in {Seconds} s", name,
                     FirstLine(ex), backoff.TotalSeconds);
                 try { await host.StopAsync(TimeSpan.FromSeconds(10)); } catch { /* it never started */ }
+                if (ct.IsCancellationRequested)
+                    break;
+                host.Dispose();
                 try { await Task.Delay(backoff, ct); } catch (OperationCanceledException) { break; }
                 backoff = TimeSpan.FromSeconds(Math.Min(60, backoff.TotalSeconds * 2));
                 continue;
@@ -125,13 +129,42 @@ public static class AgentCommand
                 try { await Task.Delay(Timeout.Infinite, either.Token); }
                 catch (OperationCanceledException) { }
             }
-            await host.StopAsync(CancellationToken.None);
+            var stopping = host.StopAsync(CancellationToken.None);
+            var work = host.Services.GetServices<IHostedService>().OfType<AgentWorker>().Single().ExecuteTask ?? Task.CompletedTask;
+            var stopped = await LeaveAsync(stopping, work, c => FleetDiagnostics.StoreAnswersAsync(cfg, c), TimeSpan.FromSeconds(45), ct);
+            if (!stopped)
+                logger.LogWarning("agent {Name}: the store does not answer; stopped without telling the fleet, which notices by itself", name);
             if (ct.IsCancellationRequested)
                 break;
+            host.Dispose();
             logger.LogWarning("agent {Name}: the silo stopped (declared dead or a fatal error); rejoining as a new silo in 5 s", name);
             try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { break; }
         }
         return ExitCodes.Passed;
+    }
+
+    /// <summary>
+    /// Waits for the silo to stop. Orleans tries for two minutes to tell the store, so a laptop away from its fleet would hold up
+    /// every shutdown: when the process is ending (<paramref name="ending"/>) and the store does not answer, this waits only for
+    /// the agent's own <paramref name="work"/> (its jobs killed, its worktrees released), at most <paramref name="workLimit"/>. False then.
+    /// </summary>
+    public static async Task<bool> LeaveAsync(Task stopping, Task work, Func<CancellationToken, Task<bool>> storeAnswers, TimeSpan workLimit, CancellationToken ending)
+    {
+        var silent = 0;
+        while (!stopping.IsCompleted)
+        {
+            await Task.WhenAny(stopping, Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None));
+            if (stopping.IsCompleted || !ending.IsCancellationRequested)
+                continue;
+            silent = await storeAnswers(CancellationToken.None) ? 0 : silent + 1;
+            if (silent < 2)
+                continue;
+            await Task.WhenAny(stopping, work, Task.Delay(workLimit, CancellationToken.None));
+            if (!stopping.IsCompleted)
+                return false;
+        }
+        await stopping;
+        return true;
     }
 
     private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, ContentStore store, ImageShare images,
@@ -296,6 +329,7 @@ public sealed class AgentWorker(
                     logger.LogWarning("agent {Name}: cannot reach the fleet: {Error}", Name, error);
                 lastError = error;
             }
+            catch (Exception) when (ct.IsCancellationRequested) { break; } // the runs below still have to be handed back
 
             foreach (var (id, task) in _runs)
             {

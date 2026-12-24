@@ -143,8 +143,8 @@ flock fleet remove-machine desktop   # stops its agent, deletes its certificate,
 `remove-machine` leaves the machine's caches; `rm -rf ~/.flock ~/.local/share/flock` there removes them. On the always-on machine
 the store stays too: `docker rm -f flock-redis`. The laptop's own agent: `systemctl --user disable --now flock-agent`.
 
-**The always-on machine has a new address.** Every machine has to learn it, in this order: an agent that still looks for the store at
-the old address keeps the others from joining. Each command can take two minutes, because an agent without a store stops slowly.
+**The always-on machine has a new address.** Every machine has to learn it, in this order: an agent that still looks for the
+store at the old address keeps the others from joining.
 
 ```sh
 ssh me@10.0.0.5 true                                                       # confirm its host key
