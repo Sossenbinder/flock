@@ -1,4 +1,4 @@
-// Network figures of the fleet (docs/fleet.md decisions 34 to 42), shared by the fleet cards and the run view: where a
+// Network figures of the fleet (docs/fleet-design.md decisions 34 to 42), shared by the fleet cards and the run view: where a
 // machine got its code, NuGet packages and browsers (the client or a peer), how much and how fast, and its cluster
 // traffic. All from events the run already writes and the counters flock fleet traffic reads.
 

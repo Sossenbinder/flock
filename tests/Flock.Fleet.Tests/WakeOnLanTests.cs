@@ -64,6 +64,6 @@ public sealed class WakeOnLanTests : IDisposable
         Assert.Contains("desktop: wake packet sent", stdout.ToString());
         // Named, but without a MAC: says how to get one.
         Assert.Equal(ExitCodes.Usage, await WakeOnLan.CommandAsync(fleetFile, ["server"], port, stdout, stderr, CancellationToken.None));
-        Assert.Contains("add-machine server again", stderr.ToString());
+        Assert.Contains("flock fleet update server --force", stderr.ToString());
     }
 }

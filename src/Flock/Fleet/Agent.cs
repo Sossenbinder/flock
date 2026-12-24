@@ -52,6 +52,7 @@ public static class AgentCommand
     {
         FleetConfig cfg;
         FleetTls tls;
+        System.Net.IPAddress advertise;
         try
         {
             cfg = FleetConfig.Load(cli.FleetFile);
@@ -62,6 +63,9 @@ public static class AgentCommand
                 SiloPort = cli.SiloPort ?? cfg.SiloPort,
                 GatewayPort = cli.GatewayPort ?? cfg.GatewayPort,
             };
+            if (cfg.Slots < 1)
+                throw new FleetConfigException("--slots must be at least 1");
+            advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
             tls = FleetTls.Load(cfg.TlsDir);
         }
         catch (Exception ex) when (ex is FleetConfigException or FleetCertException)
@@ -81,7 +85,6 @@ public static class AgentCommand
         {
             OrphanTimeout = AgentOptions.OrphanTimeoutFrom(Environment.GetEnvironmentVariable("FLOCK_AGENT_ORPHAN_SECONDS")),
         };
-        var advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
         var monitor = new ResourceMonitor();
         monitor.Sample();
         // One store for the agent's life: it outlives a silo that rejoins, and its "last received" with it.
@@ -192,7 +195,9 @@ public static class FleetLogging
         logging.AddFilter("Orleans.Runtime.Messaging", LogLevel.Error);
         logging.AddFilter("Orleans.Networking", LogLevel.Error);
         logging.AddFilter("Orleans.Runtime.Silo", LogLevel.Error); // the ServerGC notes
-        logging.AddFilter("Polly", LogLevel.Warning);
+        // Every retry of every call, several a second while another machine is unreachable: the agent says it once itself.
+        logging.AddFilter("Polly", LogLevel.None);
+        logging.AddFilter("Orleans.Messaging", LogLevel.None);
     }
 }
 
@@ -251,6 +256,12 @@ public sealed class AgentWorker(
         var fleet = grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
         var tick = 0;
         string? lastError = null;
+        // The drain itself lives in the machine's grain, which goes with this silo: the agent remembers it and says so in every
+        // report, so a restart (an update, a reboot) does not put a drained machine back to work.
+        var drainFile = Path.Combine(options.FlockHome, "drained");
+        _drain = File.Exists(drainFile);
+        if (_drain)
+            logger.LogInformation("agent {Name}: still drained: no new shards until flock fleet drain {Name} --off", Name, Name);
         while (!ct.IsCancellationRequested)
         {
             sample = monitor.Sample();
@@ -260,7 +271,10 @@ public sealed class AgentWorker(
             {
                 var drain = await machine.Report(Status(sample));
                 if (drain != _drain)
+                {
                     logger.LogInformation("agent {Name}: {State}", Name, drain ? "draining: no new shards" : "taking shards again");
+                    RememberDrain(drainFile, drain);
+                }
                 _drain = drain;
 
                 // A draining machine finishes what it runs and joins nothing new.
@@ -270,12 +284,15 @@ public sealed class AgentWorker(
                         continue;
                     _runs[run.RunId] = Task.Run(() => RunAsync(run, ct), CancellationToken.None);
                 }
+                if (lastError is not null)
+                    logger.LogInformation("agent {Name}: reaches the fleet again", Name);
                 lastError = null;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
+                // Orleans' messages end in the call's id: the beginning tells one failure from another.
                 var error = AgentCommand.FirstLine(ex);
-                if (error != lastError)
+                if (lastError is null || !error.AsSpan().StartsWith(lastError.AsSpan(0, Math.Min(40, lastError.Length)), StringComparison.Ordinal))
                     logger.LogWarning("agent {Name}: cannot reach the fleet: {Error}", Name, error);
                 lastError = error;
             }
@@ -300,12 +317,27 @@ public sealed class AgentWorker(
         catch { /* each run logs its own failure */ }
     }
 
+    private void RememberDrain(string file, bool drain)
+    {
+        try
+        {
+            if (drain)
+                File.WriteAllText(file, "");
+            else
+                File.Delete(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning("agent {Name}: a restart will forget that it is {State}: {Error}", Name, drain ? "draining" : "taking shards again", ex.Message);
+        }
+    }
+
     private MachineStatus Status(ResourceSample s) => new(
         Name, SiloId, FleetProtocol.FlockVersion, FleetProtocol.Version, s.Cpus, s.CpuLoad, s.MemoryTotalMb, s.MemoryAvailableMb,
         options.Slots, Volatile.Read(ref _busy), _docker, _dotnet, _envs, _joined.Keys.ToArray(), DateTimeOffset.UtcNow,
         _tools.Known.Where(t => t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
         _tools.Known.Where(t => !t.Value).Select(t => t.Key).Order(StringComparer.Ordinal).ToArray(),
-        options.Transient, FleetProtocol.FlockBuild, options.FlockHome);
+        options.Transient, FleetProtocol.FlockBuild, options.FlockHome, _drain);
 
     private async Task ProbeToolsAsync(CancellationToken ct)
     {
@@ -387,8 +419,13 @@ public sealed class AgentWorker(
         var prep = new PrepareTimes();
         // Docker images from peers, alongside the code and the build; the warm environment and the shards wait for them.
         using var imagesCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // When the run ends before they are here (cancelled, or done by the others), the copy goes on without it: this machine
+        // lets go of the worktree, and the next run finds the images. Otherwise a slow link would start over with every run.
+        using var watchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var copying = new ImageCopy();
+        var ended = WatchForEndAsync(spec.RunId, copying, watchCts.Token);
         var docker = _docker;
-        var fetching = docker ? Task.Run(() => FetchImagesAsync(plan.RepoName, imagesCts.Token), CancellationToken.None) : Task.FromResult(new List<TransferSource>());
+        var fetching = copying.UntilRunOverAsync(docker ? Task.Run(() => FetchImagesAsync(plan.RepoName, copying, ct), CancellationToken.None) : Task.FromResult(new List<TransferSource>()));
         var watching = docker ? Task.Run(() => WatchImagesAsync(plan.RepoName, imagesCts.Token), CancellationToken.None) : Task.CompletedTask;
         var executor = new RemoteHostExecutor(remote, context, m => logger.LogInformation("{Message}", m), sink,
             (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra, fetching);
@@ -398,10 +435,17 @@ public sealed class AgentWorker(
             var nuget = DirectorySize.NugetPackages();
             var nuget0 = DirectorySize.Of(nuget);
             var packagesBefore = PackageShare.Installed(nuget);
+            void OfferPackages()
+            {
+                if (executor.WorktreeIndex is { } built)
+                    _ = Task.Run(() => RecordPackages(plan.RepoName, Path.Combine(options.FlockHome, plan.RepoName, $"wt-{built}"), nuget, packagesBefore),
+                        CancellationToken.None);
+            }
             try
             {
                 await executor.PrepareAsync(ct);
                 var copiedImages = await fetching;
+                await watchCts.CancelAsync();
                 sink.Append(new RunEvent
                 {
                     Type = EventTypes.PrepareStats, Host = Name, ContentSeconds = Math.Round(prep.ContentSeconds, 2),
@@ -410,12 +454,16 @@ public sealed class AgentWorker(
                     NugetPeerBytes = prep.NugetPeerBytes, NugetPeerSeconds = Math.Round(prep.NugetPeerSeconds, 2), NugetPeer = prep.NugetPeer,
                     Images = copiedImages.Count > 0 ? copiedImages : null,
                 });
-                if (executor.WorktreeIndex is { } built)
-                    _ = Task.Run(() => RecordPackages(plan.RepoName, Path.Combine(options.FlockHome, plan.RepoName, $"wt-{built}"), nuget, packagesBefore),
-                        CancellationToken.None);
+                OfferPackages();
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                return;
+            }
+            catch (OperationCanceledException) when (copying.RunOver)
+            {
+                logger.LogInformation("run {RunId}: over before its Docker images were here; they are still being copied, for the next run", spec.RunId);
+                OfferPackages();
                 return;
             }
             catch (Exception ex)
@@ -431,7 +479,8 @@ public sealed class AgentWorker(
             {
                 // A peer's copy first (LAN), then Playwright's own installer for what no peer has.
                 var fromPeers = await FetchToolsAsync(joinedMissing, ct);
-                var toInstall = joinedMissing.Except(fromPeers.Select(f => f.Requirement), StringComparer.Ordinal).ToArray();
+                var usable = fromPeers.Select(f => f.Requirement).Where(_tools.Has).ToArray();
+                var toInstall = joinedMissing.Except(usable, StringComparer.Ordinal).ToArray();
                 ToolInstaller.Result installed;
                 try
                 {
@@ -444,7 +493,7 @@ public sealed class AgentWorker(
                     installed = new ToolInstaller.Result([], toInstall, [$"installing failed: {AgentCommand.FirstLine(ex)}"]);
                 }
                 if (fromPeers.Count > 0)
-                    installed = new ToolInstaller.Result([.. fromPeers.Select(f => f.Requirement), .. installed.Installed], installed.StillMissing,
+                    installed = new ToolInstaller.Result([.. usable, .. installed.Installed], installed.StillMissing,
                         [.. fromPeers.Select(f => $"{f.Requirement} copied from {f.Peer} ({FleetRun.FormatBytes(f.Bytes)} in {f.Seconds:0.0} s)"), .. installed.Notes]);
                 if (installed.Installed.Count > 0 || installed.Notes.Count > 0)
                     sink.Append(new RunEvent
@@ -464,6 +513,15 @@ public sealed class AgentWorker(
                     return;
                 }
             }
+            // Built, environment up, tools installed: whatever appears in the worktree from here on is the tests'.
+            if (executor.WorktreeIndex is { } ready)
+            {
+                try { Worktree.RecordBuilt(Path.Combine(options.FlockHome, plan.RepoName, $"wt-{ready}")); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning("[{Name}] what the tests leave in wt-{Wt} will not be cleaned up: {Error}", Name, ready, ex.Message);
+                }
+            }
             await sink.FlushAsync();
             if (await CallAsync(async () => { await run.Prepared(Name, SiloId); return true; }, ct) is null && !ct.IsCancellationRequested)
             {
@@ -481,7 +539,10 @@ public sealed class AgentWorker(
             // Tell the run we are out (drained, done, or gave up), so it stops counting this machine.
             await OnceAsync(async () => { await run.Leave(Name, SiloId); return true; }, TimeSpan.FromSeconds(5));
             await imagesCts.CancelAsync();
-            await Task.WhenAll(fetching, watching);
+            await watchCts.CancelAsync();
+            await Task.WhenAll(watching, ended);
+            copying.EndRun();
+            await fetching.ContinueWith(_ => { }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default); // done, or left to itself
             await executor.DisposeAsync();
             await sink.FlushAsync();
         }
@@ -490,22 +551,69 @@ public sealed class AgentWorker(
     /// <summary>A machine waits at most this long for images from peers; the tests pull what is still missing.</summary>
     public static readonly TimeSpan ImagesWait = TimeSpan.FromMinutes(5);
 
-    /// <summary>Copies the Docker images this repository uses and this machine lacks from its peers (<see cref="ImageShare"/>). Never throws.</summary>
-    private async Task<List<TransferSource>> FetchImagesAsync(string repo, CancellationToken ct)
+    /// <summary>With no run waiting for them, images may take this long: 2 GB at 10 Mbit/s.</summary>
+    public static readonly TimeSpan ImagesBackground = TimeSpan.FromMinutes(30);
+
+    /// <summary>One run's wait for images, and what happens to the copy when the run is over first.</summary>
+    public sealed class ImageCopy
     {
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(ImagesWait);
+        private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _limit = new(ImagesWait);
+
+        /// <summary>Ends the copy.</summary>
+        public CancellationToken Limit => _limit.Token;
+        public bool RunOver => _over.Task.IsCompleted;
+
+        public void EndRun()
+        {
+            if (_over.TrySetResult() && !_limit.IsCancellationRequested)
+                _limit.CancelAfter(ImagesBackground);
+        }
+
+        /// <summary>What <paramref name="copy"/> brought, or an <see cref="OperationCanceledException"/> when the run was over first.</summary>
+        public async Task<List<TransferSource>> UntilRunOverAsync(Task<List<TransferSource>> copy)
+        {
+            if (await Task.WhenAny(copy, _over.Task) != copy && !copy.IsCompleted)
+                throw new OperationCanceledException("the run is over");
+            return await copy;
+        }
+    }
+
+    /// <summary>Tells <paramref name="copying"/> once the fleet no longer lists the run. Never throws.</summary>
+    private async Task WatchForEndAsync(string runId, ImageCopy copying, CancellationToken ct)
+    {
+        try
+        {
+            // Twice in a row: the list moves with its grain when a machine dies.
+            for (var gone = 0; gone < 2;)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                try { gone = (await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetActiveRuns().WaitAsync(TimeSpan.FromSeconds(5), ct)).Any(r => r.RunId == runId) ? 0 : gone + 1; }
+                catch (Exception) when (!ct.IsCancellationRequested) { gone = 0; }
+            }
+            copying.EndRun();
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>Copies the Docker images this repository uses and this machine lacks from its peers (<see cref="ImageShare"/>). Never throws.</summary>
+    private async Task<List<TransferSource>> FetchImagesAsync(string repo, ImageCopy copying, CancellationToken ct)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, copying.Limit);
         try
         {
             var machines = await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines().WaitAsync(TimeSpan.FromSeconds(5), budget.Token);
-            return await images.FetchAsync(grains, [.. machines.Where(m => m.Online && m.Status.Docker && m.Status.Name != Name).Select(m => m.Status.Name)], repo,
+            var copied = await images.FetchAsync(grains, [.. machines.Where(m => m.Online && m.Status.Docker && m.Status.Name != Name).Select(m => m.Status.Name)], repo,
                 m => logger.LogInformation("[{Name}] {Message}", Name, m), budget.Token);
+            if (copying.Limit.IsCancellationRequested && !ct.IsCancellationRequested)
+                logger.LogWarning("[{Name}] Docker images: not all copied in time, the tests pull the rest", Name);
+            return copied;
         }
         catch (Exception ex)
         {
             if (!ct.IsCancellationRequested)
                 logger.LogWarning("[{Name}] Docker images: not copied from peers, the tests pull them: {Error}", Name,
-                    budget.IsCancellationRequested ? $"not done after {ImagesWait.TotalMinutes:0} minutes" : AgentCommand.FirstLine(ex));
+                    budget.IsCancellationRequested ? "not done in time" : AgentCommand.FirstLine(ex));
             return [];
         }
     }
@@ -708,12 +816,17 @@ public sealed class AgentWorker(
         (prep.WorktreeSeconds, prep.FilesWritten, prep.BytesWritten) = ((sw.Elapsed - received).TotalSeconds, r.Written, r.BytesWritten);
         logger.LogInformation("[{Name}] wt-{Wt}: {Written} file(s) written ({Bytes}), {Kept} unchanged, {Deleted} deleted; content complete after {Wait:0.0} s",
             Name, wt, r.Written, FleetRun.FormatBytes(r.BytesWritten), r.Kept, r.Deleted, received.TotalSeconds);
+        if (r.Leftovers > 0)
+            logger.LogInformation("[{Name}] wt-{Wt}: {Files} file(s) the last run's tests had left deleted ({Bytes})", Name, wt, r.Leftovers, FleetRun.FormatBytes(r.LeftoverBytes));
 
-        // At most hourly: drop what no worktree holds and nobody used for a day.
+        // At most hourly: drop what no worktree holds and nobody used for a day, and runs and environments nobody needs any more.
         var now = DateTimeOffset.UtcNow.UtcTicks;
         var last = Interlocked.Read(ref _lastCollectTicks);
         if (now - last > TimeSpan.FromHours(1).Ticks && Interlocked.CompareExchange(ref _lastCollectTicks, now, last) == last)
         {
+            var (runs, environments) = Housekeeping.Collect(options.FlockHome, options.ResultsDir, DateTime.UtcNow);
+            if (runs + environments > 0)
+                logger.LogInformation("[{Name}] {Runs} old run(s) and {Environments} old environment build(s) deleted", Name, runs, environments);
             await PackagesGate.WaitAsync(ct);
             try
             {
@@ -741,6 +854,7 @@ public sealed class AgentWorker(
     {
         var unreachableSince = (DateTimeOffset?)null;
         var deferredSince = (DateTimeOffset?)null;
+        var deferSaid = DateTimeOffset.MinValue;
         while (!ct.IsCancellationRequested)
         {
             try { await _slots.WaitAsync(ct); }
@@ -763,8 +877,12 @@ public sealed class AgentWorker(
                     deferredSince = null;
                 else
                 {
-                    if (deferredSince is null)
+                    // A load around the limit comes and goes every few seconds: worth a line now and then, not each time.
+                    if (deferredSince is null && DateTimeOffset.UtcNow - deferSaid > TimeSpan.FromMinutes(5))
+                    {
                         logger.LogInformation("[{Name}] slot {Slot}: leaving shards of run {RunId} to others: {Reason}", Name, slot, spec.RunId, defer);
+                        deferSaid = DateTimeOffset.UtcNow;
+                    }
                     deferredSince ??= DateTimeOffset.UtcNow;
                     // Resource-aware, but never starving: after 30 s a deferring machine takes work anyway.
                     if (DateTimeOffset.UtcNow - deferredSince < TimeSpan.FromSeconds(30))

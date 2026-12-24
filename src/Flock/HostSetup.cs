@@ -352,7 +352,6 @@ public static partial class HostSetup
     private static int? SdkMajorOfStep(InstallStep s) =>
         int.TryParse(s.Arguments[1].Split('.')[0], out var m) ? m : null;
 
-    /// <summary>Commands that need root on a reachable host, for the package manager it has.</summary>
     /// <summary>The command that installs <paramref name="packages"/> with the host's package manager.</summary>
     public static string InstallCommand(string? packageManager, params string[] packages) => packageManager switch
     {
@@ -361,9 +360,10 @@ public static partial class HostSetup
         "dnf" => $"sudo dnf install -y {string.Join(' ', packages)}",
         "zypper" => $"sudo zypper install -y {string.Join(' ', packages)}",
         "apk" => $"sudo apk add {string.Join(' ', packages)}",
-        _ => $"install {string.Join(", ", packages)} with the system's package manager",
+        _ => $"# install {string.Join(", ", packages)} (no package manager flock knows)",
     };
 
+    /// <summary>Commands that need root on a reachable host, for the package manager it has.</summary>
     public static IReadOnlyList<RootStep> RootCommandsFor(HostInventory inv)
     {
         var cmds = new List<RootStep>();
@@ -382,39 +382,42 @@ public static partial class HostSetup
             cmds.Add(new RootStep($"missing: {string.Join(", ", packages)}", Install([.. packages])));
 
         if (inv.Home?.Broken is { } broken && broken.Contains("ICU", StringComparison.OrdinalIgnoreCase))
-            cmds.Add(new RootStep(".NET needs ICU", Install(inv.PackageManager switch
-            {
-                "pacman" => "icu",
-                "apt-get" => "libicu-dev",
-                "dnf" or "zypper" => "libicu",
-                "apk" => "icu-libs",
-                _ => "icu",
-            })));
-
-        switch (inv.Docker)
-        {
-            case "missing":
-                cmds.Add(new RootStep("docker is not installed", Install(inv.PackageManager switch
-                {
-                    "apt-get" => "docker.io",
-                    "dnf" => "moby-engine",
-                    _ => "docker",
-                })));
-                cmds.Add(new RootStep("docker is not installed", "sudo systemctl enable --now docker.service"));
-                cmds.Add(new RootStep("docker is not installed", $"sudo usermod -aG docker {inv.User}   # new SSH sessions pick it up"));
-                break;
-            case "down":
-                cmds.Add(new RootStep("the docker daemon is not running", "sudo systemctl enable --now docker.service"));
-                break;
-            case "denied":
-                cmds.Add(new RootStep($"{inv.User} may not use docker", $"sudo usermod -aG docker {inv.User}   # new SSH sessions pick it up"));
-                break;
-        }
+            cmds.Add(IcuStep(inv.PackageManager));
+        cmds.AddRange(DockerSteps(inv));
         return cmds;
     }
 
+    public static RootStep IcuStep(string? packageManager) => new(".NET needs ICU", InstallCommand(packageManager, packageManager switch
+    {
+        "pacman" => "icu",
+        "apt-get" => "libicu-dev",
+        "dnf" or "zypper" => "libicu",
+        "apk" => "icu-libs",
+        _ => "icu",
+    }));
+
+    /// <summary>What Docker still needs on a host; empty when it is usable.</summary>
+    public static IReadOnlyList<RootStep> DockerSteps(HostInventory inv) => inv.Docker switch
+    {
+        "missing" =>
+        [
+            new RootStep("docker is not installed (new sessions get the group)", InstallCommand(inv.PackageManager, inv.PackageManager switch
+            {
+                "apt-get" => "docker.io",
+                "dnf" => "moby-engine",
+                _ => "docker",
+            })),
+            new RootStep("docker is not installed (new sessions get the group)", "sudo systemctl enable --now docker.service"),
+            new RootStep("docker is not installed (new sessions get the group)", $"sudo usermod -aG docker {inv.User}"),
+        ],
+        "down" => [new RootStep("the docker daemon is not running", "sudo systemctl enable --now docker.service")],
+        "denied" => [new RootStep($"{inv.User} may not use docker (new sessions get the group)", $"sudo usermod -aG docker {inv.User}")],
+        _ => [],
+    };
+
     /// <summary>What to do when SSH itself fails: commands for the host's console and for this machine.</summary>
-    public static (string Problem, IReadOnlyList<RootStep> Commands) UnreachableHelp(HostConfig host, string sshError)
+    /// <param name="fleetRerun">The fleet command to run again (null: SSH mode, whose hosts are in hosts.json).</param>
+    public static (string Problem, IReadOnlyList<RootStep> Commands) UnreachableHelp(HostConfig host, string sshError, string? fleetRerun = null)
     {
         const string here = "on this machine";
         var dest = host.Ssh!;
@@ -429,7 +432,9 @@ public static partial class HostSetup
                 [new RootStep("connect once and confirm the host key fingerprint", $"ssh {dest} true", here)]);
         if (e.Contains("could not resolve"))
             return ($"ssh {dest}: the name does not resolve",
-                [new RootStep("fix \"ssh\" in hosts.json", $"edit the \"ssh\" of {host.Name} in {Hosts.DefaultPath}", here)]);
+                [fleetRerun is not null
+                    ? new RootStep("use its LAN address", fleetRerun.Replace($"ssh {dest}", $"ssh {(at >= 0 ? dest[..(at + 1)] : "")}<its LAN address>", StringComparison.Ordinal), here)
+                    : new RootStep("fix \"ssh\" in hosts.json", $"edit the \"ssh\" of {host.Name} in {Hosts.DefaultPath}", here)]);
 
         var problem = e.Contains("refused") ? $"ssh {dest}: connection refused (sshd is not running)"
             : e.Contains("timed out") ? $"ssh {dest}: connection timed out (sshd not running, or a firewall drops port 22)"
@@ -441,7 +446,7 @@ public static partial class HostSetup
             new RootStep("open port 22 if a firewall runs: ufw", "sudo ufw allow 22/tcp", console),
             new RootStep("open port 22 if a firewall runs: firewalld", "sudo firewall-cmd --permanent --add-service=ssh && sudo firewall-cmd --reload", console),
             new RootStep("then authorize this machine's key (no root)", $"ssh-copy-id {dest}", $"{here}, after that"),
-            new RootStep("and run this setup again", $"flock hosts setup --host {host.Name}", $"{here}, after that"),
+            new RootStep("and run this again", fleetRerun ?? $"flock hosts setup --host {host.Name}", $"{here}, after that"),
         ]);
     }
 

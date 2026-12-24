@@ -1,7 +1,7 @@
 namespace Flock.Fleet;
 
 /// <summary>
-/// Wire and storage types of fleet mode (docs/fleet.md). Records with <c>[GenerateSerializer]</c> get Orleans' version
+/// Wire and storage types of fleet mode (docs/fleet-design.md). Records with <c>[GenerateSerializer]</c> get Orleans' version
 /// tolerant serializer: their primary-constructor members carry implicit field ids in declaration order, so new
 /// members may only be appended. Bump <see cref="FleetProtocol.Version"/> for anything incompatible.
 /// </summary>
@@ -48,7 +48,7 @@ public sealed record WarmEnvInfo(string Repo, string EnvKey, bool Alive, bool Re
 
 /// <summary>What an agent publishes about its machine every few seconds.</summary>
 /// <param name="CpuLoad">CPU in use over the last seconds, 0..1 of the machine's (or container's) CPU quota.</param>
-/// <param name="Draining">Set by the machine's grain, not the agent: <c>flock fleet drain</c> is on (no new shards).</param>
+/// <param name="Draining"><c>flock fleet drain</c> is on (no new shards): from the agent what it remembers, from the machine's grain what counts.</param>
 [GenerateSerializer, Immutable]
 public sealed record MachineStatus(
     string Name,

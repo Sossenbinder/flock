@@ -67,4 +67,16 @@ public sealed class FleetUpdateTests : IDisposable
         Assert.Equal(ExitCodes.Usage, code);
         Assert.Contains("desktop (known: server)", stderr.ToString());
     }
+
+    [Fact]
+    public void A_machine_on_another_protocol_counts_as_online_when_it_can_be_updated_from_here()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var old = new MemberInfo(FleetProtocol.Version - 1, "old", "a", MemberInfo.ActiveStatus, now);
+        var gone = new MemberInfo(FleetProtocol.Version, "gone", "a", MemberInfo.ActiveStatus, now - TimeSpan.FromMinutes(5));
+        HashSet<string> mine = ["old", "gone"];
+        Assert.Equal("old online on another flock protocol; updating them first", ModeSelection.Online([old, gone], mine, now));
+        Assert.Null(ModeSelection.Online([old, gone], new HashSet<string>(), now));
+        Assert.Equal("new online", ModeSelection.Online([old, gone, new MemberInfo(FleetProtocol.Version, "new", "b", MemberInfo.ActiveStatus, now)], mine, now));
+    }
 }

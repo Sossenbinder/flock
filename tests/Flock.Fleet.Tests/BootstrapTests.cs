@@ -111,7 +111,7 @@ public sealed class BootstrapTests : IDisposable
         Assert.Null(Bootstrap.LocalAddressToward("name-that-does-not-resolve.invalid"));
         var (code, _, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, StoreSsh: "u@name-that-does-not-resolve.invalid", FleetFile: _dir.Combine("fleet.json")));
         Assert.Equal(ExitCodes.Usage, code);
-        Assert.Contains("pass --advertise", stderr);
+        Assert.Contains("--advertise <this machine's LAN address>", stderr);
         Assert.False(Directory.Exists(_dir.Combine("ca")));
     }
 
@@ -195,9 +195,20 @@ public sealed class BootstrapTests : IDisposable
     [Fact]
     public void An_unreadable_firewall_still_gets_its_steps()
     {
-        var step = Assert.Single(Bootstrap.FirewallSteps("unknown", "let the fleet reach Redis", [6390], "on store"));
+        var step = Assert.Single(Bootstrap.FirewallSteps("unknown", "let the fleet reach Redis", [6390]));
         Assert.Contains("sudo ufw allow 6390/tcp", step.Command);
-        Assert.Contains("--add-port=6390/tcp", step.Command);
-        Assert.Empty(Bootstrap.FirewallSteps(null, "r", [6390], null));
+        Assert.DoesNotContain("#", step.Command);
+        Assert.Empty(Bootstrap.FirewallSteps(null, "r", [6390]));
+    }
+
+    [Fact]
+    public void A_second_plain_init_keeps_the_ca()
+    {
+        using var w = new StringWriter();
+        Assert.Equal(ExitCodes.Passed, FleetCommand.Init(_dir.Combine("ca"), "home", w, w));
+        var before = File.ReadAllBytes(_dir.Combine("ca", FleetCerts.CaCert));
+        Assert.Equal(ExitCodes.Passed, FleetCommand.Init(_dir.Combine("ca"), "home", w, w));
+        Assert.Equal(before, File.ReadAllBytes(_dir.Combine("ca", FleetCerts.CaCert)));
+        Assert.Contains("existing, kept", w.ToString());
     }
 }

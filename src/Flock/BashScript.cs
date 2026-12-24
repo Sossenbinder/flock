@@ -13,6 +13,9 @@ public sealed class BashScript
     public BashScript()
     {
         _sb.Append("set -u\n");
+        // No core files: a .NET without ICU, which a setup's checks run into, leaves one in $HOME; .NET 11's MSBuild nodes,
+        // which crash now and then, in the worktree.
+        _sb.Append("ulimit -S -c 0\n");
         _sb.Append("__flock_d() { printf '%s' \"$1\" | base64 -d; }\n");
     }
 

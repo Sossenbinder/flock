@@ -66,7 +66,13 @@ public sealed class ContentGrain(ContentStore store, ImageShare images, IGrainFa
     public Task<string?> ToolFolder(string requirement) =>
         Task.Run(() => ToolShare.Offer(store, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), requirement));
 
-    public Task<ImageOffer[]> Images(string repo) => Task.Run(() => images.OfferedAsync(repo));
+    public Task<ImageOffer[]> Images(string repo) => Task.Run(async () =>
+    {
+        // The caller waits 10 s. A Docker daemon that hangs must not collect a process per run here.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try { return await images.OfferedAsync(repo, limit.Token); }
+        catch (OperationCanceledException) { return []; }
+    });
 
     public IAsyncEnumerable<ContentChunk> Image(string repo, string image, CancellationToken ct = default) => images.SaveAsync(repo, image, ct);
 
@@ -81,6 +87,7 @@ public sealed class ContentGrain(ContentStore store, ImageShare images, IGrainFa
         var copied = new System.Collections.Concurrent.ConcurrentBag<string>(ids.Where(store.Has));
         long bytes = 0;
         string? error = null;
+        var pace = new Pace(ContentStore.MaxReadBytes);
         // Each lane copies its blobs in order (a blob's chunks must arrive in order); lanes overlap the round trips and
         // the compression on both sides.
         var lanes = ids.Where(id => !store.Has(id)).Distinct(StringComparer.Ordinal).Select((id, i) => (id, i))
@@ -97,9 +104,11 @@ public sealed class ContentGrain(ContentStore store, ImageShare images, IGrainFa
                         var batch = pending.Where(id => claimed.Contains(id) || (store.TryClaim(id) && claimed.Add(id))).Take(256).ToList();
                         if (batch.Count == 0)
                             return;
-                        // The next blobs from where each one stands; the peer answers with up to ContentStore.MaxReadBytes.
-                        var reads = batch.Select(id => new ContentRead(id, store.Partial(writer, id))).ToArray();
+                        // The next blobs from where each one stands; the peer answers with as much as the link takes at a time.
+                        var max = pace.Bytes;
+                        var reads = batch.Select((id, i) => new ContentRead(id, store.Partial(writer, id), i == 0 ? max : 0)).ToArray();
                         ContentChunk[] chunks;
+                        var asked = Stopwatch.GetTimestamp();
                         try { chunks = await source.Read(reads); }
                         catch (Exception ex)
                         {
@@ -111,6 +120,7 @@ public sealed class ContentGrain(ContentStore store, ImageShare images, IGrainFa
                             Interlocked.CompareExchange(ref error, $"{peer} does not have {lacking.Id}", null);
                             return;
                         }
+                        pace.Observe(chunks.Sum(c => (long)c.Data.Length), Stopwatch.GetElapsedTime(asked));
                         var put = store.Put(writer, chunks);
                         Interlocked.Add(ref bytes, chunks.Sum(c => (long)c.Data.Length));
                         foreach (var id in put.Completed)

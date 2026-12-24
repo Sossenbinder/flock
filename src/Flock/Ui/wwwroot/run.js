@@ -53,7 +53,7 @@ export function apply(m, e) {
     case "codeTransferred":
       host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds, peerBytes: e.peerBytes, sources: e.sources };
       break;
-    // Fleet networking (docs/fleet.md decisions 34 to 42): NuGet from a peer, cluster traffic of the run.
+    // Fleet networking (docs/fleet-design.md decisions 34 to 42): NuGet from a peer, cluster traffic of the run.
     case "prepareStats":
       host(m, e.host).nuget = {
         downloaded: e.nugetBytes, peerBytes: e.nugetPeerBytes, peer: e.nugetPeer, peerSeconds: e.nugetPeerSeconds,

@@ -31,13 +31,40 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void Root_steps_are_printed_for_linger_and_the_firewall_and_nothing_else()
     {
-        var o = new MachineSettings("192.168.178.71", "r:6390", 1, 11111, 30000, false);
-        var steps = AddMachine.RootStepsFor(new MachineProbe("stefan", true, false, "firewalld", null, null, null), o);
+        static IReadOnlyList<RootStep> For(MachineProbe p, bool firewall = true) => AddMachine.RootStepsFor(p, 11111, 30000, firewall);
+        var steps = For(new MachineProbe("stefan", true, false, "firewalld", null, null, null));
         Assert.Contains(steps, s => s.Command == "sudo loginctl enable-linger stefan");
         Assert.Contains(steps, s => s.Command.Contains("--add-port=11111/tcp --add-port=30000/tcp"));
-        Assert.Empty(AddMachine.RootStepsFor(new MachineProbe("stefan", true, true, null, null, null, null), o));
-        Assert.Contains(AddMachine.RootStepsFor(new MachineProbe("u", true, true, "ufw", null, null, null), o),
+        Assert.Empty(For(new MachineProbe("stefan", true, true, null, null, null, null)));
+        Assert.Empty(For(new MachineProbe("stefan", true, true, "ufw", null, null, null), firewall: false)); // its ports answered
+        Assert.Contains(For(new MachineProbe("u", true, true, "ufw", null, null, null)),
             s => s.Command == "sudo ufw allow 11111,30000/tcp");
+    }
+
+    [Fact]
+    public void A_machine_without_ICU_or_whose_user_manager_lacks_the_docker_group_gets_the_step_for_it()
+    {
+        var p = MachineProbe.Parse("user=dev\nuid=1000\nusersystemd=yes\nlinger=yes\npm=apt-get\nicu=no\nstalegroups=yes\n");
+        Assert.Equal(["sudo apt-get update && sudo apt-get install -y libicu-dev", "sudo systemctl restart user@1000.service"],
+            AddMachine.RootStepsFor(p, 1, 2, firewall: true).Select(s => s.Command));
+        // Restarting the user manager would end a desktop session: advice, never part of the one line to paste.
+        var desktop = AddMachine.StaleGroupsStep(p with { Graphical = true });
+        Assert.Null(AddMachine.RootOneLiner("dev@d", [desktop]));
+    }
+
+    [Theory]
+    [InlineData("dev@192.168.178.71", "192.168.178.71")]
+    [InlineData("ssh://dev@localhost:2222", "localhost")]
+    public async Task An_address_is_taken_as_it_is(string ssh, string address) =>
+        Assert.Equal((address, null), await AddMachine.AddressAsync(ssh, CancellationToken.None));
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_name_that_nobody_can_resolve_is_said_and_not_advertised()
+    {
+        var (address, problem) = await AddMachine.AddressAsync("dev@name-that-does-not-resolve.invalid", CancellationToken.None);
+        Assert.Null(address);
+        Assert.Contains("cannot resolve", problem);
+        Assert.Throws<FleetConfigException>(() => FleetConfig.ResolveAdvertise("name-that-does-not-resolve.invalid"));
     }
 
     [Fact]
@@ -102,6 +129,10 @@ public sealed class AddMachineTests : IDisposable
         Assert.Equal(new MachineSettings("desktop.lan", "192.168.178.91:6390", 1, 11311, 30311, false),
             MachineSettings.Resolve(new AddMachineOptions("desktop", "ssh://s@desktop.lan:2222", []), local, null));
         Assert.Equal("10.0.0.7", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", ["desktop.lan", "10.0.0.7"]), local, null).Advertise);
+        Assert.Equal("10.0.0.8", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", []), local, null, address: "10.0.0.8").Advertise);
+        // An update (the recorded --san comes along) must not move a machine off the address its fleet.json has.
+        var has = Bootstrap.ReadJsonObject("""{ "advertise": "10.0.0.9" }""");
+        Assert.Equal("10.0.0.9", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", ["10.0.0.7"]), local, has, address: "10.0.0.8").Advertise);
     }
 
     [Fact]
@@ -166,13 +197,16 @@ public sealed class AddMachineTests : IDisposable
         Directory.CreateDirectory(home.Combine(".cache", "ms-playwright", "chromium_headless_shell-1248"));
         var psi = new System.Diagnostics.ProcessStartInfo("bash") { RedirectStandardOutput = true };
         psi.ArgumentList.Add("-c");
-        psi.ArgumentList.Add(AddMachine.MissingToolsScript);
+        psi.ArgumentList.Add(MissingTools.Script);
         psi.Environment["HOME"] = home.Path;
         psi.Environment["REQS"] = "bash\nno-such-tool-x\n~/.cache/ms-playwright/chromium_headless_shell-1248\n~/.cache/ms-playwright/chromium-*\n\n";
+        psi.Environment["LIBS"] = "libc.so.6\nlibno-such-library.so.1";
         using var p = System.Diagnostics.Process.Start(psi)!;
-        var stdout = p.StandardOutput.ReadToEnd();
+        var found = MissingTools.Of(p.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries));
         p.WaitForExit();
-        Assert.Equal(["no-such-tool-x", "~/.cache/ms-playwright/chromium-*"], stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        Assert.Equal(["no-such-tool-x"], found.Commands);
+        Assert.Equal(["~/.cache/ms-playwright/chromium-*"], found.Browsers);
+        Assert.Equal(["libno-such-library.so.1"], found.Libraries);
     }
 
     [Fact]
@@ -189,5 +223,28 @@ public sealed class AddMachineTests : IDisposable
         Assert.Equal("""ssh -t dev@desktop 'sudo apt-get update && sudo apt-get install -y libicu-dev && sudo loginctl enable-linger dev && echo '\''x'\'''""",
             AddMachine.RootOneLiner("dev@desktop", steps));
         Assert.Null(AddMachine.RootOneLiner("dev@desktop", [steps[2], steps[4]]));
+        // A comment after a command would swallow the steps joined after it.
+        Assert.Equal("ssh -t d 'a && b'", AddMachine.RootOneLiner("d", [new RootStep("1", "a   # and why"), new RootStep("2", "b")]));
+    }
+
+    [Fact]
+    public void No_step_flock_makes_carries_a_comment_that_would_swallow_the_next_one()
+    {
+        var inv = new HostInventory("dev", "apt-get", null, ["flock", "tar"], false, "missing", null, null, "/home/dev");
+        foreach (var docker in new[] { "missing", "down", "denied" })
+            Assert.All(HostSetup.RootCommandsFor(inv with { Docker = docker }), s => Assert.DoesNotContain("#", s.Command));
+        foreach (var fw in new[] { "ufw", "firewalld", "unknown" })
+            Assert.All(Bootstrap.FirewallSteps(fw, "r", [1]), s => Assert.DoesNotContain("#", s.Command));
+    }
+
+    [Fact]
+    public void A_removed_machine_is_forgotten()
+    {
+        var file = _dir.Combine("fleet.json");
+        MachineRegistry.Upsert(file, new RegisteredMachine("a", "u@a"));
+        MachineRegistry.Upsert(file, new RegisteredMachine("b", "u@b"));
+        Assert.True(MachineRegistry.Remove(file, "a"));
+        Assert.False(MachineRegistry.Remove(file, "a"));
+        Assert.Equal("b", Assert.Single(MachineRegistry.Load(file)).Name);
     }
 }

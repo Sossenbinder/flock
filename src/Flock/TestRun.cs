@@ -120,7 +120,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// Keeps the snapshot's commit out of the build. Since .NET 8 the SDK stamps the git commit into every assembly
     /// (<c>InformationalVersion</c> "1.0.0+&lt;sha&gt;") and its SourceLink data. Every flock run snapshots a new commit,
     /// even when nothing changed, so every project of the graph recompiled on every run: NEXT's Cloud.Tests took 61 s
-    /// after checking out an identical tree, 2 s with these properties (docs/fleet.md).
+    /// after checking out an identical tree, 2 s with these properties (docs/fleet-design.md).
     /// </summary>
     public static readonly IReadOnlyList<string> BuildProperties =
     [
@@ -425,13 +425,15 @@ public static class TestCommand
             var mode = await ModeSelection.ResolveAsync(o, Log, ct);
             if (mode == RunMode.Fleet)
             {
+                if (o.IncludeBusy)
+                    Log("note: --include-busy is for SSH hosts; the fleet places shards by load itself");
                 fleet = Fleet.FleetConfig.Load(o.FleetFile);
                 fleetTls = Fleet.FleetTls.Load(fleet.TlsDir);
             }
             else
             {
                 hosts = mode == RunMode.Local && !File.Exists(o.HostsConfigPath ?? Hosts.DefaultPath)
-                    ? [Hosts.ImplicitLocal()]
+                    ? Hosts.Select([Hosts.ImplicitLocal()], o.Hosts)
                     : Hosts.Select(Hosts.Load(o.HostsConfigPath), o.Hosts);
                 if (mode == RunMode.Local)
                     hosts = hosts.Where(h => h.IsLocal).DefaultIfEmpty(Hosts.ImplicitLocal()).ToList();
@@ -463,6 +465,7 @@ public static class TestCommand
         var flockDir = Path.Combine(repoRoot, ".flock");
         var localRunDir = Path.Combine(flockDir, "runs", runId);
         Directory.CreateDirectory(localRunDir);
+        _ = Task.Run(() => Fleet.Housekeeping.DropOldTrx(Path.Combine(flockDir, "runs"), DateTime.UtcNow), CancellationToken.None);
         // Keep results out of `git status` and out of the next snapshot, whatever the repo's .gitignore says.
         var selfIgnore = Path.Combine(flockDir, ".gitignore");
         if (!File.Exists(selfIgnore))
@@ -694,7 +697,7 @@ public static class TestCommand
             {
                 var rerunPath = Path.Combine(localRunDir, "rerun.json");
                 await File.WriteAllTextAsync(rerunPath, PlanParser.Serialize(rerun), CancellationToken.None);
-                var whole = rerun.Shards.Count(x => !x.Id.EndsWith("-failed", StringComparison.Ordinal));
+                var whole = rerun.Shards.Count(x => plan.Shards.Any(s => s.Id == x.Id)); // its failed tests alone get an id of their own
                 var tests = summary.FailedTests.Select(t => t.Name).Distinct().Count();
                 (o.Json ? log : stdout).WriteLine(
                     $"next: flock test --plan {Path.GetRelativePath(Environment.CurrentDirectory, rerunPath)}   " +

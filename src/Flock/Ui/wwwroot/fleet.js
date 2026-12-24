@@ -126,7 +126,7 @@ function machineCard(x, f, doctor) {
   const machineDoctor = doctor?.machines?.find((x) => x.name === m.name);
   const drainBtn = S.config.actions && m.state !== "offline"
     ? `<button class="btn small ${m.draining ? "" : "danger"}" type="button" data-drain="${esc(m.name)}" data-on="${m.draining ? "false" : "true"}"
-        title="${m.draining ? "take shards again" : "finish what it runs, then take no new shards (until undrained or its agent restarts)"}">${m.draining ? "Undrain" : "Drain"}</button>` : "";
+        title="${m.draining ? "take shards again" : "finish what it runs, then take no new shards (until undrained)"}">${m.draining ? "Undrain" : "Drain"}</button>` : "";
   return `<article class="card machine ${esc(m.state)}" data-machine="${esc(m.name)}">
       <div class="head">
         <span class="dot ${esc(state)}"></span><h3>${esc(m.name)}</h3>

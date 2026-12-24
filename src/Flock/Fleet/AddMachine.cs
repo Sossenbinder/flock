@@ -44,6 +44,20 @@ public sealed record AddMachineOptions(
 public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, string? Firewall, string? DotnetPath, string? FlockHash,
     string? NodeCert, bool NodeKey = false, bool? KeyMatch = null, string? FleetJson = null, string? Mac = null, string? Net4 = null)
 {
+    /// <summary>pacman, apt-get, dnf, zypper or apk.</summary>
+    public string? PackageManager { get; init; }
+
+    /// <summary>False when the ICU libraries .NET needs are not there.</summary>
+    public bool? Icu { get; init; }
+
+    public string? Uid { get; init; }
+
+    /// <summary>The user has a desktop session: their systemd user manager runs it, so it must not be restarted.</summary>
+    public bool Graphical { get; init; }
+
+    /// <summary>The user is in the docker group, but their systemd user manager started before that and runs its services without it.</summary>
+    public bool StaleGroups { get; init; }
+
     public static MachineProbe Parse(string stdout)
     {
         var kv = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -54,7 +68,11 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
             Get("linger") switch { "yes" => true, "no" => false, _ => null },
             Get("firewall"), Get("dotnet"), Get("flockhash"), Decode(Get("nodecert")), Get("nodekey") == "yes",
             Get("keymatch") switch { "yes" => true, "no" => false, _ => null }, Decode(Get("fleetjson")),
-            WakeOnLan.ParseMac(Get("mac")) is not null ? Get("mac")!.ToLowerInvariant() : null, Get("net4"));
+            WakeOnLan.ParseMac(Get("mac")) is not null ? Get("mac")!.ToLowerInvariant() : null, Get("net4"))
+        {
+            PackageManager = Get("pm"), Icu = Get("icu") switch { "yes" => true, "no" => false, _ => null }, Uid = Get("uid"),
+            Graphical = Get("graphical") == "yes", StaleGroups = Get("stalegroups") == "yes",
+        };
         static string? Decode(string? b64) => b64 is null ? null : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64));
     }
 }
@@ -62,13 +80,14 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
 /// <summary>What the machine's fleet.json gets: the options given, else what it already says, else the defaults.</summary>
 public sealed record MachineSettings(string Advertise, string Redis, int Slots, int SiloPort, int GatewayPort, bool Transient)
 {
-    public static MachineSettings Resolve(AddMachineOptions o, FleetConfig local, IReadOnlyDictionary<string, JsonElement>? remote)
+    /// <param name="address">The SSH host's address as this machine resolves it (null: the name as given).</param>
+    public static MachineSettings Resolve(AddMachineOptions o, FleetConfig local, IReadOnlyDictionary<string, JsonElement>? remote, string? address = null)
     {
         int? Int(string k) => remote is not null && remote.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
         bool? Bool(string k) => remote is not null && remote.TryGetValue(k, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
         string? Text(string k) => remote is null ? null : Bootstrap.Text(remote, k);
         return new(
-            o.Advertise ?? o.Sans.FirstOrDefault(s => System.Net.IPAddress.TryParse(s, out _)) ?? Text("advertise") ?? AddMachine.SshHost(o.Ssh),
+            o.Advertise ?? Text("advertise") ?? o.Sans.FirstOrDefault(s => System.Net.IPAddress.TryParse(s, out _)) ?? address ?? AddMachine.SshHost(o.Ssh),
             o.Redis ?? Text("redis") ?? local.Redis,
             o.Slots ?? Int("slots") ?? 1,
             o.SiloPort ?? Int("siloPort") ?? FleetConfig.DefaultSiloPort,
@@ -85,7 +104,7 @@ public sealed record MachineSettings(string Advertise, string Redis, int Slots, 
 /// unless an option overrides it) and restarts the agent. A new flock is unpacked beside the old one while the agent
 /// runs and swapped in only while it is stopped.
 /// </summary>
-public static class AddMachine
+public static partial class AddMachine
 {
     public const string RemoteTlsDir = "~/.config/flock/fleet";
     public const string RemoteFleetFile = "~/.config/flock/fleet.json";
@@ -140,12 +159,24 @@ public static class AddMachine
         // --store-ssh first (CA, this machine's certificate and fleet.json, Redis there): one command less.
         // Only without a fleet.json: a machine that has one but no CA belongs to someone else's fleet, and a new CA here
         // would lock it out of that one.
+        var rootSteps = new List<RootStep>();
+        var (address, addressProblem) = await AddressAsync(o.Ssh, ct);
         if (o.Store && !File.Exists(o.FleetFile ?? FleetConfig.DefaultPath))
         {
+            if ((o.Redis?.Split(':')[0] ?? o.Advertise ?? address) is not { } storeHost)
+            {
+                log.WriteLine($"flock: {addressProblem}; pass --advertise <{o.Name}'s LAN address>");
+                return ExitCodes.Usage;
+            }
             stdout.WriteLine($"[{o.Name}] no fleet on this machine yet: setting it up with the store on {o.Name} (as flock fleet init --store-ssh {o.Ssh})");
-            var init = await Bootstrap.RunAsync(new InitOptions(o.CaDir, null, StoreSsh: o.Ssh, StorePort: o.StorePort, FleetFile: o.FleetFile, StoreHost: o.Redis?.Split(':')[0]), stdout, log, ct);
+            var init = await Bootstrap.RunAsync(new InitOptions(o.CaDir, null, StoreSsh: o.Ssh, StorePort: o.StorePort, FleetFile: o.FleetFile, StoreHost: storeHost)
+                { RootSteps = rootSteps }, stdout, log, ct);
             if (init != ExitCodes.Passed)
+            {
+                if (rootSteps.Count > 0)
+                    await PrintEverythingForRootAsync(o, rootSteps, required, stdout, log, ct);
                 return init;
+            }
         }
         else if (o.Store)
             stdout.WriteLine($"[{o.Name}] a fleet exists here already; --store only matters for the first machine (flock fleet init --store-ssh moves the store)");
@@ -190,16 +221,14 @@ public static class AddMachine
         }
         var remote = new Remote(host);
         void Step(string what) => stdout.WriteLine($"[{o.Name}] {what}");
-        var rootSteps = new List<RootStep>();
 
         // 1. Look at the machine.
         var probeResult = await remote.RunScriptAsync(ProbeScript(remote), ct);
         if (!probeResult.Ok)
         {
-            var (problem, commands) = HostSetup.UnreachableHelp(host, probeResult.ErrorText);
+            var (problem, commands) = HostSetup.UnreachableHelp(host, probeResult.ErrorText, $"flock fleet add-machine {o.Name} --ssh {o.Ssh}");
             log.WriteLine($"flock: cannot reach {o.Ssh}: {problem}");
-            foreach (var c in commands)
-                log.WriteLine($"    {c.Command}");
+            PrintCommands(log, commands);
             return ExitCodes.Failed;
         }
         var probe = MachineProbe.Parse(probeResult.StdOut);
@@ -210,7 +239,14 @@ public static class AddMachine
             try { existing = Bootstrap.ReadJsonObject(fj); }
             catch (JsonException) { Step($"{RemoteFleetFile} there is not valid JSON; it is written anew"); }
         }
-        var set = MachineSettings.Resolve(o, local, existing);
+        var set = MachineSettings.Resolve(o, local, existing, address);
+        if (address is null && set.Advertise == SshHost(o.Ssh))
+        {
+            log.WriteLine($"flock: {addressProblem}; pass --advertise <{o.Name}'s LAN address>");
+            return ExitCodes.Usage;
+        }
+        if (set.Advertise == address && address != SshHost(o.Ssh))
+            Step($"advertise: {address} (what {SshHost(o.Ssh)} is from here; --advertise sets another)");
         if (o.Redis is null && (existing is null || Bootstrap.Text(existing, "redis") is null) && IsLoopback(set.Redis))
         {
             log.WriteLine($"flock: the store is {set.Redis}, a loopback address, which {o.Name} cannot reach; " +
@@ -266,20 +302,30 @@ public static class AddMachine
             rootSteps.AddRange(setup.RootCommands.Where(c => !rootSteps.Contains(c)));
         }
         // The tools the repository's shards require (.flock.json or the plan): said now, not found out run after run.
+        IReadOnlyList<RootStep> toolSteps = [];
         if (required.Count > 0)
         {
-            var check = await remote.RunScriptAsync(remote.NewScript().Var("REQS", string.Join('\n', required)).Line(MissingToolsScript), ct);
-            var missing = check.Ok ? check.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
-            if (!check.Ok)
-                Step($"tools the tests require: could not check ({check.ErrorText.Split('\n')[0]})");
-            else Step(missing.Length == 0
-                ? $"tools the tests require: all there ({string.Join(", ", required)})"
-                : $"tools the tests require: missing {string.Join(", ", missing)}; it gets no shard that needs them until they are there (no restart needed)");
+            var (missing, problem) = await MissingTools.FindAsync(remote, required, ct);
+            Step(missing is null ? $"tools the tests require: could not check ({problem})"
+                : missing.OwnersPart.Length > 0 ? $"tools the tests require: missing {string.Join(", ", missing.OwnersPart)}; it gets no shard that needs them until they are there (no restart needed)"
+                : $"tools the tests require: all there ({string.Join(", ", required.Except(missing.Browsers))})");
+            if (missing?.Browsers.Length > 0)
+                Step($"tools the tests require: {string.Join(", ", missing.Browsers)}: the agent installs it at its first run");
+            toolSteps = missing?.InstallSteps(probe.PackageManager) ?? [];
+        }
+
+        // Stopping early, it still names every root step the machine will need: one line to run, not one per attempt.
+        List<RootStep> AllRootSteps()
+        {
+            rootSteps.AddRange(RootStepsFor(probe, set.SiloPort, set.GatewayPort, firewall: true).Where(s => rootSteps.All(r => r.Command != s.Command)));
+            AddGroupRestart(rootSteps, probe);
+            rootSteps.AddRange(toolSteps);
+            return rootSteps;
         }
 
         // "needs root" (docker missing, say) is a printed step, not a reason to stop; a failed .NET setup is.
         if (setup.Result is not ("ready" or "needs root"))
-            return Fail(log, $"setting up .NET failed ({setup.Result}); see above", rootSteps, stdout, o.Name, o.Ssh);
+            return Fail(log, $"setting up .NET failed ({setup.Result}); see above" + (AllRootSteps().Count > 0 ? "; run the root steps, then the same command again" : ""), rootSteps, stdout, o.Name, o.Ssh);
 
         // 4. flock itself, unpacked beside the running one; the swap happens in step 6 with the agent stopped.
         var localHash = await AppHashAsync(ct);
@@ -320,21 +366,35 @@ public static class AddMachine
         // 6. The agent as a service: stop the old one (and wait for it), swap in a new flock, start.
         var start = await remote.RunScriptAsync(StartAgentScript(remote, probe.UserSystemd), ct);
         if (!start.Ok)
-            return Fail(log, $"could not start the agent: {start.ErrorText}", rootSteps, stdout, o.Name, o.Ssh);
+            return Fail(log, $"could not start the agent: {start.ErrorText}", AllRootSteps(), stdout, o.Name, o.Ssh);
         Step(probe.UserSystemd
             ? "agent: systemd user unit flock-agent.service installed, enabled and (re)started"
             : "agent: no systemd user manager here, so it was started detached (~/.local/state/flock/agent.log); it does not come back after a reboot");
         var startedAt = StartedAt(start.StdOut);
+        if (probe.UserSystemd && (await remote.RunScriptAsync(ProbeScript(remote), ct)) is { Ok: true } after)
+            probe = probe with { StaleGroups = MachineProbe.Parse(after.StdOut).StaleGroups };
 
         // 7. Root steps, printed before the wait: a closed firewall is the usual reason for the wait to fail.
         // This machine needs no inbound port: code and results travel over the cluster's connections, which it opens.
-        rootSteps.AddRange(RootStepsFor(probe, set));
+        var closed = !await PortsAnswerAsync(set, ct) && Bootstrap.FirewallSteps(probe.Firewall, "", [set.SiloPort]).Count > 0;
+        rootSteps.AddRange(RootStepsFor(probe, set.SiloPort, set.GatewayPort, closed));
+        AddGroupRestart(rootSteps, probe);
+        rootSteps.AddRange(toolSteps);
         PrintRootSteps(stdout, o.Name, rootSteps, o.Ssh);
         var noLinger = probe.UserSystemd && probe.Linger != true;
 
-        // 8. Did it join (this agent, not the one that ran before the restart)?
-        Step($"waiting up to {o.JoinWaitSeconds} s for it to join");
-        var joined = await WaitForJoinAsync(local, tls, o.Name, startedAt, TimeSpan.FromSeconds(o.JoinWaitSeconds), ct);
+        // 8. Did it join (this agent, not the one that ran before the restart)? Not worth a long wait while a root step is
+        //    in the way: without linger its user services stop with the last SSH session.
+        var blocked = closed || (noLinger && !probe.Graphical);
+        var wait = blocked ? Math.Min(20, o.JoinWaitSeconds) : o.JoinWaitSeconds;
+        Step($"waiting up to {wait} s for it to join");
+        var joined = await WaitForJoinAsync(local, tls, o.Name, startedAt, TimeSpan.FromSeconds(wait), ct);
+        if (joined is null && blocked)
+        {
+            log.WriteLine($"flock: {o.Name} is set up, but {(closed ? $"its firewall keeps ports {set.SiloPort}/{set.GatewayPort} closed" : $"without linger for {probe.User} the agent stops when nobody is logged in there")}. " +
+                          "Run the root steps above; it then joins by itself (flock fleet status).");
+            return ExitCodes.Failed;
+        }
         if (joined is null)
         {
             log.WriteLine($"flock: {o.Name} did not join within {o.JoinWaitSeconds} s. Check its log " +
@@ -344,6 +404,8 @@ public static class AddMachine
             return ExitCodes.Failed;
         }
         Step($"joined the fleet: {FleetRun.Describe(joined)}");
+        if (o.Slots is null && existing is null && joined.Status.Cpus >= 8)
+            Step($"it runs one shard at a time; for more: the same command with --slots {Math.Min(4, (int)joined.Status.Cpus / 4)}");
         if (noLinger)
             Step($"warning: linger is off for {probe.User}, so the agent stops once nobody is logged in there; run the enable-linger step above now");
         return ExitCodes.Passed;
@@ -398,14 +460,82 @@ public static class AddMachine
         return colon > 0 && ssh.StartsWith("ssh://", StringComparison.Ordinal) ? d[..colon] : d;
     }
 
-    internal static BashScript ProbeScript(Remote remote) => remote.NewScript().Line("""
-        echo "user=$(id -un)"
+    /// <summary>
+    /// The address the SSH destination stands for from here: an ssh_config alias and a name are looked up now, because the
+    /// machine itself usually resolves its own name to a loopback address, and other machines may not know the name.
+    /// </summary>
+    public static async Task<(string? Address, string? Problem)> AddressAsync(string ssh, CancellationToken ct)
+    {
+        var host = SshHost(ssh);
+        if (System.Net.IPAddress.TryParse(host, out _) || host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            return (host, null);
+        var name = host;
+        try
+        {
+            var g = await Cli.Wrap("ssh").WithArguments(["-G", ssh]).WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
+            name = g.StandardOutput.Split('\n').FirstOrDefault(l => l.StartsWith("hostname ", StringComparison.Ordinal))?[9..].Trim() ?? host;
+        }
+        catch (System.ComponentModel.Win32Exception) { /* no ssh here: the first connection says so */ }
+        if (System.Net.IPAddress.TryParse(name, out _))
+            return (name, null);
+        try
+        {
+            var usable = (await System.Net.Dns.GetHostAddressesAsync(name, ct)).Where(a => !System.Net.IPAddress.IsLoopback(a) && !a.IsIPv6LinkLocal)
+                .OrderBy(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 0 : 1).FirstOrDefault();
+            return usable is null ? (null, $"{name} is a loopback address on this machine") : (usable.ToString(), null);
+        }
+        catch (System.Net.Sockets.SocketException) { return (null, $"cannot resolve {name} to an address"); }
+    }
+
+    /// <summary>
+    /// Setting up the store stopped because something needs root there: adds what the machine will need as an agent too,
+    /// so there is one line to run and not one per attempt.
+    /// </summary>
+    private static async Task PrintEverythingForRootAsync(AddMachineOptions o, List<RootStep> steps, IReadOnlyList<string> required, TextWriter stdout, TextWriter log, CancellationToken ct)
+    {
+        var remote = new Remote(new HostConfig(o.Name, o.Ssh, 1));
+        var r = await remote.RunScriptAsync(ProbeScript(remote), ct);
+        if (r.Ok)
+        {
+            var probe = MachineProbe.Parse(r.StdOut);
+            steps.AddRange(Bootstrap.FirewallSteps(probe.Firewall, "let the fleet reach Redis", [o.StorePort]));
+            steps.AddRange(RootStepsFor(probe, o.SiloPort ?? FleetConfig.DefaultSiloPort, o.GatewayPort ?? FleetConfig.DefaultGatewayPort, firewall: true));
+            AddGroupRestart(steps, probe);
+            if (required.Count > 0 && (await MissingTools.FindAsync(remote, required, ct)).Missing is { } missing)
+                steps.AddRange(missing.InstallSteps(probe.PackageManager));
+        }
+        PrintRootSteps(stdout, o.Name, steps, o.Ssh);
+        log.WriteLine($"flock: {o.Name} needs these root steps first; run them, then the same flock fleet add-machine command again");
+    }
+
+    /// <summary>True when the agent's ports answer from here (waits a little: it has just started), so no firewall is in the way.</summary>
+    private static async Task<bool> PortsAnswerAsync(MachineSettings set, CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(12))
+        {
+            var open = await Task.WhenAll(FleetDoctor.CanConnectAsync(set.Advertise, set.SiloPort, ct), FleetDoctor.CanConnectAsync(set.Advertise, set.GatewayPort, ct));
+            if (open.All(x => x))
+                return true;
+            await Task.Delay(500, ct);
+        }
+        return false;
+    }
+
+    internal static BashScript ProbeScript(Remote remote) => remote.NewScript().Line(Bootstrap.FirewallProbe).Line("""
+        echo "user=$(id -un)"; echo "uid=$(id -u)"
+        for p in pacman apt-get dnf zypper apk; do if command -v "$p" >/dev/null 2>&1; then echo "pm=$p"; break; fi; done
+        if { /sbin/ldconfig -p 2>/dev/null | grep -q libicuuc; } || compgen -G "/usr/lib/libicuuc.so*" >/dev/null || compgen -G "/usr/lib64/libicuuc.so*" >/dev/null; then echo icu=yes; else echo icu=no; fi
+        for s in $(loginctl show-user "$(id -un)" -p Sessions --value 2>/dev/null); do
+          case "$(loginctl show-session "$s" -p Type --value 2>/dev/null)" in x11|wayland) echo graphical=yes ;; esac
+        done
+        g="$(getent group docker 2>/dev/null | cut -d: -f3)"
+        m="$(pgrep -u "$(id -u)" -xo systemd 2>/dev/null)"
+        if [ -n "$g" ] && [ -n "$m" ] && id -G "$(id -un)" | tr ' ' '\n' | grep -qx "$g"; then
+          awk '/^Groups:/' "/proc/$m/status" | tr -s ' \t' '\n' | grep -qx "$g" || echo stalegroups=yes
+        fi
         if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then echo usersystemd=yes; else echo usersystemd=no; fi
         l="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"; [ -n "$l" ] && echo "linger=$l"
-        if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewall=firewalld
-        elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo firewall=ufw
-        elif command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1; then echo firewall=unknown
-        fi
         f="$HOME/.local/share/flock/app/Flock.dll"; [ -f "$f" ] && echo "flockhash=$(sha256sum "$f" | cut -d' ' -f1)"
         t="$HOME/.config/flock/fleet"
         [ -f "$t/node.crt" ] && echo "nodecert=$(base64 -w0 < "$t/node.crt")"
@@ -553,28 +683,49 @@ public static class AddMachine
             """);
     }
 
-    public static IReadOnlyList<RootStep> RootStepsFor(MachineProbe p, MachineSettings set)
+    /// <param name="firewall">False when the agent's ports were seen to answer: nothing to open.</param>
+    public static IReadOnlyList<RootStep> RootStepsFor(MachineProbe p, int siloPort, int gatewayPort, bool firewall)
     {
         var steps = new List<RootStep>();
+        if (p.Icu == false)
+            steps.Add(HostSetup.IcuStep(p.PackageManager));
         if (p.UserSystemd && p.Linger != true)
             steps.Add(new RootStep("keep the agent running while nobody is logged in", $"sudo loginctl enable-linger {p.User}"));
         if (!p.UserSystemd)
             steps.Add(new RootStep("no systemd user manager: the agent was started detached; for one that survives reboots, enable user services (systemd) or run it from your init system",
                 $"# e.g. sudo loginctl enable-linger {p.User}   (needs systemd)"));
-        steps.AddRange(Bootstrap.FirewallSteps(p.Firewall, "let the other machines reach the agent's silo and gateway", [set.SiloPort, set.GatewayPort], null));
+        if (p.StaleGroups)
+            steps.Add(StaleGroupsStep(p));
+        if (firewall)
+            steps.AddRange(Bootstrap.FirewallSteps(p.Firewall, "let the other machines reach the agent's silo and gateway", [siloPort, gatewayPort]));
         return steps;
     }
 
-    /// <summary>Prints each requirement in <c>$REQS</c> (one per line, as <see cref="ToolCheck"/> reads them) that the machine lacks.</summary>
-    public const string MissingToolsScript = """
-        while IFS= read -r r; do
-          [ -n "$r" ] || continue
-          case "$r" in
-            */*|'~'*) p="${r/#\~/$HOME}"; compgen -G "$p" >/dev/null || echo "$r" ;;
-            *) command -v "$r" >/dev/null 2>&1 || echo "$r" ;;
-          esac
-        done <<< "$REQS"
-        """;
+    /// <summary>A systemd user manager keeps the groups it started with: after joining the docker group, it has to start again.</summary>
+    public static RootStep StaleGroupsStep(MachineProbe p) => p.Graphical
+        ? new RootStep($"the agent does not have the docker group yet: log {p.User} out of the desktop there and in again, or reboot", "# (log out and in, or reboot)")
+        : new RootStep($"the agent does not have the docker group yet: restart {p.User}'s user services", $"sudo systemctl restart user@{p.Uid}.service");
+
+    /// <summary>When a step puts the user into the docker group, the user manager that runs already needs a restart too.</summary>
+    internal static void AddGroupRestart(List<RootStep> steps, MachineProbe p)
+    {
+        if (p.UserSystemd && !p.StaleGroups && steps.Any(s => s.Command.StartsWith("sudo usermod -aG docker", StringComparison.Ordinal)))
+            steps.Add(StaleGroupsStep(p));
+    }
+
+    /// <summary>Commands with what each is for, under where to run them.</summary>
+    public static void PrintCommands(TextWriter w, IReadOnlyList<RootStep> commands)
+    {
+        foreach (var where in commands.GroupBy(c => c.Where ?? "there"))
+        {
+            w.WriteLine($"  {where.Key}:");
+            foreach (var c in where)
+            {
+                w.WriteLine($"    # {c.Reason}");
+                w.WriteLine($"    {c.Command}");
+            }
+        }
+    }
 
     /// <summary>
     /// The machine's root steps as one command to paste here: <c>ssh -t</c> runs them there, so sudo asks for the password
@@ -583,11 +734,15 @@ public static class AddMachine
     public static string? RootOneLiner(string ssh, IReadOnlyList<RootStep> steps)
     {
         // A step that is only advice ("# e.g. ...") is no command, and would comment out the ones after it.
-        var there = steps.Where(s => s.Where is null && !s.Command.TrimStart().StartsWith('#')).Select(s => s.Command).Distinct(StringComparer.Ordinal).ToList();
+        var there = steps.Where(s => s.Where is null && !s.Command.TrimStart().StartsWith('#')).Select(s => TrailingComment().Replace(s.Command, "")).Distinct(StringComparer.Ordinal).ToList();
         return there.Count == 0 ? null : $"ssh -t {ssh} '{string.Join(" && ", there).Replace("'", "'\\''")}'";
     }
 
-    private static void PrintRootSteps(TextWriter stdout, string name, IReadOnlyList<RootStep> steps, string? ssh = null)
+    /// <summary>A comment after a command would swallow every step joined after it.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\s+#[^'""]*$")]
+    private static partial System.Text.RegularExpressions.Regex TrailingComment();
+
+    internal static void PrintRootSteps(TextWriter stdout, string name, IReadOnlyList<RootStep> steps, string? ssh = null)
     {
         if (steps.Count == 0)
         {

@@ -1,3 +1,4 @@
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using StackExchange.Redis;
 
@@ -24,6 +25,9 @@ public static class FleetDiagnostics
     {
         /// <summary>The store refused this machine's certificate: waiting does not fix that.</summary>
         public bool Rejected => StoreProblem == CertificateRejected;
+
+        /// <summary>When the store's own certificate ends; null when it showed none.</summary>
+        public DateTimeOffset? StoreCertificateEnd { get; init; }
     }
 
     /// <summary>Why no agent is there, and whether the store itself is the problem (and if that one is permanent).</summary>
@@ -37,6 +41,12 @@ public static class FleetDiagnostics
         var options = cfg.RedisOptions(tls);
         options.AbortOnConnectFail = true;
         options.ConnectRetry = 1;
+        DateTimeOffset? certificateEnd = null;
+        options.CertificateValidation += (_, cert, _, errors) => // the last handler's answer counts
+        {
+            certificateEnd = cert is X509Certificate2 c ? c.NotAfter : null;
+            return tls.ValidateRemote(cert, errors);
+        };
         ConnectionMultiplexer redis;
         var log = new StringWriter();
         try
@@ -70,7 +80,7 @@ public static class FleetDiagnostics
             {
                 return new Report($"the store answered, but listing the fleet's members failed ({ex.Message})", members);
             }
-            return new Report(null, members);
+            return new Report(null, members) { StoreCertificateEnd = certificateEnd };
         }
     }
 

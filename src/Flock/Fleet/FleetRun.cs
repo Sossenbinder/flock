@@ -122,6 +122,26 @@ public static class FleetRun
                 await WakeOfflineAsync(machines, o.FleetFile, log, ct);
             log($"fleet {cfg.OrleansClusterId}: {machines.Count(m => m.Online)} agent(s) online"
                 + (machines.Length > 0 ? ": " + string.Join(", ", machines.Where(m => m.Online).Select(Describe)) : ""));
+            if (o.Hosts is { Count: > 0 } chosen)
+            {
+                // A typo would otherwise wait for a machine that never comes.
+                var known = machines.Select(m => m.Status.Name).Concat(Registered(o.FleetFile)).ToHashSet(StringComparer.Ordinal);
+                // One that another laptop set up and that is still booting: the store remembers it from its last time.
+                if (!chosen.All(known.Contains))
+                    known.UnionWith((await FleetDiagnostics.ReadAsync(cfg, tls, ct)).Members.Select(m => m.SiloName));
+                var unknown = chosen.Where(h => !known.Contains(h)).ToList();
+                if (unknown.Count > 0)
+                {
+                    var names = $"{string.Join(", ", unknown)} (known: {string.Join(", ", known.Order(StringComparer.Ordinal))})";
+                    if (unknown.Count == chosen.Count)
+                    {
+                        log($"flock: no such machine in the fleet: {names}");
+                        await RetryAsync(() => grain.Cancel("no such machine (--host)"), "cancel the run", log, ct);
+                        return new FleetRunResult(null, [], ExitCodes.Usage);
+                    }
+                    log($"warning: no such machine in the fleet: {names}");
+                }
+            }
             if (!machines.Any(m => m.Online))
             {
                 noAgentReason = await FleetDiagnostics.ExplainNoAgentsAsync(cfg, tls, ct);
@@ -208,7 +228,7 @@ public static class FleetRun
             var stuck = page.Running == 0 && page.Pending > 0 && page.Unplaceable == page.Pending;
             if (stuck && page.MissingTools is { Length: > 0 } tools && !(lastMissing ?? []).SequenceEqual(tools))
             {
-                log($"warning: no machine in the run can take the {page.Pending} queued shard(s); missing: {string.Join(", ", tools)}");
+                log($"warning: no machine in the run can take the {page.Pending} queued shard(s); missing: {string.Join(", ", tools)} (flock fleet doctor prints how to get it)");
                 lastMissing = tools;
             }
             if (!stuck)
@@ -298,6 +318,12 @@ public static class FleetRun
     /// <c>"wakeOnRun": true</c>: a Wake-on-LAN packet to each registered machine with a MAC that is not online. It joins
     /// the run once it is up, like any machine that comes late.
     /// </summary>
+    private static IEnumerable<string> Registered(string? fleetFile)
+    {
+        try { return MachineRegistry.Load(fleetFile).Select(m => m.Name); }
+        catch (FleetConfigException) { return []; }
+    }
+
     private static async Task WakeOfflineAsync(MachineView[] machines, string? fleetFile, Action<string> log, CancellationToken ct)
     {
         IReadOnlyList<RegisteredMachine> registry;
@@ -307,8 +333,8 @@ public static class FleetRun
         {
             try
             {
-                await WakeOnLan.SendAsync(m.Mac!, [m.Broadcast], WakeOnLan.DefaultPort, ct);
-                log($"[{m.Name}] offline: Wake-on-LAN packet sent to {m.Mac}; it joins the run once it is up");
+                if (await WakeOnLan.SendAsync(m.Mac!, [m.Broadcast], WakeOnLan.DefaultPort, ct) > 0)
+                    log($"[{m.Name}] offline: Wake-on-LAN packet sent to {m.Mac}; it joins the run once it is up");
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { log($"[{m.Name}] could not send a wake packet: {ex.Message}"); }
         }
@@ -508,7 +534,7 @@ public static class FleetRun
     };
 
     internal static string Describe(MachineView m) =>
-        $"{m.Status.Name} ({m.Status.Slots} slot(s), {m.Status.Cpus:0.#} CPUs at {m.Status.CpuLoad:P0}, {m.Status.MemoryAvailableMb} MB free)";
+        $"{m.Status.Name} ({m.Status.Slots} slot(s), {m.Status.Cpus:0.#} CPUs at {m.Status.CpuLoad:P0}, {m.Status.MemoryAvailableMb} MB free{(m.Status.Draining ? ", draining" : "")})";
 
     /// <summary>"12 files (3.4 MiB) from here, 4973 files (331.0 MiB) from server, 0 already there, in 9.1 s".</summary>
     public static string DescribeSync(SyncReport r)

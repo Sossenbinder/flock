@@ -83,11 +83,11 @@ public sealed class HostSetupDecisionTests
             "sudo pacman -S --needed --noconfirm icu",
             "sudo pacman -S --needed --noconfirm docker",
             "sudo systemctl enable --now docker.service",
-            "sudo usermod -aG docker dev   # new SSH sessions pick it up",
+            "sudo usermod -aG docker dev",
         ], cmds);
 
         var apt = inv with { PackageManager = "apt-get", Git = "2.43.0", MissingTools = [], CanFetch = true, Home = null, Docker = "denied" };
-        Assert.Equal(["sudo usermod -aG docker dev   # new SSH sessions pick it up"], HostSetup.RootCommandsFor(apt).Select(c => c.Command));
+        Assert.Equal(["sudo usermod -aG docker dev"], HostSetup.RootCommandsFor(apt).Select(c => c.Command));
         Assert.Equal(["sudo systemctl enable --now docker.service"], HostSetup.RootCommandsFor(apt with { Docker = "down" }).Select(c => c.Command));
         Assert.Empty(HostSetup.RootCommandsFor(apt with { Docker = "ok" }));
         Assert.Equal("sudo apt-get update && sudo apt-get install -y docker.io",
@@ -107,6 +107,20 @@ public sealed class HostSetupDecisionTests
         Assert.Contains(problem, text);
         Assert.Contains(commands, c => c.Command.StartsWith(command, StringComparison.Ordinal));
         Assert.All(commands, c => Assert.NotNull(c.Where));
+    }
+
+    [Fact]
+    public void In_the_fleet_the_advice_names_the_fleet_command_and_never_hosts_json()
+    {
+        const string again = "flock fleet add-machine desktop --ssh dev@h";
+        foreach (var error in new[] { "Connection timed out", "Connection refused", "Permission denied (publickey).", "Host key verification failed.", "Could not resolve hostname h" })
+            Assert.All(HostSetup.UnreachableHelp(new HostConfig("desktop", "dev@h", 1), error, again).Commands,
+                c => Assert.DoesNotContain("hosts", c.Command, StringComparison.Ordinal));
+        Assert.Contains(HostSetup.UnreachableHelp(new HostConfig("desktop", "dev@h", 1), "Connection refused", again).Commands, c => c.Command == again);
+        Assert.Equal("flock fleet add-machine desktop --ssh dev@<its LAN address>",
+            Assert.Single(HostSetup.UnreachableHelp(new HostConfig("desktop", "dev@h", 1), "Could not resolve hostname h", again).Commands).Command);
+        Assert.Equal("flock fleet init --store-ssh dev@<its LAN address>",
+            Assert.Single(HostSetup.UnreachableHelp(new HostConfig("store", "dev@h", 1), "Could not resolve hostname h", "flock fleet init --store-ssh dev@h").Commands).Command);
     }
 
     [Fact]

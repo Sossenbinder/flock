@@ -107,7 +107,7 @@ public static class FleetDoctor
         var report = await FleetDiagnostics.ReadAsync(cfg, tls, ct);
         var store = report.StoreProblem is { } sp
             ? new Check("store", false, $"{sp}: {cfg.Redis}", "flock fleet init --store-ssh <user@server> (starts Redis there again)")
-            : new Check("store", true, $"answers at {cfg.Redis}");
+            : StoreCheck(cfg.Redis, report.StoreCertificateEnd, tls.Node.NotAfter, DateTimeOffset.UtcNow);
         var header = $"fleet {cfg.ClusterId} (this flock: {FleetProtocol.FlockVersion}, build {FleetProtocol.FlockBuild}, protocol {FleetProtocol.Version})";
         storeChecked?.Invoke(header, store);
         if (todo.Count == 0)
@@ -148,6 +148,16 @@ public static class FleetDoctor
         return new Report(header, store, repository, machines, null);
     }
 
+    /// <summary>The store answered; its certificate and this machine's own are renewed by <c>flock fleet init</c> only.</summary>
+    public static Check StoreCheck(string address, DateTimeOffset? storeEnd, DateTimeOffset ownEnd, DateTimeOffset now)
+    {
+        var ending = new[] { (Whose: "its certificate", End: storeEnd ?? DateTimeOffset.MaxValue), (Whose: "this machine's certificate", End: ownEnd) }
+            .Where(c => c.End - now <= TimeSpan.FromDays(30)).Select(c => $"{c.Whose} expires on {c.End:yyyy-MM-dd}").ToList();
+        return ending.Count > 0
+            ? new Check("store", false, $"answers at {address}, but {string.Join(" and ", ending)}", "flock fleet init --store-ssh <user@server> (renews both)")
+            : new Check("store", true, $"answers at {address}; certificates valid until {(storeEnd is { } s && s < ownEnd ? s : ownEnd):yyyy-MM-dd}");
+    }
+
     private static void Print(TextWriter stdout, IEnumerable<Check> checks)
     {
         foreach (var c in checks)
@@ -168,7 +178,7 @@ public static class FleetDoctor
         var probeRun = await remote.RunScriptAsync(AddMachine.ProbeScript(remote), ct, Remote.ProbeConnectTimeoutSeconds);
         if (!probeRun.Ok)
         {
-            var (problem, commands) = HostSetup.UnreachableHelp(host, probeRun.ErrorText);
+            var (problem, commands) = HostSetup.UnreachableHelp(host, probeRun.ErrorText, $"flock fleet add-machine {m.Name} --ssh {m.Ssh}");
             checks.Add(new Check("ssh", false, $"{m.Ssh}: {problem}", commands.Count > 0 ? string.Join("; ", commands.Select(c => c.Command)) : null));
             return checks;
         }
@@ -201,6 +211,12 @@ public static class FleetDoctor
             checks.Add(new Check("agent", false, "not online" + (probe.UserSystemd ? " (journalctl --user -u flock-agent there says why)" : " (~/.local/state/flock/agent.log there says why)"),
                 $"{update} (starts it again)"));
 
+        // Certificates last two years; add-machine issues a new one in the last 30 days.
+        if (probe.NodeCert is { } pem && CertificateEnd(pem) is { } end)
+            checks.Add(end - now > TimeSpan.FromDays(30)
+                ? new Check("certificate", true, $"valid until {end:yyyy-MM-dd}")
+                : new Check("certificate", false, end < now ? $"expired on {end:yyyy-MM-dd}" : $"expires on {end:yyyy-MM-dd}", $"{update} --force (issues a new one)"));
+
         // .NET, Docker and the rest from the read-only inventory hosts setup uses.
         var invRun = await HostSetup.InventoryAsync(remote, HostSetup.InstallDir, ct);
         if (invRun.Ok)
@@ -211,22 +227,22 @@ public static class FleetDoctor
                 ? new Check(".NET", true, $"{dotnet.Path} has {req.DescribeSdk()}")
                 : new Check(".NET", false, $"no dotnet there has {req.DescribeSdk()}", addAgain));
             checks.Add(inv.Docker == "ok"
-                ? new Check("docker", true, "usable")
+                ? view is { Status.Docker: false }
+                    // A new SSH session has the docker group, the systemd user manager that runs the agent does not yet.
+                    ? new Check("docker", false, "usable over SSH, but the agent has no access to it", AddMachine.StaleGroupsStep(probe).Command, Root: !probe.Graphical)
+                    : new Check("docker", true, "usable")
                 : new Check("docker", false, inv.Docker,
-                    HostSetup.RootCommandsFor(inv).FirstOrDefault(c => c.Command.Contains("docker", StringComparison.Ordinal))?.Command
-                    ?? HostSetup.InstallCommand(inv.PackageManager, "docker"), Root: true));
+                    HostSetup.DockerSteps(inv) is { Count: > 0 } steps ? string.Join(" && ", steps.Select(c => c.Command)) : "sudo systemctl restart docker.service", Root: true));
             if (requires.Count > 0)
             {
-                var tools = await remote.RunScriptAsync(remote.NewScript().Var("REQS", string.Join('\n', requires)).Line(AddMachine.MissingToolsScript), ct);
-                var missing = tools.Ok ? tools.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
-                var commands = missing.Where(t => !ToolCheck.IsPath(t)).ToArray();
-                if (!tools.Ok)
-                    checks.Add(new Check("tools", false, $"could not check them: {tools.ErrorText.Split('\n')[0]}"));
-                else checks.Add(missing.Length == 0
-                    ? new Check("tools", true, string.Join(", ", requires))
-                    : new Check("tools", false, $"missing {string.Join(", ", missing)}; it gets no shard that needs them",
-                        commands.Length > 0 ? HostSetup.InstallCommand(inv.PackageManager, commands)
-                        : "the agent installs the ones it can at the next run (round 8); see the repository's setup for the rest", Root: commands.Length > 0));
+                var (missing, problem) = await MissingTools.FindAsync(remote, requires, ct);
+                if (missing is null)
+                    checks.Add(new Check("tools", false, $"could not check them: {problem}"));
+                else checks.Add(missing.OwnersPart.Length == 0
+                    ? new Check("tools", true, missing.Browsers.Length == 0 ? string.Join(", ", requires) : $"{string.Join(", ", missing.Browsers)}: the agent installs it at its first run")
+                    : new Check("tools", false, $"missing {string.Join(", ", missing.OwnersPart)}; it gets no shard that needs them",
+                        missing.InstallSteps(inv.PackageManager) is { Count: > 0 } install ? string.Join(" && ", install.Select(s => s.Command)) : "see the repository's own setup",
+                        Root: missing.Commands.Length + missing.Libraries.Length > 0));
             }
         }
         else
@@ -244,11 +260,12 @@ public static class FleetDoctor
         foreach (var (what, port) in new[] { ("silo port", set.SiloPort), ("gateway port", set.GatewayPort) })
         {
             var open = await CanConnectAsync(set.Advertise, port, ct);
-            var fw = Bootstrap.FirewallSteps(probe.Firewall, "", [port], null).FirstOrDefault()?.Command;
+            var fw = Bootstrap.FirewallSteps(probe.Firewall, "", [port]).FirstOrDefault()?.Command;
             checks.Add(open
                 ? new Check(what, true, $"{set.Advertise}:{port} answers")
                 : view is null
-                    ? new Check(what, false, $"{set.Advertise}:{port} does not answer (the agent is not running)")
+                    ? new Check(what, false, $"{set.Advertise}:{port} does not answer: the agent is not running" + (fw is null ? "" : ", or a firewall keeps it closed"),
+                        fw ?? $"{update} (starts it again)", Root: fw is not null)
                     : new Check(what, false, $"{set.Advertise}:{port} does not answer from here although the agent runs: a firewall", fw ?? "open the port in the machine's firewall", Root: fw is not null));
         }
 
@@ -262,7 +279,7 @@ public static class FleetDoctor
             checks.Add(freeKb / 1024 >= MinFreeDiskMb
                 ? new Check("disk", true, $"{freeKb / 1024 / 1024} GB free in $HOME")
                 : new Check("disk", false, $"{freeKb / 1024} MB free in $HOME (builds, mirrors and containers need more than {MinFreeDiskMb / 1024} GB)",
-                    "free space there: old runs in ~/.flock/runs and ~/.flock/fleet-results, docker system prune"));
+                    "free space there: docker system prune, or worktrees of repositories you no longer run (~/.flock/<repo>/wt-*)"));
         if (kv.TryGetValue("now", out var nowText) && double.TryParse(nowText, NumberStyles.Float, CultureInfo.InvariantCulture, out var epoch))
         {
             // The command ran somewhere between sending and receiving; the middle is the best guess, the half-span the error.
@@ -277,7 +294,17 @@ public static class FleetDoctor
         return checks;
     }
 
-    private static async Task<bool> CanConnectAsync(string host, int port, CancellationToken ct)
+    private static DateTimeOffset? CertificateEnd(string pem)
+    {
+        try
+        {
+            using var cert = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPem(pem);
+            return cert.NotAfter;
+        }
+        catch (System.Security.Cryptography.CryptographicException) { return null; }
+    }
+
+    internal static async Task<bool> CanConnectAsync(string host, int port, CancellationToken ct)
     {
         try
         {

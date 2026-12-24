@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace Flock.Fleet;
 
 /// <summary>
-/// NuGet packages from a peer instead of nuget.org (docs/fleet.md, "Networking"). After a machine built a repository it
+/// NuGet packages from a peer instead of nuget.org (docs/fleet-design.md, "Networking"). After a machine built a repository it
 /// knows which package folders (<c>&lt;id&gt;/&lt;version&gt;</c> in its global packages folder) that repository uses:
 /// the libraries and download dependencies of every <c>obj/project.assets.json</c>, plus the folders that appeared during
 /// its builds (MSBuild SDK packages are in no assets file). It offers them as a manifest whose blobs are its packages'

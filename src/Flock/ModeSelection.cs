@@ -45,25 +45,73 @@ public static class ModeSelection
             log($"fleet: {problem}: {cfg.Redis}; {instead}");
             return fallback;
         }
-        var now = DateTimeOffset.UtcNow;
-        var online = report.Members.Where(m => m.Live(now) && m.Protocol == FleetProtocol.Version)
-            .Select(m => m.SiloName).Distinct().Order(StringComparer.Ordinal).ToList();
-        if (online.Count > 0)
+        HashSet<string> updatable = [];
+        try
         {
-            log($"mode: fleet ({string.Join(", ", online)} online)");
+            if (File.Exists(Path.Combine(FleetCommand.DefaultCaDir, FleetCerts.CaKey)))
+                updatable = MachineRegistry.Load(fleetFile).Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        }
+        catch (FleetConfigException) { /* the run says what is wrong with it */ }
+        var members = report.Members;
+        if (Online(members, updatable, DateTimeOffset.UtcNow) is { } online)
+        {
+            log($"mode: fleet ({online})");
             return RunMode.Fleet;
         }
-        // Agents on another protocol that add-machine set up from here: the fleet run updates them first.
-        HashSet<string> registered;
-        try { registered = MachineRegistry.Load(fleetFile).Select(m => m.Name).ToHashSet(StringComparer.Ordinal); }
-        catch (FleetConfigException) { registered = []; }
-        var updatable = report.Members.Where(m => m.Live(now) && registered.Contains(m.SiloName)).Select(m => m.SiloName).Distinct().ToList();
-        if (updatable.Count > 0 && File.Exists(Path.Combine(FleetCommand.DefaultCaDir, FleetCerts.CaKey)))
+        if (cfg.WakeOnRun && await WakeAsync(cfg, fleetFile, updatable, log, ct) is { } woken)
         {
-            log($"mode: fleet ({string.Join(", ", updatable)} online on another flock protocol; updating them first)");
-            return RunMode.Fleet;
+            if (woken.Online)
+                return RunMode.Fleet;
+            members = woken.Members;
         }
-        log($"fleet: {FleetDiagnostics.Explain(report.Members, FleetProtocol.Version, now)}; {instead}");
+        log($"fleet: {FleetDiagnostics.Explain(members, FleetProtocol.Version, DateTimeOffset.UtcNow)}; {instead}");
         return fallback;
+    }
+
+    /// <summary>The agents a fleet run can use, in words, or null when there are none.</summary>
+    /// <param name="updatable">Machines this one set up and can update: on another protocol, the fleet run updates them first.</param>
+    public static string? Online(IReadOnlyList<MemberInfo> members, IReadOnlySet<string> updatable, DateTimeOffset now)
+    {
+        string Names(Func<MemberInfo, bool> which) =>
+            string.Join(", ", members.Where(m => m.Live(now) && which(m)).Select(m => m.SiloName).Distinct().Order(StringComparer.Ordinal));
+        if (Names(m => m.Protocol == FleetProtocol.Version) is { Length: > 0 } current)
+            return $"{current} online";
+        return Names(m => updatable.Contains(m.SiloName)) is { Length: > 0 } old ? $"{old} online on another flock protocol; updating them first" : null;
+    }
+
+    /// <summary>How long a woken machine gets to boot and start its agent before the run goes elsewhere.</summary>
+    private static readonly TimeSpan WakeWait = TimeSpan.FromSeconds(90);
+
+    /// <summary>
+    /// Nobody is online and fleet.json says <c>wakeOnRun</c>: wakes the registered machines and waits for the first agent.
+    /// Null when there was none to wake.
+    /// </summary>
+    private static async Task<(bool Online, IReadOnlyList<MemberInfo> Members)?> WakeAsync(FleetConfig cfg, string fleetFile,
+        IReadOnlySet<string> updatable, Action<string> log, CancellationToken ct)
+    {
+        IReadOnlyList<RegisteredMachine> registry;
+        try { registry = MachineRegistry.Load(fleetFile).Where(m => WakeOnLan.ParseMac(m.Mac) is not null).ToList(); }
+        catch (FleetConfigException) { return null; }
+        var sent = new List<string>();
+        foreach (var m in registry)
+            if (await WakeOnLan.SendAsync(m.Mac!, [m.Broadcast], WakeOnLan.DefaultPort, ct) > 0)
+                sent.Add(m.Name);
+        if (sent.Count == 0)
+            return null;
+        log($"fleet: nobody online; woke {string.Join(", ", sent)} (wakeOnRun), waiting up to {WakeWait.TotalSeconds:0} s for an agent");
+        using var tls = FleetTls.Load(cfg.TlsDir);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        IReadOnlyList<MemberInfo> members = [];
+        while (sw.Elapsed < WakeWait)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+            members = (await FleetDiagnostics.ReadAsync(cfg, tls, ct)).Members;
+            if (Online(members, updatable, DateTimeOffset.UtcNow) is { } online)
+            {
+                log($"mode: fleet ({online}, after {sw.Elapsed.TotalSeconds:0} s)");
+                return (true, members);
+            }
+        }
+        return (false, members);
     }
 }

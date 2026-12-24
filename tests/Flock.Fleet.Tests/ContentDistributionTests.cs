@@ -272,4 +272,17 @@ public sealed class InventoryRaceTests : IDisposable
         Assert.Equal(0, r.FromClient);
         Assert.Empty(fresh.Store.Missing([.. manifest.Ids, next.ManifestId]));
     }
+
+    [Fact]
+    public void A_store_deleted_while_its_agent_runs_fills_again()
+    {
+        var store = new ContentStore(_dir.Combine("deleted"));
+        var data = "content"u8.ToArray();
+        var id = ContentId.Of(data);
+        Assert.Equal([id], store.Put("w", [ContentChunk.Pack(id, 0, data.Length, data)]).Completed);
+        Directory.Delete(store.Root, recursive: true);
+        Assert.Equal([id], store.Missing([id]));
+        Assert.Equal([id], store.Put("w", [ContentChunk.Pack(id, 0, data.Length, data)]).Completed);
+        Assert.True(store.Has(id));
+    }
 }

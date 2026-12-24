@@ -12,14 +12,21 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fix_path=1
-[ "${1:-}" = --no-path ] && fix_path=0
+case "${1:-}" in
+  "") ;;
+  --no-path) fix_path=0 ;;
+  *) echo "usage: ./install.sh [--no-path]" >&2; exit 2 ;;
+esac
+command -v dotnet >/dev/null || { echo "install.sh: dotnet not found; it needs the .NET 10 SDK (https://dot.net)" >&2; exit 1; }
 
 v="0.1.0-dev.$(date +%Y%m%d%H%M%S)"
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
+# MSBuild writes its errors to stdout: quiet when it works, all of it when it does not.
+quietly() { "$@" > "$out/log" 2>&1 || { cat "$out/log" >&2; echo "install.sh: failed: $*" >&2; exit 1; }; }
 echo "building flock $v"
-dotnet pack "$here/src/Flock" -c Release -p:Version="$v" -o "$out" -nologo -v quiet >/dev/null
-dotnet tool update --global --add-source "$out" --version "$v" --allow-downgrade Flock.Cli >/dev/null
+quietly dotnet pack "$here/src/Flock" -c Release -p:Version="$v" -o "$out" -nologo -v quiet
+quietly dotnet tool update --global --add-source "$out" --version "$v" --allow-downgrade Flock.Cli
 echo "installed flock $v in ~/.dotnet/tools"
 
 tools="$HOME/.dotnet/tools"
@@ -43,7 +50,7 @@ esac
 echo "flock on PATH is ${found:-nothing}, not $tools/flock (util-linux's flock shares the name)"
 if [ "$fix_path" = 0 ]; then
   echo "put ~/.dotnet/tools first: $line   ($rc)"
-  exit 1
+  exit 0
 fi
 if [ "$shell" = fish ]; then
   fish -c "$line"

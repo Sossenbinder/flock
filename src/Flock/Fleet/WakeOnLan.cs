@@ -48,7 +48,6 @@ public static class WakeOnLan
         return new IPAddress([(byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value]).ToString();
     }
 
-    /// <summary>Sends the packet for <paramref name="mac"/> to each target (and 255.255.255.255), three times each.</summary>
     /// <summary>Sends the magic packet three times to each target and 255.255.255.255; returns how many sends worked.</summary>
     public static async Task<int> SendAsync(string mac, IEnumerable<string?> targets, int port, CancellationToken ct)
     {
@@ -76,25 +75,39 @@ public static class WakeOnLan
     /// </summary>
     public static async Task<int> CommandAsync(string? fleetFile, IReadOnlyList<string> names, int port, TextWriter stdout, TextWriter log, CancellationToken ct)
     {
-        var registry = MachineRegistry.Load(fleetFile);
-        var chosen = names.Count == 0 ? registry.Where(m => m.Mac is not null).ToList() : registry.Where(m => names.Contains(m.Name)).ToList();
-        foreach (var unknown in names.Except(registry.Select(m => m.Name)))
-            log.WriteLine($"flock: {unknown} is not in {MachineRegistry.PathFor(fleetFile)} (flock fleet add-machine records machines there)");
-        if (chosen.Count == 0)
+        IReadOnlyList<RegisteredMachine> registry;
+        try { registry = MachineRegistry.Load(fleetFile); }
+        catch (FleetConfigException ex) { log.WriteLine($"flock: {ex.Message}"); return ExitCodes.Usage; }
+        if (port is < 1 or > 65535)
         {
-            log.WriteLine("flock: no machine to wake (add-machine records each machine's MAC address; run it again for older entries)");
+            log.WriteLine($"flock: --port {port} is not a port");
             return ExitCodes.Usage;
         }
-        var code = ExitCodes.Passed;
+        var chosen = names.Count == 0 ? registry.Where(m => m.Mac is not null).ToList() : registry.Where(m => names.Contains(m.Name)).ToList();
+        var unknown = names.Except(registry.Select(m => m.Name)).ToList();
+        foreach (var u in unknown)
+            log.WriteLine($"flock: {u} is not in {MachineRegistry.PathFor(fleetFile)} (flock fleet add-machine records machines there)");
+        if (chosen.Count == 0)
+        {
+            if (unknown.Count == 0)
+                log.WriteLine("flock: no machine to wake (add-machine records each machine's MAC address; for older entries: flock fleet update --force, while they are on)");
+            return ExitCodes.Usage;
+        }
+        var code = unknown.Count > 0 ? ExitCodes.Usage : ExitCodes.Passed;
         foreach (var m in chosen)
         {
             if (m.Mac is null)
             {
-                log.WriteLine($"flock: {m.Name}: no MAC address recorded; run flock fleet add-machine {m.Name} again to record it");
+                log.WriteLine($"flock: {m.Name}: no MAC address recorded; flock fleet update {m.Name} --force records it, while the machine is on");
                 code = ExitCodes.Usage;
                 continue;
             }
-            await SendAsync(m.Mac, [m.Broadcast], port, ct);
+            if (ParseMac(m.Mac) is null || await SendAsync(m.Mac, [m.Broadcast], port, ct) == 0)
+            {
+                log.WriteLine($"flock: {m.Name}: no wake packet went out ({(ParseMac(m.Mac) is null ? $"'{m.Mac}' is not a MAC address" : "this machine has no network to send it on")})");
+                code = ExitCodes.Failed;
+                continue;
+            }
             stdout.WriteLine($"{m.Name}: wake packet sent to {m.Mac} ({m.Broadcast ?? "255.255.255.255"}:{port})");
         }
         return code;

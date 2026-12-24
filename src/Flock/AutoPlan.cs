@@ -70,6 +70,33 @@ public static class RepoSettingsFile
         public List<string?>? Requires { get; set; }
     }
 
+    /// <summary>Keys the file has and flock does not know (a typo would otherwise be a setting that silently does nothing).</summary>
+    public static IReadOnlyList<string> UnknownKeys(string json)
+    {
+        static HashSet<string> Known(Type t) => t.GetProperties().Select(p => JsonNamingPolicy.CamelCase.ConvertName(p.Name)).ToHashSet(StringComparer.Ordinal);
+        var unknown = new List<string>();
+        void Check(JsonElement o, Type t, string at)
+        {
+            if (o.ValueKind == JsonValueKind.Object)
+                unknown.AddRange(o.EnumerateObject().Select(p => p.Name).Where(n => n != "$schema" && !Known(t).Contains(n)).Select(n => at + n));
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            var root = doc.RootElement;
+            Check(root, typeof(Raw), "");
+            if (root.ValueKind != JsonValueKind.Object)
+                return unknown;
+            if (root.TryGetProperty("environment", out var env))
+                Check(env, typeof(RawEnvironment), "environment.");
+            if (root.TryGetProperty("projects", out var projects) && projects.ValueKind == JsonValueKind.Object)
+                foreach (var p in projects.EnumerateObject())
+                    Check(p.Value, typeof(RawProject), $"projects.{p.Name}.");
+        }
+        catch (JsonException) { /* Parse says it */ }
+        return unknown;
+    }
+
     public static RepoSettings Load(string repoRoot)
     {
         var path = Path.Combine(repoRoot, RepoSettings.FileName);
@@ -259,10 +286,7 @@ public sealed class TimingStore
     public void Save(string flockDir)
     {
         FlockDir.Ensure(flockDir);
-        var path = Path.Combine(flockDir, FileName);
-        var tmp = $"{path}.{Environment.ProcessId}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));
-        File.Move(tmp, path, overwrite: true);
+        AtomicFile.Write(Path.Combine(flockDir, FileName), JsonSerializer.Serialize(this, Json));
     }
 
     /// <summary>
@@ -338,15 +362,41 @@ public static class AutoPlan
     public static async Task<Result> CreateAsync(string repoRoot, string commit, Action<string> log, CancellationToken ct)
     {
         var settings = RepoSettingsFile.Load(repoRoot);
+        var settingsPath = Path.Combine(repoRoot, RepoSettings.FileName);
+        if (File.Exists(settingsPath) && RepoSettingsFile.UnknownKeys(await File.ReadAllTextAsync(settingsPath, ct)) is { Count: > 0 } unknown)
+            log($"warning: {RepoSettings.FileName}: unknown setting(s) ignored: {string.Join(", ", unknown)} (README.md lists the known ones)");
+        var globalJson = Path.Combine(repoRoot, "global.json");
+        if (File.Exists(globalJson) && SelectsTestingPlatform(await File.ReadAllTextAsync(globalJson, ct)))
+            throw new PlanException("this repository's global.json makes dotnet test use Microsoft.Testing.Platform (test.runner), which flock cannot run yet: it needs dotnet test with VSTest");
         var flockDir = Path.Combine(repoRoot, ".flock");
         var projects = settings.TestProjects ?? await TestProjectFinder.FindAsync(repoRoot, commit, flockDir, log, ct);
         var excluded = settings.Exclude ?? [];
+        var strangers = (settings.Projects?.Keys ?? []).Concat(excluded).Where(k => !projects.Contains(k, StringComparer.Ordinal) && projects.All(p => StemOf(p) != k)).Distinct().ToList();
+        if (strangers.Count > 0)
+            log($"warning: {RepoSettings.FileName}: no test project named {string.Join(", ", strangers)}");
         projects = projects.Where(p => !excluded.Contains(p, StringComparer.Ordinal) &&
                                        !excluded.Contains(StemOf(p), StringComparer.Ordinal)).ToList();
         if (projects.Count == 0)
             throw new PlanException($"no test projects found in this repository (name them in {RepoSettings.FileName}: \"testProjects\")");
         var repoName = settings.RepoName ?? SafeId(Path.GetFileName(repoRoot.TrimEnd('/')));
         return Build(repoName, settings, projects, TimingStore.Load(flockDir));
+    }
+
+    /// <summary>
+    /// With this in global.json, <c>dotnet test</c> takes other arguments (<c>--project</c>, no <c>--logger</c>, filters of the
+    /// test framework): every shard would fail at once.
+    /// </summary>
+    public static bool SelectsTestingPlatform(string globalJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(globalJson, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                   && doc.RootElement.TryGetProperty("test", out var test) && test.ValueKind == JsonValueKind.Object
+                   && test.TryGetProperty("runner", out var runner) && runner.ValueKind == JsonValueKind.String
+                   && runner.GetString()!.Equals("Microsoft.Testing.Platform", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (JsonException) { return false; }
     }
 
     public static string StemOf(string project) => Path.GetFileNameWithoutExtension(project.Split('/')[^1]);
@@ -537,9 +587,7 @@ public static partial class TestProjectFinder
             log($"{Scheduler.Plural(guessed.Count, "project file")} read rather than evaluated ({string.Join(", ", guessed.Order(StringComparer.Ordinal).Take(3))}" +
                 $"{(guessed.Count > 3 ? ", …" : "")}; a restore gives an exact answer)");
         FlockDir.Ensure(flockDir);
-        var tmp = $"{cacheFile}.{Environment.ProcessId}.tmp";
-        await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList()), Results.Json), ct);
-        File.Move(tmp, cacheFile, overwrite: true);
+        AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList()), Results.Json));
         return projects;
     }
 

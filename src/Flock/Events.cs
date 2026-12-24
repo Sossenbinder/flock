@@ -297,10 +297,7 @@ public sealed class RunEventLog : IRunEventSink, IDisposable
     {
         try
         {
-            var path = Path.Combine(RunDir, StateDir.MetaFile);
-            var tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_meta, EventJson.Indented));
-            File.Move(tmp, path, overwrite: true);
+            AtomicFile.Write(Path.Combine(RunDir, StateDir.MetaFile), JsonSerializer.Serialize(_meta, EventJson.Indented));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

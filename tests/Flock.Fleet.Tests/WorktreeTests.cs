@@ -67,6 +67,58 @@ public sealed class WorktreeTests : IDisposable
         Assert.Equal((0, 2, 0), (r.Written, r.Kept, r.Deleted));
     }
 
+    private void Write(string path, string content = "x")
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(Wt, path))!);
+        File.WriteAllText(Path.Combine(Wt, path), content);
+    }
+
+    private bool Has(string path) => File.Exists(Path.Combine(Wt, path));
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_tests_left_behind_is_deleted_before_the_next_build_and_build_output_is_not()
+    {
+        ManifestEntry[] snapshot = [Entry("src/a.cs", "A")];
+        await Apply(snapshot);
+        Write("src/bin/a.dll");
+        Write("src/bin/keep/data.json");
+        Worktree.RecordBuilt(Wt);
+
+        // The tests run: output next to the assembly, a stray source file, caches of the build and of npm, a symlink out.
+        Write("src/bin/videos/1/part.ts", "12345");
+        Write("src/bin/keep/new.json", "123");
+        Write("src/Stray.cs");
+        Write("src/obj/later.cache");
+        Write("web/node_modules/pkg/index.js");
+        Write("web/.next/server/page.js"); // a frontend that a warm environment still serves
+        Directory.CreateDirectory(_dir.Combine("outside"));
+        File.WriteAllText(_dir.Combine("outside", "precious"), "p");
+        Directory.CreateSymbolicLink(Path.Combine(Wt, "src", "bin", "out"), _dir.Combine("outside"));
+        Assert.True(Has("src/bin/videos/1/part.ts")); // still there to look at until the next run
+
+        var r = await Apply(snapshot);
+
+        Assert.Equal((4, 9L), (r.Leftovers, r.LeftoverBytes)); // 5 + 3 + 1 bytes and the link
+        Assert.False(Directory.Exists(Path.Combine(Wt, "src", "bin", "videos")));
+        Assert.False(Has("src/bin/keep/new.json"));
+        Assert.False(Has("src/Stray.cs"));
+        Assert.False(Path.Exists(Path.Combine(Wt, "src", "bin", "out")));
+        Assert.True(File.Exists(_dir.Combine("outside", "precious")));
+        Assert.True(Has("src/a.cs") && Has("src/bin/a.dll") && Has("src/bin/keep/data.json") && Has("src/obj/later.cache") && Has("web/node_modules/pkg/index.js") && Has("web/.next/server/page.js"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Nothing_is_cleaned_after_a_build_that_did_not_get_as_far_as_the_tests()
+    {
+        await Apply(Entry("a.cs", "A"));
+        Worktree.RecordBuilt(Wt);
+        await Apply(Entry("a.cs", "A2"));
+        Write("bin/half-built.dll"); // this build failed: no RecordBuilt
+        var r = await Apply(Entry("a.cs", "A3"));
+        Assert.Equal(0, r.Leftovers);
+        Assert.True(Has("bin/half-built.dll"));
+    }
+
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_file_a_test_changed_is_put_back()
     {

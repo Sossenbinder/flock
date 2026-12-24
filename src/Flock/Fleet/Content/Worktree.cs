@@ -5,14 +5,15 @@ using CliWrap.Buffered;
 namespace Flock.Fleet;
 
 /// <summary>What <see cref="Worktree.Materialize"/> did.</summary>
-public sealed record MaterializeResult(int Written, int Kept, int Deleted, long BytesWritten);
+/// <param name="Leftovers">Files the previous run's tests had left in the worktree, now deleted (<see cref="Worktree.RecordBuilt"/>).</param>
+public sealed record MaterializeResult(int Written, int Kept, int Deleted, long BytesWritten, int Leftovers = 0, long LeftoverBytes = 0);
 
 /// <summary>
 /// Makes an agent's worktree (<c>&lt;flock home&gt;/&lt;repo&gt;/wt-N</c>) hold exactly a <see cref="Manifest"/>'s files,
 /// from the machine's <see cref="ContentStore"/>, touching only what changed: an unchanged file keeps its timestamp, so
 /// the next build stays incremental. What it wrote last time (id, size, timestamp per path) is kept next to the
-/// worktree in <c>wt-N.state</c>; a path that left the manifest is deleted. Files that were never in a manifest
-/// (bin/, obj/, what a test left behind) stay.
+/// worktree in <c>wt-N.state</c>; a path that left the manifest is deleted. Build output stays; what the last run's tests
+/// left behind goes (<see cref="RecordBuilt"/>).
 /// </summary>
 public static class Worktree
 {
@@ -26,7 +27,76 @@ public static class Worktree
     {
         Directory.CreateDirectory(worktree);
         var old = await LoadOrMigrateAsync(worktree, ct);
-        return Materialize(store, manifest, worktree, old);
+        var (leftovers, leftoverBytes) = DeleteLeftovers(Path.GetFullPath(worktree), old);
+        return Materialize(store, manifest, worktree, old) with { Leftovers = leftovers, LeftoverBytes = leftoverBytes };
+    }
+
+    // ------------------------------------------------------------------ what tests leave behind
+
+    private static string BuiltPath(string worktree) => worktree.TrimEnd('/') + ".built";
+
+    /// <summary>
+    /// Directories whose content is a cache: never cleaned, whoever wrote it. Those with a dot (<c>.next</c>, <c>.vite</c>) belong
+    /// to a frontend that a warm environment may still serve from here; the .NET build ignores them.
+    /// </summary>
+    private static bool IsCache(string directoryName) => directoryName is "obj" or "node_modules" || directoryName.StartsWith('.');
+
+    /// <summary>
+    /// Notes which files are in the worktree once everything is built and before the first test starts. The next
+    /// <see cref="MaterializeAsync"/> deletes whatever has appeared since: tests that write next to their assembly would
+    /// otherwise fill the disk (NEXT's Cloud.Tests leaves 5 GB of video per run in <c>bin/</c>), and a source file one leaves
+    /// behind would be compiled into the next build. Until then it is there to look at.
+    /// </summary>
+    public static void RecordBuilt(string worktree)
+    {
+        var root = Path.GetFullPath(worktree);
+        var tmp = BuiltPath(root) + ".tmp";
+        using (var w = new StreamWriter(tmp))
+            Walk(root, root, (_, relative) => { w.Write(relative); w.Write('\0'); });
+        File.Move(tmp, BuiltPath(root), overwrite: true);
+    }
+
+    private static (int Files, long Bytes) DeleteLeftovers(string root, Dictionary<string, Recorded> written)
+    {
+        if (!File.Exists(BuiltPath(root)))
+            return (0, 0);
+        var built = File.ReadAllText(BuiltPath(root)).Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        var (files, bytes) = (0, 0L);
+        Walk(root, root, (file, relative) =>
+        {
+            if (built.Contains(relative) || written.ContainsKey(relative))
+                return;
+            try
+            {
+                var size = file.LinkTarget is null ? file.Length : 0;
+                file.Delete();
+                RemoveEmptyParents(root, file.FullName);
+                files++;
+                bytes += size;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a container's file, owned by root: stays */ }
+        });
+        // Only now: an interrupted clean-up is finished by the next one. The build about to start makes its own list.
+        File.Delete(BuiltPath(root));
+        return (files, bytes);
+    }
+
+    /// <summary>Every file and symlink below <paramref name="dir"/> except in caches; never follows a symlink, skips what it may not read.</summary>
+    private static void Walk(string root, string dir, Action<FileInfo, string> visit)
+    {
+        FileSystemInfo[] entries;
+        try { entries = new DirectoryInfo(dir).GetFileSystemInfos(); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException) { return; }
+        foreach (var e in entries)
+        {
+            if (e is DirectoryInfo && e.LinkTarget is null)
+            {
+                if (!IsCache(e.Name))
+                    Walk(root, e.FullName, visit);
+            }
+            else
+                visit(new FileInfo(e.FullName), Path.GetRelativePath(root, e.FullName));
+        }
     }
 
     private static MaterializeResult Materialize(ContentStore store, Manifest manifest, string worktree, Dictionary<string, Recorded> old)
@@ -232,9 +302,7 @@ public static class Worktree
         var sb = new StringBuilder(Header);
         foreach (var (p, r) in state)
             sb.Append(r.Mode).Append(' ').Append(r.Id ?? "-").Append(' ').Append(r.Size).Append(' ').Append(r.MtimeTicks).Append('\t').Append(p).Append('\0');
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, sb.ToString());
-        File.Move(tmp, path, overwrite: true);
+        AtomicFile.Write(path, sb.ToString());
     }
 
     /// <summary>Every content id some worktree under <paramref name="flockHome"/> holds: what a store collection keeps.</summary>

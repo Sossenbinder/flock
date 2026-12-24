@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -13,6 +15,12 @@ public static class FleetCommand
     public static int Init(string? dir, string clusterId, TextWriter stdout, TextWriter log)
     {
         dir ??= DefaultCaDir;
+        if (File.Exists(Path.Combine(dir, FleetCerts.CaCert)) && File.Exists(Path.Combine(dir, FleetCerts.CaKey)))
+        {
+            stdout.WriteLine($"fleet CA: {dir} (existing, kept)");
+            stdout.WriteLine("next: flock fleet add-machine <name> --ssh <user@address> --store for the always-on machine");
+            return ExitCodes.Passed;
+        }
         try
         {
             FleetCerts.CreateCa(dir, clusterId);
@@ -23,7 +31,7 @@ public static class FleetCommand
             return ExitCodes.Usage;
         }
         stdout.WriteLine($"fleet CA created in {dir} ({FleetCerts.CaCert}, {FleetCerts.CaKey}; keep {FleetCerts.CaKey} on this machine only)");
-        stdout.WriteLine("next: flock fleet cert <machine> --san <its LAN address> for every machine, the Redis server and each client");
+        stdout.WriteLine("next: flock fleet add-machine <name> --ssh <user@address> --store for the always-on machine (or, by hand, flock fleet cert <machine> --san <its LAN address> for each)");
         return ExitCodes.Passed;
     }
 
@@ -59,7 +67,7 @@ public static class FleetCommand
     {
         await using var c = await ClientAsync(fleetFile, log, ct);
         if (c is null)
-            return ExitCodes.Failed;
+            return NoClientExit(fleetFile);
         var names = (await c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines()).Where(m => m.Online).Select(m => m.Status.Name).ToList();
         async Task<Dictionary<string, Traffic>> ReadAll()
         {
@@ -104,13 +112,14 @@ public static class FleetCommand
             }
             catch (Exception ex) when (ex is FleetConfigException or FleetCertException) { /* ClientAsync said it */ }
             catch (Exception ex) when (ex is not OperationCanceledException) { log.WriteLine($"flock: could not read the store: {ex.Message}"); }
-            return ExitCodes.Failed;
+            return NoClientExit(fleetFile);
         }
         var fleet = c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
         var machines = await fleet.GetMachines();
         var runs = await fleet.GetActiveRuns();
         stdout.WriteLine($"fleet {c.Config.OrleansClusterId} via {c.Config.Redis}: {machines.Count(m => m.Online)} of {machines.Length} machine(s) online");
-        stdout.WriteLine($"{"MACHINE",-12} {"STATE",-9} {"SLOTS",-6} {"CPUS",-5} {"CPU",-5} {"FREE MB",-8} {"DOCKER",-7} {"DOTNET",-10} {"VERSION",-8} ENVIRONMENTS");
+        var (nameWidth, versionWidth) = (machines.Select(m => m.Status.Name.Length).Append(12).Max(), machines.Select(m => m.Status.Version.Length).Append(8).Max());
+        stdout.WriteLine($"{"MACHINE".PadRight(nameWidth)} {"STATE",-9} {"SLOTS",-6} {"CPUS",-5} {"CPU",-5} {"FREE MB",-8} {"DOCKER",-7} {"DOTNET",-10} {"VERSION".PadRight(versionWidth)} ENVIRONMENTS");
         foreach (var m in machines)
         {
             var s = m.Status;
@@ -120,9 +129,9 @@ public static class FleetCommand
             if (state is "online" or "draining" && s.Transient)
                 state += "*";
             var envs = s.Environments.Length == 0 ? "-" : string.Join(" ", s.Environments.Select(e => $"{e.Repo}/{e.EnvKey}:{(e.Ready ? "warm" : e.Alive ? "starting" : "down")}"));
-            stdout.WriteLine($"{s.Name,-12} {state,-9} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version,-8} {envs}");
+            stdout.WriteLine($"{s.Name.PadRight(nameWidth)} {state,-9} {$"{s.BusySlots}/{s.Slots}",-6} {s.Cpus,-5:0.#} {s.CpuLoad,-5:P0} {s.MemoryAvailableMb,-8} {(s.Docker ? "yes" : "no"),-7} {s.Dotnet ?? "-",-10} {s.Version.PadRight(versionWidth)} {envs}");
             if (s.Tools is { Length: > 0 } || s.MissingTools is { Length: > 0 })
-                stdout.WriteLine($"{"",-12} tools: {string.Join(" ", (s.Tools ?? []).Concat((s.MissingTools ?? []).Select(t => "!" + t)))}");
+                stdout.WriteLine($"{"".PadRight(nameWidth)} tools: {string.Join(" ", (s.Tools ?? []).Concat((s.MissingTools ?? []).Select(t => "!" + t)))}");
         }
         try
         {
@@ -136,6 +145,17 @@ public static class FleetCommand
         foreach (var r in runs)
             stdout.WriteLine($"run {r.RunId} ({r.RepoName}) since {r.StartedAt.ToLocalTime():HH:mm:ss}");
         return ExitCodes.Passed;
+    }
+
+    /// <summary>Without a usable fleet.json or certificate it is a configuration error; else the fleet did not answer.</summary>
+    private static int NoClientExit(string? fleetFile)
+    {
+        try
+        {
+            using var _ = FleetTls.Load(FleetConfig.Load(fleetFile).TlsDir);
+            return ExitCodes.Failed;
+        }
+        catch (Exception ex) when (ex is FleetConfigException or FleetCertException) { return ExitCodes.Usage; }
     }
 
     /// <summary>offline (its silo left), stale (no status for 15 s) or online.</summary>
@@ -160,7 +180,13 @@ public static class FleetCommand
     {
         await using var c = await ClientAsync(fleetFile, log, ct);
         if (c is null)
-            return ExitCodes.Failed;
+            return NoClientExit(fleetFile);
+        var known = (await c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines()).Where(m => m.Online).Select(m => m.Status.Name).ToList();
+        if (!known.Contains(machine))
+        {
+            log.WriteLine($"flock: no machine '{machine}' online (online: {(known.Count == 0 ? "none" : string.Join(", ", known))})");
+            return ExitCodes.Usage;
+        }
         await c.Grains.GetGrain<IMachineGrain>(machine).SetDrain(!off);
         stdout.WriteLine(off ? $"{machine} takes shards again" : $"{machine} finishes what it runs and takes no new shards (undo: --off)");
         return ExitCodes.Passed;
@@ -227,12 +253,19 @@ public static class FleetCommand
         return Path.GetFileNameWithoutExtension(process) == "dotnet" && !string.IsNullOrEmpty(entry) ? [process, entry] : [process];
     }
 
-    public static async Task<int> InstallAgentAsync(string? fleetFile, bool start, bool print, TextWriter stdout, TextWriter log, CancellationToken ct)
+    public static async Task<int> InstallAgentAsync(string? fleetFile, bool start, bool print, TextWriter stdout, TextWriter log, CancellationToken ct,
+        int? slots = null, bool? transient = null)
     {
         fleetFile = Path.GetFullPath(fleetFile ?? FleetConfig.DefaultPath);
+        if (slots < 1)
+        {
+            log.WriteLine("flock: --slots must be at least 1");
+            return ExitCodes.Usage;
+        }
+        FleetConfig cfg;
         try
         {
-            var cfg = FleetConfig.Load(fleetFile);
+            cfg = FleetConfig.Load(fleetFile);
             using var _ = FleetTls.Load(cfg.TlsDir);
         }
         catch (Exception ex) when (ex is FleetConfigException or FleetCertException)
@@ -245,6 +278,11 @@ public static class FleetCommand
         {
             await stdout.WriteAsync(unit);
             return ExitCodes.Passed;
+        }
+        if ((slots is not null && slots != cfg.Slots) || (transient is not null && transient != cfg.Transient))
+        {
+            AtomicFile.Write(fleetFile, WithSettings(await File.ReadAllTextAsync(fleetFile, ct), slots, transient));
+            stdout.WriteLine($"{fleetFile}: {Scheduler.Plural(slots ?? cfg.Slots, "slot")}{(transient ?? cfg.Transient ? ", transient" : "")}");
         }
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "systemd", "user");
         Directory.CreateDirectory(dir);
@@ -281,8 +319,53 @@ public static class FleetCommand
             log.WriteLine("flock: systemctl not found; this machine has no systemd. Run `flock agent` from your init system instead.");
             return ExitCodes.Failed;
         }
-        stdout.WriteLine("to keep it running while you are logged out: sudo loginctl enable-linger $USER (once)");
+        AddMachine.PrintRootSteps(stdout, cfg.Name ?? "this machine", await OwnRootStepsAsync(cfg, ct));
         return ExitCodes.Passed;
+    }
+
+    /// <summary>A fleet.json with other slots or another transient; everything else stays (comments go).</summary>
+    public static string WithSettings(string json, int? slots, bool? transient)
+    {
+        var cfg = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsObject();
+        if (slots is not null)
+            cfg["slots"] = slots;
+        if (transient is not null)
+            cfg["transient"] = transient;
+        return cfg.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+    }
+
+    /// <summary>What this machine needs as root to run an agent: what add-machine prints for the others.</summary>
+    private static async Task<IReadOnlyList<RootStep>> OwnRootStepsAsync(FleetConfig cfg, CancellationToken ct)
+    {
+        var here = new Remote(new HostConfig(cfg.Name ?? "local", null, 1));
+        var steps = new List<RootStep>();
+        if (await HostSetup.InventoryAsync(here, HostSetup.InstallDir, ct) is { Ok: true } inventory)
+            steps.AddRange(HostSetup.DockerSteps(HostSetup.ParseInventory(inventory.StdOut)));
+        if (await here.RunScriptAsync(AddMachine.ProbeScript(here), ct) is { Ok: true } probe)
+        {
+            var p = MachineProbe.Parse(probe.StdOut);
+            steps.AddRange(AddMachine.RootStepsFor(p, cfg.SiloPort, cfg.GatewayPort, firewall: true));
+            AddMachine.AddGroupRestart(steps, p);
+        }
+        return steps;
+    }
+
+    /// <summary>True when this machine's agent unit is running.</summary>
+    internal static async Task<bool> AgentRunsAsync(CancellationToken ct)
+    {
+        try { return (await Systemctl(["--user", "is-active", "--quiet", "flock-agent.service"], ct)).ExitCode == 0; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    /// <summary>Restarts this machine's agent unit; null when it worked, else why not.</summary>
+    internal static async Task<string?> RestartAgentAsync(CancellationToken ct)
+    {
+        try
+        {
+            var r = await Systemctl(["--user", "restart", "flock-agent.service"], ct);
+            return r.ExitCode == 0 ? null : r.StandardError.Trim();
+        }
+        catch (System.ComponentModel.Win32Exception) { return "no systemctl here"; }
     }
 
     private static Task<CliWrap.Buffered.BufferedCommandResult> Systemctl(string[] args, CancellationToken ct) =>
@@ -335,7 +418,7 @@ public static class FleetCommand
             tls.Dispose();
             if (ct.IsCancellationRequested)
                 throw;
-            var why = ex is OperationCanceledException ? "no gateway of this fleet protocol answered within 20 s" : AgentCommand.FirstLine(ex);
+            var why = ex is OperationCanceledException ? "no gateway of this fleet protocol answered within 20 s" : AgentCommand.FirstLine(ex).Split(" - Last Connection Exception")[0];
             log.WriteLine($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {why}");
             return null;
         }

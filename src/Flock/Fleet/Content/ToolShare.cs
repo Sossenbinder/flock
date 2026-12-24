@@ -1,7 +1,7 @@
 namespace Flock.Fleet;
 
 /// <summary>
-/// A Playwright browser from a peer instead of Playwright's CDN (docs/fleet.md, "Networking"). A run that requires one
+/// A Playwright browser from a peer instead of Playwright's CDN (docs/fleet-design.md, "Networking"). A run that requires one
 /// (<c>~/.cache/ms-playwright/&lt;browser&gt;-&lt;build&gt;</c>, <see cref="ToolInstaller.PlaywrightBrowser"/>) gets it
 /// copied from a machine that has that exact folder, before the agent would install it with Playwright's CLI. Only
 /// Playwright cache folders are offered: a requirement comes from the repository, and a peer must not hand out any other

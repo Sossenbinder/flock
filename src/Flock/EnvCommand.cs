@@ -148,11 +148,34 @@ public static class EnvCommand
         return false;
     }
 
+    /// <summary>
+    /// The SSH hosts of hosts.json, the machines <c>flock fleet add-machine</c> set up (machines.json), each once, and this
+    /// machine; with <c>--hosts-file</c> only that file's.
+    /// </summary>
+    private static IReadOnlyList<HostConfig> Known(string? hostsFile)
+    {
+        if (hostsFile is not null)
+            return Hosts.Load(hostsFile);
+        IReadOnlyList<Fleet.RegisteredMachine> machines;
+        try { machines = Fleet.MachineRegistry.Load(null); }
+        catch (Fleet.FleetConfigException) { machines = []; }
+        return WithHere(File.Exists(Hosts.DefaultPath) ? Hosts.Load() : [], machines);
+    }
+
+    public static IReadOnlyList<HostConfig> WithHere(IReadOnlyList<HostConfig> hosts, IReadOnlyList<Fleet.RegisteredMachine> machines)
+    {
+        List<HostConfig> all = [.. hosts, .. machines.Where(m => hosts.All(h => h.Name != m.Name)).Select(m => new HostConfig(m.Name, m.Ssh, 1))];
+        var here = Hosts.ImplicitLocal();
+        if (!all.Any(h => h.IsLocal || h.Name == here.Name))
+            all.Add(here);
+        return all;
+    }
+
     private static IReadOnlyList<HostConfig>? SelectHosts(string? hostsFile, IReadOnlyList<string>? names, TextWriter log)
     {
         try
         {
-            return Hosts.Select(Hosts.Load(hostsFile), names);
+            return Hosts.Select(Known(hostsFile), names);
         }
         catch (HostsConfigException ex)
         {

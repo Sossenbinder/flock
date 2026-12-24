@@ -66,7 +66,8 @@ public static class ToolInstaller
         IReadOnlyDictionary<string, string?>? env = null)
     {
         var notes = new List<string>();
-        var browsers = missing.Select(r => (Requirement: r, Browser: PlaywrightBrowser(r))).Where(x => x.Browser is not null).ToList();
+        // One that is here and lacks system libraries is not installed again: that needs root.
+        var browsers = missing.Select(r => (Requirement: r, Browser: PlaywrightBrowser(r))).Where(x => x.Browser is not null && tools.MissingLibraries(x.Requirement).Count == 0).ToList();
         if (browsers.Count > 0)
         {
             // Every CLI found: test projects on different Playwright versions want different browser builds.
@@ -96,8 +97,11 @@ public static class ToolInstaller
         tools.Forget(missing);
         var still = tools.Missing(missing);
         var installed = missing.Except(still, StringComparer.Ordinal).ToList();
-        foreach (var r in still.Where(r => PlaywrightBrowser(r) is null))
-            notes.Add($"{r}: needs installing by hand (root; flock fleet doctor prints the command)");
+        foreach (var r in still)
+            if (PlaywrightBrowser(r) is null)
+                notes.Add($"{r}: needs installing by hand (root; flock fleet doctor prints the command)");
+            else if (tools.MissingLibraries(r) is { Count: > 0 } libraries)
+                notes.Add($"{r}: cannot start without {string.Join(", ", libraries)} (root; flock fleet doctor prints the command)");
         return new Result(installed, still, notes);
     }
 }

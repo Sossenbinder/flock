@@ -54,15 +54,16 @@ public sealed record ContentChunk(string Id, long Offset, long Total, byte[] Dat
 }
 
 /// <summary>A request for bytes <see cref="Offset"/>.. of a blob.</summary>
+/// <param name="Max">On the first request of a call: the most raw bytes the whole answer may carry (0: <see cref="ContentStore.MaxReadBytes"/>).</param>
 [GenerateSerializer, Immutable]
-public sealed record ContentRead(string Id, long Offset);
+public sealed record ContentRead(string Id, long Offset, int Max = 0);
 
 /// <summary>What a <see cref="ContentStore.Put"/> did: blobs now complete in the store, and blobs to send again from offset 0.</summary>
 [GenerateSerializer, Immutable]
 public sealed record PutResult(string[] Completed, string[] Restart);
 
 /// <summary>
-/// A machine's content-addressed store (docs/fleet.md, "Code and results"): <c>&lt;flock home&gt;/store/objects/ab/cdef…</c>,
+/// A machine's content-addressed store (docs/fleet-design.md, "Code and results"): <c>&lt;flock home&gt;/store/objects/ab/cdef…</c>,
 /// one file per blob, named by its <see cref="ContentId"/>. Shared by every repository and worktree of the machine.
 /// A blob arrives in order, chunk by chunk, into <c>tmp/&lt;id&gt;.&lt;writer&gt;</c>; it enters the store only once
 /// its id checks out, so whatever is in <c>objects/</c> is complete and correct. Thread-safe.
@@ -89,6 +90,13 @@ public sealed class ContentStore
     public string Root { get; }
     private string ObjectsDir => Path.Combine(Root, "objects");
     private string TmpDir => Path.Combine(Root, "tmp");
+
+    /// <summary>The store may be deleted to free the disk while its agent runs; it is a cache, and fills again.</summary>
+    private string TmpFile(string name)
+    {
+        Directory.CreateDirectory(TmpDir);
+        return Path.Combine(TmpDir, name);
+    }
 
     /// <summary>When the store last received bytes: an agent waiting for content gives up only after a quiet spell.</summary>
     public DateTimeOffset LastWrite => new(Interlocked.Read(ref _lastWriteTicks), TimeSpan.Zero);
@@ -174,7 +182,7 @@ public sealed class ContentStore
     {
         if (Has(chunk.Id))
             return true;
-        var tmp = Path.Combine(TmpDir, $"{chunk.Id}.{writer}");
+        var tmp = TmpFile($"{chunk.Id}.{writer}");
         lock (_writing.GetOrAdd(tmp, _ => new object()))
         {
             var result = AppendLocked(tmp, chunk);
@@ -225,13 +233,13 @@ public sealed class ContentStore
     }
 
     /// <summary>
-    /// Answers reads, in order, until about <see cref="MaxReadBytes"/> of raw bytes are packed: a blob's next piece, or a
+    /// Answers reads, in order, until about <see cref="MaxReadBytes"/> (or what the caller asked for) of raw bytes are packed: a blob's next piece, or a
     /// chunk with <see cref="ContentChunk.Total"/> -1 when the store lacks it.
     /// </summary>
     public ContentChunk[] Read(IReadOnlyList<ContentRead> reads)
     {
         var result = new List<ContentChunk>();
-        var budget = MaxReadBytes;
+        var budget = reads is [{ Max: > 0 } first, ..] ? Math.Min(first.Max, MaxReadBytes) : MaxReadBytes;
         foreach (var r in reads)
         {
             if (budget <= 0)
@@ -256,14 +264,14 @@ public sealed class ContentStore
     /// <summary>How many bytes of <paramref name="id"/> the writer has sent so far (0 when none): where it goes on.</summary>
     public long Partial(string writer, string id)
     {
-        var tmp = Path.Combine(TmpDir, $"{id}.{writer}");
+        var tmp = TmpFile($"{id}.{writer}");
         return IsWriter(writer) && ContentId.IsValid(id) && File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
     }
 
     /// <summary>Adds a local file (a TRX result) to the store and returns its id.</summary>
     public string Add(string path)
     {
-        var tmp = Path.Combine(TmpDir, $"{Guid.NewGuid():N}.add");
+        var tmp = TmpFile($"{Guid.NewGuid():N}.add");
         File.Copy(path, tmp);
         var id = ContentId.OfFile(tmp);
         if (!Commit(tmp, id))
@@ -285,7 +293,7 @@ public sealed class ContentStore
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         if (OperatingSystem.IsWindows() || Link(path, target) != 0)
         {
-            var tmp = Path.Combine(TmpDir, $"{Guid.NewGuid():N}.add");
+            var tmp = TmpFile($"{Guid.NewGuid():N}.add");
             File.Copy(path, tmp);
             if (!Commit(tmp, id))
                 throw new IOException($"'{path}' changed while it was added to the store");
@@ -315,7 +323,7 @@ public sealed class ContentStore
         var id = ContentId.Of(data);
         if (Has(id))
             return id;
-        var tmp = Path.Combine(TmpDir, $"{Guid.NewGuid():N}.add");
+        var tmp = TmpFile($"{Guid.NewGuid():N}.add");
         File.WriteAllBytes(tmp, data);
         Commit(tmp, id);
         return id;
@@ -329,6 +337,8 @@ public sealed class ContentStore
     {
         var now = DateTime.UtcNow;
         var deleted = 0;
+        Directory.CreateDirectory(ObjectsDir);
+        Directory.CreateDirectory(TmpDir);
         foreach (var file in new DirectoryInfo(ObjectsDir).EnumerateFiles("*", SearchOption.AllDirectories))
         {
             var id = file.Directory!.Name + file.Name;

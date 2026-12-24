@@ -353,4 +353,20 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
         Assert.False(await machine.Report(status));
         Assert.False(Assert.Single(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines(), m => m.Status.Name == "m-status").Status.Draining);
     }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_new_activation_of_the_machines_grain_takes_the_drain_from_the_agent()
+    {
+        // Orleans ends the activation when another machine's silo stops; the agent goes on reporting what it remembers.
+        var status = new MachineStatus("m-drained", fixture.Cluster.Primary!.SiloAddress.ToParsableString(), "test", FleetProtocol.Version,
+            4, 0.25, 8000, 6000, 2, 1, true, "10.0.100", [], [], DateTimeOffset.UtcNow, Draining: true);
+        var machine = Grains.GetGrain<IMachineGrain>("m-drained");
+        Assert.True(await machine.Report(status));
+        await machine.SetDrain(false);
+        Assert.False(await machine.Report(status)); // the owner's word counts, not a report that was under way
+
+        var undrained = Grains.GetGrain<IMachineGrain>("m-undrained");
+        await undrained.SetDrain(false);
+        Assert.False(await undrained.Report(status with { Name = "m-undrained" }));
+    }
 }

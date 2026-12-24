@@ -9,7 +9,7 @@ public sealed record SyncReport(string Machine, int Files, int AlreadyThere, lon
     IReadOnlyList<string>? PeerErrors = null);
 
 /// <summary>
-/// The client's half of getting a run's snapshot onto the machines in it (docs/fleet.md, "Code and results"). For each
+/// The client's half of getting a run's snapshot onto the machines in it (docs/fleet-design.md, "Code and results"). For each
 /// machine that joins, it asks the machine's <see cref="IContentGrain"/> what it lacks, then, round by round, has it
 /// copy from a peer what a peer already has, waits for what this client is sending another machine right now, and
 /// sends the rest itself. So each blob leaves the client once per run and travels on machine to machine. Every call
@@ -18,7 +18,7 @@ public sealed record SyncReport(string Machine, int Files, int AlreadyThere, lon
 /// </summary>
 public sealed class ContentDistribution
 {
-    /// <summary>Raw bytes per <see cref="IContentGrain.Put"/> call.</summary>
+    /// <summary>The most raw bytes per <see cref="IContentGrain.Put"/> call (<see cref="Pace"/>).</summary>
     public const int ChunkBytes = 1 << 20;
 
     /// <summary>Uploads to one machine run in this many lanes, each its own sequence of calls.</summary>
@@ -261,6 +261,7 @@ public sealed class ContentDistribution
         if (ids.Count == 0)
             return 0;
         var grain = _grains.GetGrain<IContentGrain>(machine);
+        var pace = new Pace(ChunkBytes);
         var lanes = ids.Select((id, i) => (id, i)).GroupBy(x => x.i % Lanes, x => x.id).Select(async lane =>
         {
             await using var reader = new BlobReader(_repoRoot);
@@ -274,7 +275,9 @@ public sealed class ContentDistribution
             {
                 if (batch.Count == 0)
                     return;
+                var started = Stopwatch.GetTimestamp();
                 var r = await grain.Put(_writer, [.. batch]);
+                pace.Observe(batch.Sum(c => (long)c.Data.Length), Stopwatch.GetElapsedTime(started));
                 batch.Clear();
                 batchBytes = 0;
                 lock (_gate)
@@ -295,7 +298,7 @@ public sealed class ContentDistribution
             {
                 ct.ThrowIfCancellationRequested();
                 restarted.Remove(id);
-                await foreach (var (offset, total, data) in ReadAsync(reader, id, ct))
+                await foreach (var (offset, total, data) in ReadAsync(reader, id, pace.Bytes, ct))
                 {
                     // Told to start this blob again while sending it: the rest of it is read (git's stream stays in
                     // step) but not sent; it goes again from 0 once its turn comes.
@@ -304,7 +307,7 @@ public sealed class ContentDistribution
                     batch.Add(ContentChunk.Pack(id, offset, total, data.Span));
                     batchBytes += data.Length;
                     sent += data.Length;
-                    if (batchBytes >= ChunkBytes)
+                    if (batchBytes >= pace.Bytes)
                         await FlushAsync();
                 }
                 if (queue.Count == 0)
@@ -316,20 +319,20 @@ public sealed class ContentDistribution
         return (await Task.WhenAll(lanes)).Sum();
     }
 
-    private async IAsyncEnumerable<(long Offset, long Total, ReadOnlyMemory<byte> Data)> ReadAsync(BlobReader reader, string id,
+    private async IAsyncEnumerable<(long Offset, long Total, ReadOnlyMemory<byte> Data)> ReadAsync(BlobReader reader, string id, int pieceBytes,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         if (id == ManifestId)
         {
-            for (var o = 0; o < _manifestBytes.Length || o == 0; o += ChunkBytes)
+            for (var o = 0; o < _manifestBytes.Length || o == 0; o += pieceBytes)
             {
-                yield return (o, _manifestBytes.Length, _manifestBytes.AsMemory(o, Math.Min(ChunkBytes, _manifestBytes.Length - o)));
+                yield return (o, _manifestBytes.Length, _manifestBytes.AsMemory(o, Math.Min(pieceBytes, _manifestBytes.Length - o)));
                 if (_manifestBytes.Length == 0)
                     break;
             }
             yield break;
         }
-        await foreach (var piece in reader.ReadAsync(id, ChunkBytes, ct))
+        await foreach (var piece in reader.ReadAsync(id, pieceBytes, ct))
             yield return piece;
     }
 }

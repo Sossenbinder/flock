@@ -43,19 +43,43 @@ public static class MachineRegistry
         }
     }
 
+    /// <summary>Machines are updated in parallel, and each records itself.</summary>
+    private static readonly Lock Gate = new();
+
+    /// <summary>Forgets the machine; false when it was not there.</summary>
+    public static bool Remove(string? fleetFile, string name)
+    {
+        lock (Gate)
+        {
+            var list = Load(fleetFile).ToList();
+            if (list.RemoveAll(x => x.Name == name) == 0)
+                return false;
+            Write(fleetFile, list);
+            return true;
+        }
+    }
+
     /// <summary>Adds the machine, or replaces the entry of that name (keeping a repo it had when none is given).</summary>
     public static void Upsert(string? fleetFile, RegisteredMachine m)
     {
-        var list = Load(fleetFile).ToList();
-        var old = list.FirstOrDefault(x => x.Name == m.Name);
-        list.RemoveAll(x => x.Name == m.Name);
-        list.Add(m with { Repo = m.Repo ?? old?.Repo, Sans = m.Sans is { Count: > 0 } ? m.Sans : old?.Sans, Mac = m.Mac ?? old?.Mac,
-            Broadcast = m.Broadcast ?? old?.Broadcast });
+        lock (Gate)
+        {
+            var list = Load(fleetFile).ToList();
+            var old = list.FirstOrDefault(x => x.Name == m.Name);
+            list.RemoveAll(x => x.Name == m.Name);
+            list.Add(m with
+            {
+                Repo = m.Repo ?? old?.Repo, Sans = m.Sans is { Count: > 0 } ? m.Sans : old?.Sans, Mac = m.Mac ?? old?.Mac, Broadcast = m.Broadcast ?? old?.Broadcast,
+            });
+            Write(fleetFile, list);
+        }
+    }
+
+    private static void Write(string? fleetFile, List<RegisteredMachine> list)
+    {
         var path = PathFor(fleetFile);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var tmp = $"{path}.{Environment.ProcessId}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(list.OrderBy(x => x.Name, StringComparer.Ordinal), Json) + "\n");
-        File.Move(tmp, path, overwrite: true);
+        AtomicFile.Write(path, JsonSerializer.Serialize(list.OrderBy(x => x.Name, StringComparer.Ordinal), Json) + "\n");
     }
 }
 
@@ -113,9 +137,6 @@ public static class FleetUpdate
         IReadOnlyList<RegisteredMachine> registry;
         try { registry = MachineRegistry.Load(fleetFile); }
         catch (FleetConfigException ex) { log($"warning: {ex.Message}"); return; }
-        if (registry.Count == 0 || !File.Exists(Path.Combine(FleetCommand.DefaultCaDir, FleetCerts.CaKey)))
-            return;
-
         if (await OnlineAsync(cfg, tls, fleetFile, log, ct) is not { } online)
             return;
         var (machines, members) = online;
@@ -125,13 +146,97 @@ public static class FleetUpdate
         var busy = Busy(machines);
         foreach (var name in stale.Where(busy.Contains).Order(StringComparer.Ordinal))
             log($"[{name}] runs another flock build but is busy with a run; not updated now (flock fleet update once it is idle)");
-        var todo = registry.Where(m => stale.Contains(m.Name) && !busy.Contains(m.Name)).ToList();
+        stale.ExceptWith(busy);
+        var own = cfg.Name ?? tls.Name;
+        if (stale.Contains(own) && registry.All(m => m.Name != own))
+        {
+            await RestartOwnAgentAsync(own, cfg, tls, fleetFile, log, ct);
+            stale.Remove(own);
+        }
+        foreach (var name in stale.Where(n => registry.All(m => m.Name != n)).Order(StringComparer.Ordinal))
+            log($"[{name}] runs another flock build and was not set up from this machine; update it where it was");
+        var todo = registry.Where(m => stale.Contains(m.Name)).ToList();
         if (todo.Count == 0)
             return;
+        if (!File.Exists(Path.Combine(FleetCommand.DefaultCaDir, FleetCerts.CaKey)))
+        {
+            log($"{string.Join(", ", todo.Select(m => m.Name))}: another flock build; not updated, because the fleet's CA is not in {FleetCommand.DefaultCaDir} (flock fleet update --dir <CA directory>)");
+            return;
+        }
         log($"updating {string.Join(", ", todo.Select(m => m.Name))} to this flock build ({FleetProtocol.FlockVersion}, {FleetProtocol.FlockBuild}); flock fleet update does the same");
         var outcomes = await UpdateAsync(todo, fleetFile, null, 60, (_, _) => { }, ct);
         foreach (var o in outcomes)
             log(o.Ok ? $"[{o.Name}] updated in {o.Seconds:0} s" : $"[{o.Name}] not updated: {o.Problem}");
+    }
+
+    /// <summary>
+    /// This machine's own agent (<c>flock fleet install-agent --start</c>) on an older build: its unit starts the installed
+    /// flock, which is this one by now, so a restart is the update.
+    /// </summary>
+    private static async Task RestartOwnAgentAsync(string name, FleetConfig cfg, FleetTls tls, string? fleetFile, Action<string> log, CancellationToken ct)
+    {
+        var unit = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "systemd", "user", "flock-agent.service");
+        const string byHand = "flock fleet install-agent --start";
+        var text = File.Exists(unit) ? await File.ReadAllTextAsync(unit, ct) : "";
+        // The unit may also run an agent of another fleet (--fleet-file).
+        if (!text.Contains(FleetCommand.CurrentFlockCommand()[^1], StringComparison.Ordinal)
+            || !text.Contains(FleetCommand.Quote($"FLOCK_FLEET_FILE={Path.GetFullPath(fleetFile ?? FleetConfig.DefaultPath)}", exec: false), StringComparison.Ordinal))
+        {
+            log($"[{name}] this machine's own agent runs another flock build; {byHand} updates it");
+            return;
+        }
+        log($"[{name}] restarting this machine's own agent on the new build");
+        if (await FleetCommand.RestartAgentAsync(ct) is { } problem)
+        {
+            log($"[{name}] could not restart it ({problem}); {byHand} does it");
+            return;
+        }
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(40))
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            if (await OnlineAsync(cfg, tls, fleetFile, _ => { }, ct) is { } online && Current(online.Machines).Contains(name))
+            {
+                log($"[{name}] updated in {sw.Elapsed.TotalSeconds:0} s");
+                return;
+            }
+        }
+        log($"[{name}] restarted, but it is not back in the fleet yet (journalctl --user -u flock-agent)");
+    }
+
+    /// <summary>
+    /// <c>flock fleet remove-machine</c>: stops its agent for good and forgets it. A machine that cannot be reached is only
+    /// forgotten; its certificate stays valid until it expires, there is no revocation list.
+    /// </summary>
+    public static async Task<int> RemoveAsync(string? fleetFile, string name, TextWriter stdout, TextWriter log, CancellationToken ct)
+    {
+        RegisteredMachine? m;
+        try { m = MachineRegistry.Load(fleetFile).FirstOrDefault(x => x.Name == name); }
+        catch (FleetConfigException ex) { log.WriteLine($"flock: {ex.Message}"); return ExitCodes.Usage; }
+        if (m is null)
+        {
+            log.WriteLine($"flock: {name} is not in {MachineRegistry.PathFor(fleetFile)}");
+            return ExitCodes.Usage;
+        }
+        var remote = new Remote(new HostConfig(m.Name, m.Ssh, 1));
+        var r = await remote.RunScriptAsync(remote.NewScript().Line("""
+            systemctl --user disable --now flock-agent.service >/dev/null 2>&1
+            rm -f "$HOME/.config/systemd/user/flock-agent.service"; systemctl --user daemon-reload >/dev/null 2>&1
+            s="$HOME/.local/state/flock/agent.pid"
+            if [ -s "$s" ] && grep -qa Flock.dll "/proc/$(cat "$s")/cmdline" 2>/dev/null; then kill "$(cat "$s")"; fi
+            # Added again later, it takes shards.
+            h="$(sed -n 's/.*"flockHome": *"\([^"]*\)".*/\1/p' "$HOME/.config/flock/fleet.json" 2>/dev/null)"
+            h="${h:-~/.flock}"; rm -f "${h/#\~/$HOME}/drained"
+            # The machine with the CA runs flock test with these: only its agent goes.
+            [ -e "$HOME/.config/flock/fleet-ca/ca.key" ] || rm -rf "$HOME/.config/flock/fleet" "$HOME/.config/flock/fleet.json"
+            rm -f "$s"
+            """), ct);
+        MachineRegistry.Remove(fleetFile, name);
+        if (r.Ok)
+            stdout.WriteLine($"{name}: agent stopped, its certificate and fleet.json deleted there, and forgotten here. Left there: ~/.flock (worktrees, caches), ~/.local/share/flock, ~/.dotnet");
+        else
+            stdout.WriteLine($"{name}: forgotten here, but not reachable ({r.ErrorText.Split('\n')[0]}): its agent, if it still runs, stays in the fleet. There: systemctl --user disable --now flock-agent, and delete ~/.config/flock/fleet");
+        return ExitCodes.Passed;
     }
 
     /// <summary>The machines (with their build) and membership rows the store knows of, or null when it cannot be read.</summary>

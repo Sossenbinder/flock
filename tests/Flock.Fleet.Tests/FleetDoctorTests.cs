@@ -38,4 +38,26 @@ public sealed class FleetDoctorTests : IDisposable
         Assert.Equal(ExitCodes.Usage, await FleetDoctor.RunAsync(fleetFile, ["nope"], stdout, stderr, CancellationToken.None));
         Assert.Contains("not in", stderr.ToString());
     }
+
+    [Fact]
+    public void The_stores_and_this_machines_certificates_are_checked_too()
+    {
+        var now = new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        Assert.Equal("answers at s:6390; certificates valid until 2027-06-01", FleetDoctor.StoreCheck("s:6390", now.AddYears(1), new(2027, 6, 1, 0, 0, 0, TimeSpan.Zero), now).Detail);
+        var ending = FleetDoctor.StoreCheck("s:6390", now.AddDays(20), now.AddYears(1), now);
+        Assert.False(ending.Ok);
+        Assert.Equal("answers at s:6390, but its certificate expires on 2027-01-21", ending.Detail);
+        Assert.Contains("init --store-ssh", ending.Fix);
+        Assert.False(FleetDoctor.StoreCheck("s:6390", null, now.AddDays(3), now).Ok);
+    }
+
+    [Fact]
+    public void Installing_the_agent_changes_only_the_settings_it_is_given()
+    {
+        const string before = """{ "clusterId": "home", /* mine */ "slots": 1, "flockHome": "/data", }""";
+        var after = System.Text.Json.JsonDocument.Parse(FleetCommand.WithSettings(before, 3, null)).RootElement;
+        Assert.Equal((3, "/data"), (after.GetProperty("slots").GetInt32(), after.GetProperty("flockHome").GetString()));
+        Assert.False(after.TryGetProperty("transient", out _));
+        Assert.True(System.Text.Json.JsonDocument.Parse(FleetCommand.WithSettings(before, null, true)).RootElement.GetProperty("transient").GetBoolean());
+    }
 }

@@ -143,7 +143,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         // that tool itself after the build (Playwright's browsers, ToolInstaller).
         var lacking = missing?.Where(t => ToolInstaller.PlaywrightBrowser(t) is null).ToArray() ?? [];
         if (lacking.Length > 0 && state.Shards.All(s => s.Requires is { Length: > 0 } r && r.Any(lacking.Contains)))
-            return Refuse(machine, $"lacks {string.Join(", ", lacking)}, which every shard requires");
+            return Refuse(machine, $"lacks {string.Join(", ", lacking)}, which every shard requires (flock fleet doctor prints how to get it)");
 
         state.Machines[machine] = new RunMachine
         {

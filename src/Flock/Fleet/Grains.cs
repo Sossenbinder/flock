@@ -21,7 +21,10 @@ public interface IFleetGrain : IGrainWithStringKey
 /// <summary>One machine (key: its name). Its agent reports the machine's live resources here every few seconds.</summary>
 public interface IMachineGrain : IGrainWithStringKey
 {
-    /// <summary>Returns whether the machine should stop taking new shards (<c>flock fleet drain</c>).</summary>
+    /// <summary>
+    /// Returns whether the machine should stop taking new shards (<c>flock fleet drain</c>): what <see cref="SetDrain"/> said
+    /// last, or, when this activation has not heard it, what the agent remembers (<see cref="MachineStatus.Draining"/>).
+    /// </summary>
     Task<bool> Report(MachineStatus status);
 
     Task<MachineStatus?> GetStatus();
@@ -126,13 +129,16 @@ public sealed class FleetGrain(
 public sealed class MachineGrain(IGrainFactory grains) : Grain, IMachineGrain
 {
     private MachineStatus? _status;
-    private bool _drain;
+    // Null until someone says: Orleans also ends this activation when the silo that listed it in the grain directory stops,
+    // which may be any other machine's, and a machine must not go back to work because another one restarted.
+    private bool? _drain;
 
     public async Task<bool> Report(MachineStatus status)
     {
-        _status = status with { Draining = _drain };
+        var drain = _drain ??= status.Draining;
+        _status = status with { Draining = drain };
         await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).ReportMachine(_status);
-        return _drain;
+        return drain;
     }
 
     public Task<MachineStatus?> GetStatus() => Task.FromResult(_status);

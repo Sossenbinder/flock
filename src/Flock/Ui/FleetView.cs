@@ -77,7 +77,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
     {
         var path = fleetFile ?? FleetConfig.DefaultPath;
         if (!File.Exists(path))
-            return FleetSnapshot.Unavailable($"this machine is not in a fleet ({path} does not exist; docs/fleet.md: flock fleet init)");
+            return FleetSnapshot.Unavailable($"this machine is not in a fleet ({path} does not exist; see docs/fleet.md)");
         // machines.json also when the fleet cannot be reached: waking the machine that holds the store may be the fix.
         var snapshot = await ReadFleetAsync(ct);
         return WithRegistry(snapshot, Registry(), _wakeOnRun);

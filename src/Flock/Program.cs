@@ -41,6 +41,8 @@ test.Validators.Add(r =>
 {
     if (new[] { r.GetValue(fleetOption), r.GetValue(sshOption), r.GetValue(localOption) }.Count(x => x) > 1)
         r.AddError("--fleet, --ssh and --local exclude each other");
+    else if (r.GetValue(fleetFileOption) is not null && (r.GetValue(sshOption) || r.GetValue(localOption)))
+        r.AddError("--fleet-file means --fleet; it does not go with --ssh or --local");
 });
 test.SetAction((parse, ct) =>
 {
@@ -65,6 +67,11 @@ test.SetAction((parse, ct) =>
 var portOption = new Option<int>("--port") { Description = "Port to listen on", DefaultValueFactory = _ => UiCommand.DefaultPort };
 var lanOption = new Option<bool>("--lan") { Description = "Listen on all interfaces (0.0.0.0) instead of 127.0.0.1" };
 var ui = new Command("ui", "Serve the web view of runs, history and the fleet; on loopback it can also start and stop runs and drain machines") { portOption, lanOption };
+portOption.Validators.Add(r =>
+{
+    if (r.Tokens.Count == 1 && int.TryParse(r.Tokens[0].Value, out var p) && p is < 0 or > 65535)
+        r.AddError($"--port {p} is not a port");
+});
 ui.SetAction((parse, ct) =>
     UiCommand.RunAsync(new UiOptions(parse.GetValue(portOption), parse.GetValue(lanOption))
         { Fleet = new OrleansFleetSource(parse.GetValue(fleetFileOption)), FleetFile = parse.GetValue(fleetFileOption) }, Console.Out, Console.Error, ct));
@@ -129,7 +136,7 @@ fleetInit.SetAction((parse, ct) =>
             parse.GetValue(initStoreHostOption), parse.GetValue(initStorePortOption), parse.GetValue(fleetFileOption)), Console.Out, Console.Error, ct));
 var certNameArg = new Argument<string>("name") { Description = "Machine (or client, or redis) the certificate is for" };
 var certOutOption = new Option<string?>("--out") { Description = "Output directory (default: ./<name>)" };
-var certSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP address (repeatable); git checks it when agents fetch from a client", AllowMultipleArgumentsPerToken = true };
+var certSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP address (repeatable)", AllowMultipleArgumentsPerToken = true };
 var fleetCert = new Command("cert", "Issue a machine certificate signed by the fleet CA") { certNameArg, caDirOption, certOutOption, certSanOption };
 fleetCert.SetAction(parse => Flock.Fleet.FleetCommand.Cert(parse.GetValue(certNameArg)!, parse.GetValue(caDirOption), parse.GetValue(certOutOption),
     parse.GetValue(certSanOption) ?? [], Console.Out, Console.Error));
@@ -142,14 +149,17 @@ fleetDrain.SetAction((parse, ct) => Flock.Fleet.FleetCommand.DrainAsync(parse.Ge
     parse.GetValue(drainOffOption), Console.Out, Console.Error, ct));
 var installStartOption = new Option<bool>("--start") { Description = "Also enable and start it (systemctl --user enable --now)" };
 var installPrintOption = new Option<bool>("--print") { Description = "Only print the unit" };
+var installSlotsOption = new Option<int?>("--slots") { Description = "Shards this machine runs at once; written to fleet.json (default: what it says, else 1)" };
+var installTransientOption = new Option<bool?>("--transient") { Description = "This machine comes and goes (a laptop): never preferred for run coordinators; written to fleet.json" };
 var fleetInstallAgent = new Command("install-agent",
-    "Install flock agent as a systemd user unit (~/.config/systemd/user/flock-agent.service); no root needed") { installStartOption, installPrintOption };
+    "Install flock agent as a systemd user unit (~/.config/systemd/user/flock-agent.service); no root needed") { installStartOption, installPrintOption, installSlotsOption, installTransientOption };
 fleetInstallAgent.SetAction((parse, ct) => Flock.Fleet.FleetCommand.InstallAgentAsync(parse.GetValue(fleetFileOption),
-    parse.GetValue(installStartOption), parse.GetValue(installPrintOption), Console.Out, Console.Error, ct));
+    parse.GetValue(installStartOption), parse.GetValue(installPrintOption), Console.Out, Console.Error, ct,
+    parse.GetValue(installSlotsOption), parse.GetValue(installTransientOption)));
 var addNameArg = new Argument<string>("name") { Description = "The machine's name in the fleet" };
 var addSshOption = new Option<string>("--ssh") { Description = "user@host or ssh://user@host:port (keys must work without prompts)", Required = true };
 var addSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP for its certificate (repeatable)", AllowMultipleArgumentsPerToken = true };
-var addAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach it at (default: first --san IP, else the SSH host)" };
+var addAdvertiseOption = new Option<string?>("--advertise") { Description = "Its LAN address, where other machines reach it (default: what its fleet.json says, else the first --san IP, else the address its SSH host stands for from here)" };
 var addSlotsOption = new Option<int?>("--slots") { Description = "Shards it runs at once (default: what its fleet.json says, else 1)" };
 var addSiloPortOption = new Option<int?>("--silo-port") { Description = $"Default: what its fleet.json says, else {Flock.Fleet.FleetConfig.DefaultSiloPort}" };
 var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Default: what its fleet.json says, else {Flock.Fleet.FleetConfig.DefaultGatewayPort}" };
@@ -181,6 +191,9 @@ var fleetUpdate = new Command("update",
 };
 fleetUpdate.SetAction((parse, ct) => Flock.Fleet.FleetUpdate.CommandAsync(parse.GetValue(fleetFileOption), parse.GetValue(updateNamesArg) ?? [],
     parse.GetValue(caDirOption), parse.GetValue(addJoinWaitOption), Console.Out, Console.Error, ct, parse.GetValue(updateForceOption)));
+var removeNameArg = new Argument<string>("machine");
+var fleetRemove = new Command("remove-machine", "Take a machine out of the fleet: stop its agent, delete its certificate and fleet.json there, and forget it here") { removeNameArg };
+fleetRemove.SetAction((parse, ct) => Flock.Fleet.FleetUpdate.RemoveAsync(parse.GetValue(fleetFileOption), parse.GetValue(removeNameArg)!, Console.Out, Console.Error, ct));
 var doctorNamesArg = new Argument<string[]>("machines") { Description = "Only these machines (default: every machine in machines.json)", Arity = ArgumentArity.ZeroOrMore };
 var fleetDoctor = new Command("doctor",
     "Check every machine add-machine set up (store, SSH, agent build, .NET and tools for the repository here, Docker, linger, ports, disk, clock) and print the exact fixes")
@@ -202,7 +215,7 @@ fleetWake.SetAction((parse, ct) => Flock.Fleet.WakeOnLan.CommandAsync(parse.GetV
     parse.GetValue(wakePortOption), Console.Out, Console.Error, ct));
 var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
 {
-    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetDoctor, fleetTraffic, fleetWake,
+    fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetRemove, fleetDoctor, fleetTraffic, fleetWake,
 };
 
 var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };
@@ -230,4 +243,24 @@ void OnInterrupt(PosixSignalContext ctx)
 using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnInterrupt);
 using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnInterrupt);
 
-return await root.Parse(args).InvokeAsync(new InvocationConfiguration { ProcessTerminationTimeout = null }, cts.Token);
+var parsed = root.Parse(args);
+try
+{
+    var code = await parsed.InvokeAsync(new InvocationConfiguration { ProcessTerminationTimeout = null, EnableDefaultExceptionHandler = false }, cts.Token);
+    // A mistyped command is not a failed test run: 2, as for every other usage error.
+    return parsed.Errors.Count > 0 ? ExitCodes.Usage : code;
+}
+catch (OperationCanceledException) when (cts.IsCancellationRequested)
+{
+    return ExitCodes.Cancelled;
+}
+catch (Exception ex) when (ex is Flock.Fleet.FleetConfigException or Flock.Fleet.FleetCertException or HostsConfigException or PlanException or GitException)
+{
+    Console.Error.WriteLine($"flock: {ex.Message}");
+    return ExitCodes.Usage;
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"flock: unexpected error, please report it:\n{ex}");
+    return ExitCodes.Failed;
+}

@@ -15,7 +15,14 @@ public sealed record InitOptions(
     string? StoreSsh = null,
     string? StoreHost = null,
     int StorePort = 6390,
-    string? FleetFile = null);
+    string? FleetFile = null)
+{
+    /// <summary>The command that finishes the job once the root steps are done (add-machine --store runs this too).</summary>
+    public string Rerun { get; init; } = "flock fleet init --store-ssh …, as before";
+
+    /// <summary>Add-machine's list: root steps go there, to be printed as one line with its own, instead of being printed here.</summary>
+    public List<RootStep>? RootSteps { get; init; }
+}
 
 /// <summary>
 /// <c>flock fleet init</c> with <c>--advertise</c> and <c>--store-ssh</c>: everything the machine holding the CA needs in
@@ -53,7 +60,7 @@ public static class Bootstrap
             var storeHost = o.StoreHost ?? AddMachine.SshHost(o.StoreSsh);
             if (LocalAddressToward(storeHost) is not { } detected)
             {
-                log.WriteLine($"flock: cannot tell this machine's address toward {storeHost}; pass --advertise <this machine's LAN address>");
+                log.WriteLine($"flock: cannot tell this machine's address toward {storeHost}; run flock fleet init --store-ssh {o.StoreSsh} --advertise <this machine's LAN address>");
                 return ExitCodes.Usage;
             }
             stdout.WriteLine($"advertise: {detected} (this machine's address toward {storeHost}; --advertise sets another)");
@@ -92,18 +99,29 @@ public static class Bootstrap
             stdout.WriteLine($"fleet CA: created in {caDir} (keep {FleetCerts.CaKey} on this machine only)");
         }
         using var ca = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(caDir, FleetCerts.CaCert));
-        var root = new List<RootStep>();
+        var root = o.RootSteps ?? [];
+        void PrintRoot()
+        {
+            if (o.RootSteps is null && root.Count > 0)
+                AddMachine.PrintRootSteps(stdout, AddMachine.SshHost(o.StoreSsh!), root, o.StoreSsh);
+        }
 
         string? store = null;
         if (o.StoreSsh is { } ssh)
         {
-            var host = o.StoreHost ?? AddMachine.SshHost(ssh);
+            // The address every machine uses for it: what fleet.json says when that is this machine, else the machine's
+            // address rather than its SSH name, which the others may not know.
+            var name = AddMachine.SshHost(ssh);
+            var known = existing is not null && Text(existing, "redis") is { } r && r.LastIndexOf(':') is > 0 and var colon ? r[..colon] : null;
+            var (address, _) = await AddMachine.AddressAsync(ssh, ct);
+            var host = o.StoreHost ?? (known is not null && (known == name || known == address) ? known : address ?? name);
             store = HostPort(host, o.StorePort);
             var ok = await StartStoreAsync(ssh, host, o.StorePort, caDir, ca, stdout, root, ct);
             if (!ok)
             {
-                Print(stdout, root);
-                log.WriteLine($"flock: Redis is not running on {ssh}; see above");
+                PrintRoot();
+                if (o.RootSteps is null || root.Count == 0)
+                    log.WriteLine($"flock: Redis is not running on {ssh}; see above" + (root.Count > 0 ? $", then run again: {o.Rerun}" : ""));
                 return ExitCodes.Failed;
             }
         }
@@ -118,6 +136,7 @@ public static class Bootstrap
             }
             // Next to the fleet.json it belongs to: for the default file that is ~/.config/flock/fleet, and a fleet.json
             // elsewhere (another fleet, a test) never touches this user's own.
+            var changed = false; // what an agent that runs here has loaded
             var tlsDir = existing is not null && Text(existing, "tlsDir") is { } t ? FleetConfig.ExpandHome(t)
                 : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(fleetFile))!, "fleet");
             var nodeCert = Path.Combine(tlsDir, FleetCerts.NodeCert);
@@ -127,6 +146,7 @@ public static class Bootstrap
                 stdout.WriteLine($"{name}: certificate in {tlsDir} (existing, kept)");
             else
             {
+                changed = File.Exists(nodeCert);
                 FleetCerts.Issue(caDir, tlsDir, name, [advertise]);
                 if (!OperatingSystem.IsWindows())
                     File.SetUnixFileMode(tlsDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -157,6 +177,7 @@ public static class Bootstrap
             else
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(fleetFile)!);
+                changed |= existing is not null;
                 await File.WriteAllTextAsync(fleetFile, json, ct);
                 stdout.WriteLine($"{name}: wrote {fleetFile} (cluster {clusterId}, store {redis}, advertise {advertise}" +
                                  (existing is null ? ")" : "; other settings kept, comments dropped)"));
@@ -168,16 +189,23 @@ public static class Bootstrap
                 var check = await FleetDiagnostics.ReadAsync(config, tls, ct);
                 if (check.StoreProblem is { } p)
                 {
-                    Print(stdout, root);
-                    log.WriteLine($"flock: {p}: {store}");
+                    PrintRoot();
+                    log.WriteLine($"flock: {p}: {store}" + (root.Count > 0 ? "; a firewall there keeps it closed" + (o.RootSteps is null ? $": open it as above, then run again: {o.Rerun}" : "") : ""));
                     return ExitCodes.Failed;
                 }
+                root.Clear(); // it answers from here: no firewall is in the way
                 stdout.WriteLine($"store: answers at {store} with this machine's certificate");
             }
+            // An agent on the old certificate would hold up every other machine's join until the fleet gives up on it.
+            if (changed && Path.GetFullPath(fleetFile) == Path.GetFullPath(FleetConfig.DefaultPath) && await FleetCommand.AgentRunsAsync(ct))
+                stdout.WriteLine(await FleetCommand.RestartAgentAsync(ct) is { } problem
+                    ? $"{name}: restart this machine's agent, it still has the old settings ({problem}): systemctl --user restart flock-agent"
+                    : $"{name}: restarted this machine's agent with them");
         }
 
-        Print(stdout, root);
-        stdout.WriteLine("next: flock fleet add-machine <name> --ssh <user@host> for each machine (and flock fleet install-agent --start here, to run one on this machine too)");
+        PrintRoot();
+        if (o.RootSteps is null)
+            stdout.WriteLine("next: flock fleet add-machine <name> --ssh <user@host> for each machine (and flock fleet install-agent --start here, to run one on this machine too)");
         return ExitCodes.Passed;
     }
 
@@ -223,12 +251,7 @@ public static class Bootstrap
         List<RootStep> root, CancellationToken ct)
     {
         var remote = new Remote(new HostConfig("store", ssh, 1));
-        var probe = await remote.RunScriptAsync(remote.NewScript().Line("""
-            echo "user=$(id -un)"
-            if command -v docker >/dev/null 2>&1; then docker info >/dev/null 2>&1 && echo docker=ok || echo docker=denied; else echo docker=missing; fi
-            if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewall=firewalld
-            elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then echo firewall=ufw
-            elif command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1; then echo firewall=unknown; fi
+        var probe = await remote.RunScriptAsync(remote.NewScript().Line(FirewallProbe).Line("""
             d="$HOME/.config/flock/redis/tls"
             [ -f "$d/node.crt" ] && echo "cert=$(base64 -w0 < "$d/node.crt")"
             [ -s "$d/node.key" ] && echo key=yes
@@ -240,23 +263,27 @@ public static class Bootstrap
             """), ct);
         if (!probe.Ok)
         {
-            stdout.WriteLine($"store: cannot reach {ssh}: {probe.ErrorText}");
+            var (problem, commands) = HostSetup.UnreachableHelp(new HostConfig("store", ssh, 1), probe.ErrorText, $"flock fleet init --store-ssh {ssh}");
+            stdout.WriteLine($"store: cannot reach {ssh}: {problem}");
+            AddMachine.PrintCommands(stdout, commands);
+            return false;
+        }
+        var inventory = await HostSetup.InventoryAsync(remote, HostSetup.InstallDir, ct);
+        if (!inventory.Ok)
+        {
+            stdout.WriteLine($"store: could not look at Docker on {ssh}: {inventory.ErrorText}");
+            return false;
+        }
+        var docker = HostSetup.ParseInventory(inventory.StdOut);
+        if (HostSetup.DockerSteps(docker) is { Count: > 0 } dockerSteps)
+        {
+            stdout.WriteLine($"store: Redis runs in Docker, and {dockerSteps[0].Reason}");
+            root.AddRange(dockerSteps);
             return false;
         }
         var kv = probe.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(l => l.Split('=', 2)).Where(p => p.Length == 2).GroupBy(p => p[0]).ToDictionary(g => g.Key, g => g.Last()[1]);
-        var user = kv.GetValueOrDefault("user", "?");
-        switch (kv.GetValueOrDefault("docker"))
-        {
-            case "missing":
-                root.Add(new RootStep("Redis runs in Docker", "sudo apt-get install -y docker.io && sudo systemctl enable --now docker", $"on {host}"));
-                root.Add(new RootStep("Redis runs in Docker", $"sudo usermod -aG docker {user}   # then run flock fleet init again", $"on {host}"));
-                return false;
-            case "denied":
-                root.Add(new RootStep("this user may not use Docker", $"sudo usermod -aG docker {user}   # then run flock fleet init again", $"on {host}"));
-                return false;
-        }
-        root.AddRange(FirewallSteps(kv.GetValueOrDefault("firewall"), "let the fleet reach Redis", [port], $"on {host}"));
+        root.AddRange(FirewallSteps(kv.GetValueOrDefault("firewall"), "let the fleet reach Redis", [port]));
 
         string caPem = File.ReadAllText(Path.Combine(caDir, FleetCerts.CaCert)), certPem, keyPem;
         var keep = kv.TryGetValue("cert", out var b64) && kv.GetValueOrDefault("key") == "yes" && kv.GetValueOrDefault("keymatch") != "no"
@@ -282,6 +309,7 @@ public static class Bootstrap
         if (!start.Ok)
         {
             stdout.WriteLine($"store: could not start Redis on {ssh}: {start.ErrorText}");
+            root.Clear(); // Docker's own trouble: opening the firewall would not help
             return false;
         }
         var kept = start.StdOut.Contains("redis=kept", StringComparison.Ordinal);
@@ -320,34 +348,29 @@ public static class Bootstrap
         echo redis=started
         """;
 
-    /// <summary>Firewall commands to open <paramref name="ports"/>, for a firewall the probe saw (or could not read without root).</summary>
-    public static IReadOnlyList<RootStep> FirewallSteps(string? firewall, string reason, IReadOnlyList<int> ports, string? where)
+    /// <summary>
+    /// Prints <c>firewall=firewalld|ufw|unknown</c>, or nothing without one that is on. <c>ufw status</c> needs root, its
+    /// configuration does not.
+    /// </summary>
+    public const string FirewallProbe = """
+        if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewall=firewalld
+        elif command -v ufw >/dev/null 2>&1; then
+          if ufw status 2>/dev/null | grep -q "Status: active"; then echo firewall=ufw
+          elif [ -r /etc/ufw/ufw.conf ]; then grep -qiE '^ENABLED="?yes' /etc/ufw/ufw.conf && echo firewall=ufw
+          else echo firewall=unknown; fi
+        fi
+        """;
+
+    /// <summary>The command that opens <paramref name="ports"/>, for the firewall the probe saw (or could not read without root).</summary>
+    public static IReadOnlyList<RootStep> FirewallSteps(string? firewall, string reason, IReadOnlyList<int> ports)
     {
-        var fw = $"sudo firewall-cmd --permanent {string.Join(' ', ports.Select(p => $"--add-port={p}/tcp"))} && sudo firewall-cmd --reload";
         var ufw = $"sudo ufw allow {string.Join(',', ports)}/tcp";
         return firewall switch
         {
-            "firewalld" => [new RootStep(reason, fw, where)],
-            "ufw" => [new RootStep(reason, ufw, where)],
-            "unknown" => [new RootStep($"{reason} (a firewall is installed, but its state is unreadable without root; if it is on)", $"{ufw}   # or: {fw}", where)],
+            "firewalld" => [new RootStep(reason, $"sudo firewall-cmd --permanent {string.Join(' ', ports.Select(p => $"--add-port={p}/tcp"))} && sudo firewall-cmd --reload")],
+            "ufw" => [new RootStep(reason, ufw)],
+            "unknown" => [new RootStep($"{reason} (ufw is installed; whether it is on cannot be read without root, and the rule does no harm if it is off)", ufw)],
             _ => [],
         };
-    }
-
-    private static void Print(TextWriter stdout, IReadOnlyList<RootStep> steps)
-    {
-        if (steps.Count == 0)
-            return;
-        stdout.WriteLine("run these with root (not done by flock):");
-        foreach (var where in steps.DistinctBy(s => s.Command).GroupBy(s => s.Where ?? "here"))
-        {
-            stdout.WriteLine($"  {where.Key}:");
-            foreach (var reason in where.GroupBy(s => s.Reason))
-            {
-                stdout.WriteLine($"    # {reason.Key}");
-                foreach (var s in reason)
-                    stdout.WriteLine($"    {s.Command}");
-            }
-        }
     }
 }

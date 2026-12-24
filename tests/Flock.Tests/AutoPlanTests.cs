@@ -229,6 +229,18 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Misspelled_settings_are_named()
+    {
+        Assert.Equal(["shardSecond", "environment.apphost", "projects.Cloud.Tests.shard"], RepoSettingsFile.UnknownKeys("""
+            { // comment
+              "$schema": "x", "shardSecond": 100, "filter": "a", "environment": { "apphost": "x" }, "projects": { "Cloud.Tests": { "shard": 2, "requires": [] } },
+            }
+            """));
+        Assert.Empty(RepoSettingsFile.UnknownKeys("""{ "repoName": "a", "runsettings": "r", "requires": [], "testProjects": [], "exclude": [], "shardSeconds": 60 }"""));
+        Assert.Empty(RepoSettingsFile.UnknownKeys("not json"));
+    }
+
+    [Fact]
     public async Task Without_fleet_json_or_hosts_json_the_run_stays_on_this_machine()
     {
         using var tmp = new TempDir();
@@ -312,4 +324,12 @@ public sealed class AutoPlanTests
         p.Observe(new RunEvent { Type = EventTypes.ShardTimedOut, Shard = "b" });
         Assert.StartsWith("progress: 3 of 4 shards done (2 failed), 0 running", p.Line(TimeSpan.Zero));
     }
+
+    [Theory]
+    [InlineData("""{ "test": { "runner": "Microsoft.Testing.Platform" } }""", true)]
+    [InlineData("""{ "test": { "runner": "VSTest" }, /* c */ }""", false)]
+    [InlineData("""{ "sdk": { "version": "10.0.100" } }""", false)]
+    [InlineData("not json", false)]
+    public void A_repository_on_microsoft_testing_platform_is_recognized(string globalJson, bool expected) =>
+        Assert.Equal(expected, AutoPlan.SelectsTestingPlatform(globalJson));
 }

@@ -153,7 +153,7 @@ public sealed record FleetConfig(
             // Orleans 10 holds back a death vote while the connection to the suspect saw a message within
             // probe cycle × missed probes (36 s here). That guards against GC pauses on busy servers; in a home fleet a
             // machine that stops answering is far more likely asleep, and a paused machine would stay "alive" for
-            // that whole window with the run's shards stuck on it (docs/fleet.md, pause scenario).
+            // that whole window with the run's shards stuck on it (docs/fleet-design.md, decision 7).
             o.EnableConnectionLivenessCheck = false;
         });
         silo.Services.Configure<GrainCollectionOptions>(o => o.CollectionAge = TimeSpan.FromMinutes(30));
@@ -191,7 +191,12 @@ public sealed record FleetConfig(
     {
         if (IPAddress.TryParse(advertise, out var ip))
             return ip;
-        var addresses = Dns.GetHostAddresses(advertise);
+        IPAddress[] addresses;
+        try { addresses = Dns.GetHostAddresses(advertise); }
+        catch (System.Net.Sockets.SocketException) { throw new FleetConfigException($"cannot resolve the advertise address '{advertise}'; use this machine's LAN address"); }
+        // Debian and Ubuntu map a machine's own name to 127.0.1.1: nobody else could reach that.
+        if (!advertise.Equals("localhost", StringComparison.OrdinalIgnoreCase) && addresses.Length > 0 && addresses.All(IPAddress.IsLoopback))
+            throw new FleetConfigException($"the advertise address '{advertise}' is {addresses[0]} on this machine itself; use its LAN address");
         return addresses.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
             ?? addresses.FirstOrDefault()
             ?? throw new FleetConfigException($"cannot resolve advertise address '{advertise}'");
