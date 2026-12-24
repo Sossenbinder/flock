@@ -16,7 +16,8 @@ sandbox/machines/machines.sh down
 ```
 
 `dev` has sudo without a password there, so the printed `ssh -t` line runs as it is. After `install` with a new build,
-`flock test` on the laptop updates the agents.
+`flock test` on the laptop updates the agents. A run of `~/work/sample` ends with 15 passed and 1 failed: the planted failure passes
+on its retry only where the machines share `/shared`, and these share nothing.
 
 The containers are not `--privileged`: a systemd with the host's devices and a writable `/proc/sys` could change the host. They get
 the capabilities systemd and Docker need, and the units that would reach past the container (sysctl, modules, udev, consoles)
