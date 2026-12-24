@@ -96,7 +96,7 @@ scenario_network() {
   # Where a run's network time and bytes go, per machine: cold (empty content stores and worktrees; with
   # NETWORK_COLD_NUGET=1 also empty NuGet folders), warm (nothing changed) and daily (one line changed).
   # NETWORK_REPO=sample (default) or next (its .flock.json plan; start agents with FLEET_DOTNET, FLEET_AGENT_MEMORY and
-  # FLEET_PLAYWRIGHT as in docs/fleet.md); NETWORK_AGENTS (default "agent-1 agent-2 agent-3"); NETWORK_PHASES (default
+  # FLEET_PLAYWRIGHT as in docs/history/fleet-rounds.md); NETWORK_AGENTS (default "agent-1 agent-2 agent-3"); NETWORK_PHASES (default
   # "cold warm daily").
   local repo="${NETWORK_REPO:-sample}" agents="${NETWORK_AGENTS:-agent-1 agent-2 agent-3}" dir args=() n phase r0 t0 file
   case "$repo" in sample) dir=FlockSample; args=(--plan plan.json); file=Sample.Tests/AccountsTests.cs ;;
@@ -130,7 +130,7 @@ scenario_peercache() {
   # NuGet packages and Playwright browsers from a peer. Run 1: agent-1 alone builds NEXT (it then offers its packages).
   # Run 2: agent-2 joins with an empty NuGet folder and no Playwright browser (started without FLEET_PLAYWRIGHT): it
   # copies the packages from agent-1 before restore, and the browser after its build, instead of downloading them.
-  # Start agent-1 with FLEET_DOTNET, FLEET_AGENT_MEMORY and FLEET_PLAYWRIGHT set (docs/fleet.md, NEXT).
+  # Start agent-1 with FLEET_DOTNET, FLEET_AGENT_MEMORY and FLEET_PLAYWRIGHT set (docs/history/fleet-rounds.md, "NEXT on the simulated cluster").
   begin peercache
   local repo="${NETWORK_REPO:-next}" args=() t0
   [ "$repo" = sample ] && args=(--plan plan.json)
@@ -325,7 +325,7 @@ for i in range(400):
             f.write(f"    public const string S{j} = \"{' '.join(random.choice(words) for _ in range(8))} {random.random()}\";\n")
         f.write("}\n")
 PY
-    git -C "$work" add -A && git -C "$work" -c user.name=sandbox -c user.email=sandbox@localhost commit -qm "payload"
+    git -C "$work" add -A && git -C "$work" -c user.name=sandbox -c user.email=sandbox@localhost commit -q --allow-empty -m "payload"
   fi
   du -sh "$work/.git" | tee -a "$log"
   say "emptying every agent's content store and worktrees, so the first run starts from nothing"
@@ -441,7 +441,16 @@ scenario_drain() {
   mark "drain agent-1"
   docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet drain agent-1 2>&1 | tee -a "$log"
   finish_run
+  # Any silo that stops ends the grains it listed in the directory, agent-1's among them; and agent-1 itself restarts.
+  local a rc=0
+  for a in agent-2 agent-3 agent-1; do
+    mark "restart $a"
+    docker restart -t 30 "flock-fleet-$a" >/dev/null && joined "$a"
+    sleep 6
+    docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet status 2>&1 | tee -a "$log" | grep -E "^agent-1 .*draining" || rc=1
+  done
   docker exec flock-fleet-client dotnet /opt/flock/Flock.dll fleet drain agent-1 --off 2>&1 | tee -a "$log"
+  [ "$rc" = 0 ] || { say "agent-1 went back to work by itself"; return 1; }
 }
 
 scenario_add_machine() {
@@ -582,7 +591,7 @@ SH
 
 scenario_bare() {
   begin bare
-  # The owner's steps (docs/fleet.md, "What's left") from nothing: two bare Ubuntu machines (sshd, git, curl and the
+  # The owner's steps (docs/fleet.md, "Set up") from nothing: two bare Ubuntu machines (sshd, git, curl and the
   # Docker CLI; no .NET, no ICU) as "server" (Redis and an agent) and "desktop" (transient agent), and a fresh "laptop"
   # HOME in the client container with flock installed as a .NET tool. Ports differ from the defaults only because every
   # sandbox machine shares the host's network.
@@ -663,7 +672,7 @@ scenario_auto() {
 
 scenario_firstrun() {
   begin firstrun
-  # The owner's first run as docs/fleet.md ("What's left") now has it, from nothing: the same bare machines as `bare`,
+  # The owner's first run as docs/fleet.md ("Set up") now has it, from nothing: the same bare machines as `bare`,
   # with round 8's flow: add-machine server --store sets the fleet up (no fleet init), add-machine --repo, the root
   # steps as one ssh line, a push fleet (no port on the laptop), and `flock test` with no flags and no plan file.
   ensure client

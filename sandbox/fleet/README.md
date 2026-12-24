@@ -1,5 +1,7 @@
 # flock fleet sandbox
 
+For real machines (own systemd, firewall, Docker daemon), use [../machines](../machines/README.md).
+
 The Orleans fleet ([docs/fleet.md](../../docs/fleet.md)) on one machine: Redis with mutual TLS, three agents with
 different CPU and memory limits, and a client, all containers started by an Aspire AppHost.
 
@@ -11,7 +13,7 @@ different CPU and memory limits, and a client, all containers started by an Aspi
 | `agent-3` | 1 | 3 GB | 1 | 11113 / 30003 (starts only when asked: the join scenario) |
 | `client` | | | | none for runs (code and results go over its Orleans connection); live view on 5191 |
 | `rogue` | 1 | 2 GB | 1 | 11114 / 30004: a certificate from another CA (must not get in) |
-| `agent-p2` | 1 | 2 GB | 1 | 11115 / 30005: a flock build speaking fleet protocol 2 |
+| `agent-p2` | 1 | 2 GB | 1 | 11115 / 30005: a flock build speaking the next fleet protocol (6) |
 
 ```sh
 sandbox/fleet/fleet.sh setup                      # publish flock, build the image, CA, certificates, configs, sample repos
