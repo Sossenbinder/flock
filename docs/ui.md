@@ -71,7 +71,8 @@ to another silo); the page keeps showing machines it saw before as offline, mark
 
 ![Fleet](ui/fleet-light.png)
 
-![Fleet networking: live cluster traffic, code and NuGet by source, Wake-on-LAN, a machine only machines.json knows](ui/fleet-network-light.png)
+![Fleet networking: live cluster traffic, code and NuGet by source, Wake-on-LAN, a machine only machines.json
+knows](ui/fleet-network-light.png)
 
 ### History: `/history`
 
@@ -114,7 +115,7 @@ Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
 
 ## Decisions
 
-1. **No framework, no build step.** The page is five small ES modules and one stylesheet, embedded as before. It
+1. **No framework, no build step.** The page is seven small ES modules and one stylesheet, embedded as before. It
    stays dependency-free and CI needs nothing new. Charts are hand-written SVG.
 2. **Actions only on loopback, only from the page, only with the token.** `--lan` stays read-only (403 on every
    action; the buttons are hidden). On loopback a POST needs the token cookie (other local users can reach loopback
@@ -145,7 +146,7 @@ Actions (`POST`, JSON body, header `X-Flock-Action: 1`):
     sampled; a machine that does not answer in 3 s has no reading that time. A restarted agent's counters start
     again, and the rate with them.
 12. **Wake-on-LAN from the page is a button, not automatic.** It sends what `flock fleet wake` sends; `wakeOnRun`
-    stays the owner's fleet.json switch (decision 41 of fleet.md).
+    stays the owner's fleet.json switch (decision 41 of [fleet-design.md](fleet-design.md)).
 13. **No current test per shard** (round 12): see below.
 
 ## Not built, or degraded

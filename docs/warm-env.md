@@ -1,56 +1,68 @@
-# flock: warm Aspire environment per host
+# Warm test environment
 
-## Goal
+flock can keep one Aspire AppHost running on each machine, so shards share its databases instead of each starting its own. Heavy
+containers (Postgres, Neo4j) then start once per machine and stay up across shards and runs; each shard uses a database of its own in
+them.
 
-Today every shard starts its own Postgres, Neo4j, MinIO and Redis containers through Testcontainers. Neo4j and Postgres are slow to start. Instead, each host keeps one Aspire-managed environment warm across shards and runs, and each shard gets an isolated slice of it.
+Worth it for resources that start slowly. For small ones, or tests that change server state, let the tests start their own
+([samples/aspire-testing](../samples/aspire-testing/README.md) compares the two). It works on the [fleet](fleet.md), on
+[SSH hosts](ssh-hosts.md) and on this machine; every machine needs Docker.
 
-## Contract between flock and the repo under test
+## Turn it on
 
-1. **Plan.** An optional top-level field `"environment": { "appHost": "<repo-relative .csproj>", "readyTimeoutSeconds": 180 }`.
-2. **Environment file.** The repo's test AppHost writes JSON to the path in env var `FLOCK_ENV_FILE` once all of its resources are healthy:
-   `{ "ready": true, "variables": { "<NAME>": "<value>", ... } }`
-   Variables are generic name → value pairs, e.g. connection strings. flock doesn't interpret them.
-3. **Fleet agents** ([fleet.md](fleet.md)) also export `FLOCK_AGENT=<machine name>` to the AppHost and to every
-   shard. An AppHost that gives its containers fixed names should add it to them when several agents can share one
-   Docker daemon (the fleet sandbox runs three agents on one), or they would share and purge each other's containers;
-   `samples/aspire-env` does.
-4. **Shard process.** flock passes every variable from the environment file to each shard's `dotnet test`, plus `FLOCK_SHARD_ID`: lowercase `[a-z0-9]`, starts with a letter, at most 30 characters, unique per shard attempt.
-5. **Repo side.** When `FLOCK_SHARD_ID` and the variables the fixtures need are both set, fixtures use the warm services and create their own isolated namespace instead of starting containers:
-   - Postgres: a database `s_<FLOCK_SHARD_ID>` (one per process-wide fixture; a fixture per test class needs a
-     suffix of its own, because one shard can hold several classes and their fixtures start in parallel)
-   - Neo4j: a database `s<FLOCK_SHARD_ID>` (needs Neo4j Enterprise; use the `-enterprise` tag of the version the tests use today, with the eval licence)
+Three things in your repository. [samples/aspire-env](../samples/aspire-env) has all of them; run it with
+`samples/aspire-env/run.sh` twice, and the second run reuses the environment.
 
-   Each fixture drops its namespace when it is disposed. When the variables are absent, behaviour is exactly as today. Redis and MinIO keep their per-shard Testcontainers (they start fast); out of scope here.
+**1. Name the AppHost** in `.flock.json` (or in a plan, [plan-schema.md](plan-schema.md)):
 
-## flock side
+```json
+{ "environment": { "appHost": "src/tests/Tests.AppHost/Tests.AppHost.csproj", "readyTimeoutSeconds": 180 } }
+```
 
-- **Env identity.** `envKey` = hash of the git tree of the AppHost project's directory, plus `Directory.Build.props`, `Directory.Packages.props` and `global.json` if present, all at the run's snapshot.
-- **Env layout** on each host: `~/.flock/<repo>/env/<envKey>/`, holding the build output, `env.json`, `apphost.pid` and `apphost.log`.
-- **`flock test` with `environment` in the plan:** during host preparation, in parallel with the test build:
-  - If an AppHost with the same envKey is alive and its `env.json` says ready, reuse it.
-  - Otherwise stop any older AppHost for that repo, build the AppHost from the snapshot worktree into the env directory (so later checkouts of the worktree can't break it), and start it detached (setsid plus pidfile) with `FLOCK_ENV_FILE` set. Wait for `ready` up to the timeout.
-  - Containers use `ContainerLifetime.Persistent`, so they survive an AppHost restart.
-  - **When the envKey changed** (the AppHost was edited), flock also purges the old AppHost's persistent containers and their volumes before starting the new one, as `flock env down --purge` would, and emits `envPurged`. Otherwise a stale container would survive silently: Aspire keeps an existing persistent container even when the AppHost now configures it differently. Losing the warm state on such a change is fine; it is rare.
-- **Fallback.** If the environment fails to come up on a host, that host still runs shards, just without the environment variables. It logs a warning event. The run doesn't fail because of it.
-- **The AppHost outlives the run.** It is NOT stopped when the run ends; staying warm is the point.
-- **`flock env status [--host]`** shows, per host, the repo, envKey, whether the AppHost is alive and ready, its uptime and its dashboard URL. **`flock env down [--host] [--purge]`** stops the AppHost; `--purge` also removes its persistent containers and volumes. Both take `--repo <repoName>` to act on one project's environment only (default: every repo on the host), so tearing one down leaves the others warm.
-- **Events and UI.** New events `envReused`, `envStarting`, `envPurged`, `envReady`, `envFailed`, camelCase like flock's other events (an earlier draft of this design named them `env_reused` and so on). In the UI, each host lane shows a small badge: warm, starting, failed, or none, plus "old env purged" when `envPurged` happened.
-- **Dashboard.** Each environment's AppHost dashboard runs on its own port (anonymous access, bound to the host's LAN address), so several repos can keep an environment warm on one host at once. flock picks free ports when the environment starts, records them in `~/.flock/<repo>/env/<envKey>/ports.json` and reuses them on restart while they are still free. `flock env status` prints each environment's dashboard URL and the UI host badge links to it. (An earlier draft fixed the port at 18888 per host.)
+A small AppHost made for the tests, with `ContainerLifetime.Persistent` containers, a fixed password (a persistent container keeps
+the one it was created with) and, where several agents share one Docker daemon, `FLOCK_AGENT` in the container name.
 
-## NEXT side
+**2. The AppHost says when it is ready.** flock starts it with `FLOCK_ENV_FILE` set to a path. Once every resource is healthy, it
+writes this there (to a temporary file first, then renamed):
 
-- A new project `src/tests/Leagues.Tests.AppHost` (Aspire 13.4.6, same as `src/AppHost`), containing only:
-  - Postgres with the test image and `max_connections=2000`
-  - Neo4j Enterprise with the same major version as the tests and the eval licence
+```json
+{ "ready": true, "variables": { "ConnectionStrings__postgres": "Host=…" } }
+```
 
-  Both use `ContainerLifetime.Persistent` with fixed container names `flock-next-postgres` and `flock-next-neo4j`. When everything is healthy, it writes the environment file with the connection variables. It doesn't seed any data.
-- Postgres and Neo4j fixtures in Cloud.Tests and Leagues.Module.Profiles.Tests (including Respawn in `ProfilesTestFixture`) get the external mode described above.
-- `test-projects.py --plan-only` gains `--environment <appHost csproj>`, which adds the `environment` field to the plan.
+flock does not interpret the variables; it sets them for every shard's `dotnet test`.
 
-## flock implementation notes
+**3. The fixtures use them.** Every shard also gets `FLOCK_SHARD_ID`: lower-case letters and digits, starting with a letter,
+at most 30 characters, different for every attempt. When it and the connection string are set, a fixture creates a database
+of its own and drops it at the end; when they are not, it starts a container as it always did:
 
-What the flock side does where the design above leaves a detail to the implementation. Code:
-`src/Flock/WarmEnv.cs`, `src/Flock/EnvCommand.cs`; sample: `samples/aspire-env/`.
+- Postgres: a database `s_<FLOCK_SHARD_ID>`. A fixture per test class adds a suffix of its own, because one shard can hold several
+  classes whose fixtures start in parallel.
+- Neo4j: a database `s<FLOCK_SHARD_ID>`, which needs the Enterprise edition.
+
+## What happens in a run
+
+While a machine builds the tests, flock looks for a running AppHost that was built from the same AppHost sources and says it is ready,
+and uses it. Otherwise it builds the AppHost, starts it detached, and waits for the file.
+
+- **You changed the AppHost:** the old one is stopped and its persistent containers and their volumes are removed before the new one
+  starts. Aspire would otherwise keep a container with the old settings.
+- **It does not come up:** the machine runs its shards without it, with a warning.
+- **After the run** it stays up. That is the point.
+
+```sh
+flock env status                       # per machine: repository, running or not, ready, uptime, dashboard
+flock env down [--host a,b] [--repo X] # stop it; --purge also removes its persistent containers and volumes
+```
+
+`flock ui` shows a badge per machine (warm, starting, failed) that links to the environment's Aspire dashboard. Each environment has a
+dashboard port of its own, from 18888 up, on the machine's LAN address and without a login.
+
+When it fails, the reason is in the run's output and in `~/.flock/<repo>/env/<envKey>/apphost.log` on that machine.
+
+## Details
+
+Code: `src/Flock/WarmEnv.cs`, `src/Flock/EnvCommand.cs`. The design it started from:
+[history/warm-env-design.md](history/warm-env-design.md).
 
 - **envKey.** 16 hex characters of a SHA-256 over: the `appHost` path, the git tree hash of its directory, and the
   blob hash of every `Directory.Build.props`, `Directory.Packages.props` and `global.json` in that directory and each
@@ -71,12 +83,12 @@ What the flock side does where the design above leaves a detail to the implement
   parses with `"ready": true`. Anything else stops the AppHost (if running) and starts a fresh one.
 - **Build.** `dotnet build <appHost> -c Release -o ~/.flock/<repo>/env/<envKey>/bin` in the run's worktree, in
   parallel with the test build. Shards on a host start once both are done (or the environment has failed).
-- **Start.** `setsid` makes the AppHost a session leader; it runs `dotnet <envDir>/bin/<AppHost>.dll` with
-  `FLOCK_ENV_FILE`, `DOTNET_ENVIRONMENT=Development`, `ASPNETCORE_URLS=http://<LAN address>:<dashboard>`,
-  `ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL=http://localhost:<otlp>`, `ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL=http://localhost:<resourceService>`,
-  `ASPIRE_ALLOW_UNSECURED_TRANSPORT=true` and `ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true`. The LAN address is
-  the source address of the host's default route (`ip -4 route get`), else the first of `hostname -I`, else
-  127.0.0.1.
+- **Start.** `setsid` makes the AppHost a session leader; it runs `dotnet <envDir>/bin/<AppHost>.dll` with `FLOCK_ENV_FILE`,
+  `DOTNET_ENVIRONMENT=Development`, `ASPNETCORE_URLS=http://<LAN address>:<dashboard>`,
+  `ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL=http://localhost:<otlp>`,
+  `ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL=http://localhost:<resourceService>`, `ASPIRE_ALLOW_UNSECURED_TRANSPORT=true` and
+  `ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true`. The LAN address is the source address of the host's default route (`ip
+  -4 route get`), else the first of `hostname -I`, else 127.0.0.1.
 - **Ports.** `ports.json` is `{"dashboard":18888,"otlp":18889,"resourceService":18890}`. Before each start flock
   reads the host's listening TCP ports (`/proc/net/tcp`, `/proc/net/tcp6`) and every other environment's
   `ports.json` (all repos). Each port of this environment's previous `ports.json` is kept while it is in neither set,
@@ -96,16 +108,18 @@ What the flock side does where the design above leaves a detail to the implement
   of a hash of the run id + the shard's index in the plan + `a` + the attempt, e.g. `fk3x09qzb1m4a1`. The
   environment's variables are exported to the shard's `dotnet test` only when the environment is up on that host.
   `env.json` may not set `FLOCK_SHARD_ID`.
-- **`--purge`.** Aspire's DCP runs inside the AppHost's session and labels each container with the pid that created it
+- **`--purge`.** Aspire labels each container with the pid that created it
   (`com.microsoft.developer.usvc-dev.creatorProcessId`). After each `envReady`, flock appends to
-  `~/.flock/<repo>/env/containers`, under the new envKey, every container labelled `com.microsoft.developer.usvc-dev.persistent=true`
-  whose creator is in that session. `flock env down --purge` stops the AppHosts, then removes those containers and
-  the volumes mounted into them. Containers flock did not record (started by a dev AppHost, say) are left alone.
+  `~/.flock/<repo>/env/containers`, under the new envKey, every container labelled
+  `com.microsoft.developer.usvc-dev.persistent=true` whose creator belongs to that AppHost (how it tells:
+  [fleet-design.md](fleet-design.md#containers-of-aspires-detached-dcp)). `flock env down --purge` stops the AppHosts, then
+  removes those containers and the volumes mounted into them. Containers flock did not record (started by a dev AppHost, say)
+  are left alone.
 - **Persistent containers keep their settings.** Seen with Aspire 13.4.6: changing a container's arguments in the
   AppHost (`max_connections`) gives a new envKey and a restarted AppHost, but Aspire keeps using the existing
   persistent container with the old arguments. This is why a changed envKey purges the old containers (above).
-- **Events** (camelCase, like the rest of [events.md](events.md)): `envStarting` (`host`, `envKey`), `envPurged`
-  (`host`, `envKey` (the new one), `previousEnvKeys` whose AppHost was still running, `containers` and `volumes`
-  removed; only when one of these is not empty), `envReady` (`host`, `envKey`, `dashboardUrl`, `durationSeconds`: purge plus build plus start
-  plus ready wait), `envReused` (`host`, `envKey`, `dashboardUrl`, `uptimeSeconds`, `durationSeconds` of the check),
-  `envFailed` (`host`, `envKey`, `error`, `reason`: `check`, `start` or `envKey`).
+- **Events** ([events.md](events.md)): `envStarting` (`host`, `envKey`), `envPurged` (`host`, `envKey` (the new one),
+  `previousEnvKeys` whose AppHost was still running, `containers` and `volumes` removed; only when one of these is not
+  empty), `envReady` (`host`, `envKey`, `dashboardUrl`, `durationSeconds`: purge plus build plus start plus ready wait),
+  `envReused` (`host`, `envKey`, `dashboardUrl`, `uptimeSeconds`, `durationSeconds` of the check), `envFailed` (`host`,
+  `envKey`, `error`, `reason`: `check`, `start` or `envKey`).
