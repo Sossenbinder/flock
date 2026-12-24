@@ -535,8 +535,8 @@ public sealed class AgentWorker(
                         Type = EventTypes.ToolsInstalled, Host = Name,
                         Sources = fromPeers.Count == 0 ? null
                             : [.. fromPeers.Select(f => new TransferSource(f.Peer, f.Bytes, Math.Round(f.Seconds, 2), f.Requirement))],
-                        Reason = (installed.Installed.Count > 0 ? $"installed without root: {string.Join(", ", installed.Installed)}" : "installed nothing") +
-                                 (installed.Notes.Count > 0 ? "; " + string.Join("; ", installed.Notes) : ""),
+                        Reason = string.Join("; ", installed.Installed.Count > 0
+                            ? [$"installed without root: {string.Join(", ", installed.Installed)}", .. installed.Notes] : installed.Notes),
                     });
                 if (installed.Installed.Count > 0 &&
                     await CallAsync(async () => { await run.ToolsChanged(Name, SiloId, [.. installed.StillMissing]); return true; }, ct) is null && !ct.IsCancellationRequested)

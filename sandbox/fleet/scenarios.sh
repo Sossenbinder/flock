@@ -810,23 +810,43 @@ scenario_doctor() {
 
 scenario_tools() {
   begin tools
-  # After `firstrun`: a repository whose every shard requires Playwright's Chromium (headless shell), which the bare
-  # machines lack. Each agent builds, installs the browser without root with the Playwright CLI from its own build
-  # output, tells the run, and gets the shards. The bare laptop runs `flock test` with no flags.
-  local lap="$state/client/bare-laptop" w="$state/client/work/tools" src t0
+  # After `bare` or `firstrun`: a repository whose every shard requires Playwright's Chromium (headless shell), which the
+  # bare machines lack, and its system libraries too. First run: no machine can take a shard, and the run says why. Then
+  # the root line `flock fleet doctor` prints is run on each machine, and the second run passes: each agent builds, installs
+  # the browser without root with the Playwright CLI from its own build output, and gets shards.
+  local lap="$state/client/bare-laptop" w="$state/client/work/tools" out="$state/tools.out" src t0 fix n
   [ -f "$lap/.config/flock/machines.json" ] || { say "run scenarios.sh firstrun first"; return 1; }
   src="$(cd "$here/../sample" && pwd)"
   rm -rf "$w"; mkdir -p "$w"; cp -r "$src/Sample.Tests" "$w/"
   sed -i 's|<PackageReference Include="xunit.v3"|<PackageReference Include="Microsoft.Playwright" Version="1.56.0" />\n    <PackageReference Include="xunit.v3"|' "$w/Sample.Tests/Sample.Tests.csproj"
   printf '{ "repoName": "FlockTools", "requires": ["~/.cache/ms-playwright/chromium_headless_shell-*"] }\n' > "$w/.flock.json"
   git -C "$w" init -q -b main && git -C "$w" add -A && git -C "$w" -c user.email=s@x -c user.name=s commit -qm tools
-  for n in server desktop; do docker exec -u dev "flock-fleet-bare-$n" bash -c 'rm -rf "$HOME/.cache/ms-playwright"'; done
+  local lapx=(docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$w" flock-fleet-client env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME)
+  local show="joins|installed|cannot start|can take|PASSED|FAILED"
+  local clear='rm -rf "$HOME/.cache/ms-playwright"'
+  for n in server desktop; do docker exec -u dev "flock-fleet-bare-$n" bash -c "$clear"; done
+
+  if docker exec flock-fleet-bare-server bash -c '! ldconfig -p | grep -q libnspr4.so'; then
+    t0=$SECONDS; say "flock test in a repository that requires Playwright's Chromium; no machine has it or its libraries"
+    "${lapx[@]}" flock test > "$out" 2>&1 && { say "FAIL: the run passed although no machine can start the browser"; return 1; }
+    grep -E "$show" "$out" | tee -a "$log"
+    grep -q "no machine in the run can take" "$out" || { say "FAIL: the run does not say that no machine can take the shards"; return 1; }
+    say "took $((SECONDS - t0)) s; now the fix doctor prints, on each machine"
+    fix="$("${lapx[@]}" flock fleet doctor 2>&1 | sed -n "s/.*fix (root, there): //p" | grep libnspr4 | head -n 1 || true)"
+    [ -n "$fix" ] || { say "FAIL: doctor prints no fix for the libraries"; return 1; }
+    say "$fix"
+    for n in server desktop; do docker exec -e DEBIAN_FRONTEND=noninteractive "flock-fleet-bare-$n" bash -c "${fix//sudo /}" >> "$log" 2>&1; done
+  fi
+
   rm -f "$state/shared/planted-failure"
-  t0=$SECONDS; say "flock test in a repository that requires Playwright's Chromium, which no machine has"
-  docker exec -i -e "HOME=$lap" -e "PATH=$lap/.dotnet/tools:/usr/share/dotnet:/usr/local/bin:/usr/bin:/bin" -w "$w" flock-fleet-client \
-    env -u FLOCK_FLEET_FILE -u XDG_STATE_HOME flock test 2>&1 | grep -E "joins|installed|install|lacks|PASSED|FAILED" | tee -a "$log" || true
+  for n in server desktop; do docker exec -u dev "flock-fleet-bare-$n" bash -c "$clear"; done
+  t0=$SECONDS; say "flock test: the machines have the libraries, and no browser"
+  "${lapx[@]}" flock test > "$out" 2>&1 || true
+  grep -E "$show" "$out" | tee -a "$log"
   say "took $((SECONDS - t0)) s"
   for n in server desktop; do say "$n: $(docker exec -u dev "flock-fleet-bare-$n" bash -c 'ls "$HOME/.cache/ms-playwright" 2>&1 | tr "\n" " "')"; done
+  grep -q "installed without root" "$out" || { say "FAIL: no agent installed the browser"; return 1; }
+  grep -q "^PASSED" "$out" || { say "FAIL: the run did not pass"; return 1; }
 }
 
 scenario_samename() {
