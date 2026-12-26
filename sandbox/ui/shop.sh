@@ -6,7 +6,9 @@ set -euo pipefail
 dir="${1:?where to?}"
 mkdir -p "$dir" && cd "$dir"
 printf 'bin/\nobj/\n' > .gitignore
-echo '{ "repoName": "Shop", "shardSeconds": 15 }' > .flock.json
+cat > .flock.json <<'X' # more pieces than this suite needs, so that there is something to see
+{ "repoName": "Shop", "projects": { "Shop.Orders.Tests": { "shards": 3 }, "Shop.Billing.Tests": { "shards": 2 }, "Shop.Catalog.Tests": { "shards": 3 } } }
+X
 cat > Directory.Build.props <<'X'
 <Project>
   <PropertyGroup>
