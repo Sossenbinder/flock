@@ -35,9 +35,10 @@ cd ~/code/my-app
 flock test
 ```
 
-With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository. It is slower than
-`dotnet test` there: flock builds in a copy of its own and runs one project per 2 CPUs and 2.5 GiB of memory at a time. For
-speed you add a second machine.
+With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository. Most
+suites are slower than with `dotnet test` there: flock builds in a copy of its own and runs one project, or piece of one, per
+2 CPUs and 2.5 GiB of memory at a time. Only a long project that runs its tests one by one [gets quicker](#what-to-expect), from
+the second run on. For speed you add a second machine.
 
 A project that targets several frameworks is tested on each, as with `dotnet test`, so the machine needs those runtimes.
 `flock test -f net10.0` picks one.
@@ -95,17 +96,22 @@ commit.
 
 ## What to expect
 
-Three repositories on virtual machines with 4 CPUs each, everything built, and flock's timings there from earlier runs. The
-middle of three to four runs each, except for a single one of Akka.NET with `dotnet test`:
+Three repositories on virtual machines with 4 CPUs each: the same tests, all as Release builds, everything built before, and
+flock's timings there from earlier runs. The middle of two to six runs:
 
-| | `dotnet test` on one | `flock test` on two |
-| --- | --- | --- |
-| [Akka.NET](https://github.com/akkadotnet/akka.net), only Akka.Streams.Tests: 2,008 tests | 10 min 15 s | 2 min 45 s |
-| [Polly](https://github.com/App-vNext/Polly): 6,218 tests | 43 s | 42 s |
-| [Math.NET Numerics](https://github.com/mathnet/mathnet-numerics): 21,000 tiny tests | 59 s | 1 min 15 s |
+| | `dotnet test`, one machine | `flock test`, one machine | `flock test`, two machines |
+| --- | --- | --- | --- |
+| [Akka.NET](https://github.com/akkadotnet/akka.net), only Akka.Streams.Tests: 2,008 tests | 10 min 15 s | 5 min 7 s | 2 min 45 s |
+| [Polly](https://github.com/App-vNext/Polly): 6,218 tests | 41 s | 54 s | 42 s |
+| [Math.NET Numerics](https://github.com/mathnet/mathnet-numerics): 21,000 tiny tests | 57 s | 1 min 0 s | 1 min 15 s |
 
-A suite of many minutes gains; one of about a minute does not, or gets slower. All three virtual machines shared one laptop, and
-when that was busy with other work, Polly was slower with flock, too. Once a suite has run both ways, with `--local` and on the
+**Half of Akka's gain needs no second machine.** Its settings make xUnit run one test at a time, and those tests mostly wait.
+flock runs two pieces of the project at once on each of these machines, in processes of their own: that halves the time, and
+the second machine nearly halves it again. Suites that already use the whole machine, like the other two, gain nothing from
+flock on one.
+
+A suite of many minutes gains; one of about a minute does not, or gets slower. All virtual machines shared one laptop, and when
+that was busy with other work, Polly was slower on two as well. Once a suite has run both ways, with `--local` and on the
 fleet, `flock test` uses the quicker one.
 
 - **Each machine builds for itself.** Only changed files travel, and builds are incremental, but the first run on a new
