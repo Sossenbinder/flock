@@ -169,10 +169,24 @@ public sealed class TimingStore
     public sealed class ProjectTimings
     {
         public SortedDictionary<string, double> Classes { get; set; } = new(StringComparer.Ordinal);
-        /// <summary>The last run's shards of this project that ran in full on their first attempt.</summary>
+        /// <summary>
+        /// Shards of this project that ran in full on their first attempt, newest run first: at most <see cref="KeptSamples"/>,
+        /// among them the longest. One run's shards are often all of one length, and one length does not tell start-up from work.
+        /// </summary>
         public List<ShardSample> Shards { get; set; } = [];
         /// <summary>TUnit: its filters cannot say "every class but these", so its projects are not split.</summary>
         public bool Whole { get; set; }
+    }
+
+    public const int KeptSamples = 24;
+
+    /// <summary>The samples to keep after a run that gave <paramref name="fresh"/>.</summary>
+    public static List<ShardSample> Keep(IReadOnlyList<ShardSample> fresh, IReadOnlyList<ShardSample> older)
+    {
+        var kept = fresh.Concat(older).Take(KeptSamples).ToList();
+        if (older.MaxBy(s => s.ClassSeconds) is { } longest && kept.All(s => s.ClassSeconds < longest.ClassSeconds))
+            kept[^1] = longest;
+        return kept;
     }
 
     public sealed record ShardSample(double WallSeconds, double ClassSeconds);
@@ -341,7 +355,7 @@ public sealed class TimingStore
                     samples.Add(new ShardSample(Math.Round(first.Duration.TotalSeconds, 1), Math.Round(classSeconds, 3)));
             }
             if (samples.Count > 0 && wholeProjects && complete)
-                p.Shards = samples;
+                p.Shards = Keep(samples, p.Shards);
         }
     }
 }
@@ -415,16 +429,53 @@ public static class AutoPlan
     /// <summary>
     /// How long a shard should be when the repository does not say: <see cref="RepoSettings.DefaultShardSeconds"/>, or less when
     /// all tests together are too short to give every slot a few of those. A suite of 90 s in one project would otherwise
-    /// never be split, and a second machine would have nothing to do. Three per slot, so a slow machine can take fewer; at
-    /// least 20 s, since each one starts a test host.
+    /// never be split, and a second machine would have nothing to do. Up to three per slot, so a slow machine can take fewer,
+    /// at least 20 s each; but every shard costs its start-up, so it is the shortest length with which the whole plan still
+    /// ends within a tenth of the best time.
     /// </summary>
     public static double TargetSeconds(IEnumerable<TimingStore.ProjectTimings?> projects, int slots)
     {
         if (slots < 2)
             return RepoSettings.DefaultShardSeconds;
-        var total = projects.Sum(p => p is not null && Model(p.Shards) is { } m ? m.Startup + m.Rate * p.Classes.Values.Sum() : 0);
-        return Math.Clamp(total / (3 * slots), 20, RepoSettings.DefaultShardSeconds);
+        var known = projects.Where(p => p is { Classes.Count: > 0 }).Select(p => (Timings: p!, Model: Model(p!.Shards))).Where(p => p.Model is not null)
+            .Select(p => (p.Model!.Value.Startup, Work: p.Model.Value.Rate * p.Timings.Classes.Values.Sum(),
+                Longest: p.Model.Value.Rate * p.Timings.Classes.Values.Max(), p.Timings.Whole)).ToList();
+        var finest = Math.Clamp(known.Sum(p => p.Startup + p.Work) / (3 * slots), 20, RepoSettings.DefaultShardSeconds);
+
+        double Ends(double target)
+        {
+            // Longest first onto the first free slot, as the machines take them.
+            var free = new PriorityQueue<int, double>(Enumerable.Range(0, slots).Select(i => (i, 0.0)));
+            var end = 0.0;
+            var shards = known.SelectMany(p =>
+            {
+                var n = p.Whole ? 1 : ShardCount(p.Startup, p.Work, target);
+                // Before a run of several shards nobody knows the start-up; it is never nothing.
+                return Enumerable.Repeat(Math.Max(p.Startup, 5) + Math.Max(p.Work / n, p.Longest), n);
+            });
+            foreach (var seconds in shards.OrderDescending())
+            {
+                free.TryDequeue(out var slot, out var at);
+                free.Enqueue(slot, at + seconds);
+                end = Math.Max(end, at + seconds);
+            }
+            return end;
+        }
+
+        var targets = new List<double>();
+        for (var t = finest; t < RepoSettings.DefaultShardSeconds; t *= 1.05)
+            targets.Add(t);
+        targets.Add(RepoSettings.DefaultShardSeconds);
+        var ends = targets.Select(Ends).ToList();
+        return targets[ends.FindIndex(e => e <= 1.1 * ends.Min() + 0.001)];
     }
+
+    /// <summary>
+    /// Work per shard: what the target leaves after start-up, but never less than the start-up itself, so splitting never
+    /// spends more on starting shards than on running tests.
+    /// </summary>
+    private static int ShardCount(double startup, double work, double target) =>
+        Math.Max(1, (int)Math.Ceiling(work / Math.Max(1, Math.Max(target - startup, startup)) - 1e-6));
 
     public static Result Build(string repoName, RepoSettings settings, IReadOnlyList<string> projects, TimingStore timings,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1)
@@ -459,9 +510,7 @@ public static class AutoPlan
             else if (own?.Shards is { } fixedCount)
                 count = fixedCount;
             else if (model is { } m)
-                // Work per shard: what the target leaves after start-up, but never less than the start-up itself, so
-                // splitting never spends more on starting shards than on running tests.
-                count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / Math.Max(1, Math.Max(shardSeconds - m.Startup, m.Startup)) - 1e-6);
+                count = ShardCount(m.Startup, m.Rate * classes.Sum(c => c.Value), shardSeconds);
             else
             {
                 count = 1;

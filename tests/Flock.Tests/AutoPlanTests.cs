@@ -281,6 +281,25 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void A_suite_whose_shards_take_long_to_start_gets_no_more_of_them_than_help_and_keeps_its_plan()
+    {
+        // As measured: 21,000 tiny NUnit tests, 76 s in one piece; a quarter of the work still takes 40 s.
+        var classes = Enumerable.Range(0, 60).ToDictionary(i => $"N.C{i:00}", _ => 1.1);
+        TimingStore.ShardSample whole = new(76, 66);
+        TimingStore.ShardSample[] split = [new(40, 17), new(41, 16), new(39, 16), new(42, 17)];
+        var samples = TimingStore.Keep(split, [whole]);
+        int Shards(IReadOnlyList<TimingStore.ShardSample> s) => AutoPlan.Build("Demo", new RepoSettings(), ["T.csproj"],
+            Timings("T", classes, [.. s.Select(x => (x.WallSeconds, x.ClassSeconds))]), slots: 2).Plan.Shards.Count;
+        Assert.Equal(2, Shards(samples)); // more would each cost their 30 s of start-up again
+        // The next runs' samples, all of one length, do not make it forget.
+        for (var i = 0; i < 30; i++)
+            samples = TimingStore.Keep([new(52 + i % 3, 33), new(53, 33)], samples);
+        Assert.Equal(TimingStore.KeptSamples, samples.Count);
+        Assert.Contains(whole, samples);
+        Assert.Equal(2, Shards(samples));
+    }
+
+    [Fact]
     public void A_short_suite_in_one_project_is_split_for_the_machines_there_are()
     {
         // 90 s in one project: far below the default of 240 s a shard.
@@ -289,8 +308,8 @@ public sealed class AutoPlanTests
         int Shards(int slots, RepoSettings? s = null) => AutoPlan.Build("Demo", s ?? new RepoSettings(), ["Shop.Tests.csproj"], timings, slots: slots).Plan.Shards.Count;
 
         Assert.Equal(1, Shards(1)); // nobody to share with
-        Assert.Equal(5, Shards(2)); // 20 s each: less would be mostly start-up
-        Assert.Equal(5, Shards(8));
+        Assert.Equal(4, Shards(2)); // two each; a fifth would leave one of them waiting
+        Assert.Equal(5, Shards(8)); // 20 s each: less would be mostly start-up
         Assert.Equal(1, Shards(8, new RepoSettings(ShardSeconds: 240))); // the repository's word counts
         // A long suite keeps the default.
         var known = new TimingStore.ProjectTimings { Classes = new(classes.ToDictionary(c => c.Key, _ => 100.0)), Shards = [new(3000, 3000)] };

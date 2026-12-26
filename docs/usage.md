@@ -16,8 +16,9 @@ submodules with their files.
 - **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
 - **Shards**: one per test project and framework on the first run. After that, long projects are split by test class, from
   the timings of earlier runs (`.flock/timings.json`, updated after every run). A shard aims at 240 s, start-up included, or
-  less when there is less to share out: about three shards per machine, none below 20 s. `shardSeconds` sets it. The last
-  shard of a split project runs every class the others do not list, so a class added since still runs.
+  less when there is less to share out: up to three shards per machine, none below 20 s, and fewer when starting them would
+  cost more than sharing saves. `shardSeconds` sets it. The last shard of a split project runs every class the others do not
+  list, so a class added since still runs.
 - **Where**: the [fleet](fleet.md) when one of its agents is online; else the [SSH hosts](ssh-hosts.md) of
   `~/.config/flock/hosts.json`; else this machine alone (a slot per 8 CPUs, at most 4). The first line says which and why.
   `--fleet`, `--ssh` or `--local` force one.
