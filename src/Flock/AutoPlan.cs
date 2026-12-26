@@ -194,6 +194,53 @@ public sealed class TimingStore
 
     public sealed record ShardSample(double WallSeconds, double ClassSeconds);
 
+    /// <summary>Green runs of the whole suite, newest first; what decides whether other machines are worth it.</summary>
+    public List<SuiteRun> Runs { get; set; } = [];
+
+    /// <param name="Mode"><c>fleet</c>, <c>ssh</c> or <c>local</c>.</param>
+    /// <param name="PrepareSeconds">Until the first shard started: transfer and build.</param>
+    /// <param name="Warm">Every machine had built this repository before.</param>
+    public sealed record SuiteRun(string Mode, double Seconds, double PrepareSeconds, IReadOnlyList<string> Machines, bool Warm);
+
+    private const int KeptRuns = 5;
+
+    /// <summary>Preparing a machine that has built the repository before, when no such run is known yet.</summary>
+    private const double UsualPrepareSeconds = 10;
+
+    public void RecordRun(string mode, double seconds, double prepareSeconds, IReadOnlyList<string> machines)
+    {
+        var known = Runs.Where(r => r.Mode == mode).SelectMany(r => r.Machines).ToHashSet(StringComparer.Ordinal);
+        Runs.Insert(0, new SuiteRun(mode, Math.Round(seconds, 1), Math.Round(prepareSeconds, 1), machines, machines.All(known.Contains)));
+        Runs = Runs.GroupBy(r => r.Mode).SelectMany(g => g.Take(KeptRuns)).ToList();
+    }
+
+    /// <summary>
+    /// What the suite takes in a mode, by the last three runs (the middle one); null when they do not say. The first run on this
+    /// machine alone counts without its build; the first one on several does not count, for their builds overlap with the tests.
+    /// </summary>
+    public double? SecondsIn(string mode)
+    {
+        var runs = Runs.Where(r => r.Mode == mode).Take(3).ToList();
+        var warm = runs.Where(r => r.Warm).Select(r => r.Seconds).Order().ToList();
+        if (warm.Count > 0)
+            return warm[(warm.Count - 1) / 2];
+        return mode == Local && runs.Count > 0 ? runs[0].Seconds - Math.Max(0, runs[0].PrepareSeconds - UsualPrepareSeconds) : null;
+    }
+
+    public const string Local = "local";
+
+    /// <summary>Both are known, and this machine alone is as quick as the others together (or within a twentieth).</summary>
+    public (double Here, double There)? QuickerHere(string mode) =>
+        SecondsIn(Local) is { } here && SecondsIn(mode) is { } there && here <= 1.05 * there ? (here, there) : null;
+
+    /// <summary>What this machine alone would take, from the shard samples of a plan's projects; null when one has none.</summary>
+    public double? EstimateHere(IReadOnlyList<Shard> plan, int slots)
+    {
+        var whole = plan.Select(s => s.TimingKey).Distinct(StringComparer.Ordinal).Select(k => Projects.GetValueOrDefault(k))
+            .Select(p => p is null || AutoPlan.Model(p.Shards) is not { } m ? (double?)null : m.Startup + m.Rate * p.Classes.Values.Sum()).ToList();
+        return whole.Count == 0 || whole.Any(w => w is null) ? null : UsualPrepareSeconds + Math.Max(whole.Max()!.Value, whole.Sum()!.Value / slots);
+    }
+
     private static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,

@@ -153,7 +153,7 @@ public sealed class Remote
                 # A shell starts background commands with SIGINT and SIGQUIT ignored, and everything below them inherits that:
                 # tests that interrupt a child process would fail here and pass under a plain dotnet test.
                 ( trap - INT QUIT
-                  exec setsid -w bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
+                  __flock_setsid bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
                     "$PIDFILE" "$CANCEL" "${CMD[@]}" ) > "$LOG" 2>&1 < /dev/null &
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
@@ -243,7 +243,7 @@ public sealed class Remote
             # In a container whose first process does not reap, dead processes stay as zombies and still answer kill -0.
             alive() {
               kill -0 -- "-$pid" 2>/dev/null || return 1
-              cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^.*) //' | awk -v g="$pid" '$3 == g && $1 != "Z" { f = 1 } END { exit !f }'
+              { if [ -d /proc/self ]; then cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^.*) //'; else ps -Ao stat=,ppid=,pgid=; fi; } | awk -v g="$pid" '$3 == g && $1 !~ /^Z/ { f = 1 } END { exit !f }'
             }
             alive || exit 0
             kill -TERM -- "-$pid" 2>/dev/null
@@ -273,7 +273,7 @@ public sealed class Remote
     /// <summary>Reads loadavg1 and nproc; null when the host is unreachable.</summary>
     public async Task<Load?> ProbeAsync(CancellationToken ct)
     {
-        var script = NewScript().Line("read -r l1 _ < /proc/loadavg; echo \"$l1 $(nproc)\"");
+        var script = NewScript().Line("__flock_load");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         try
@@ -384,14 +384,6 @@ public sealed class Remote
     // ---------------------------------------------------------------- worktree locks
 
     /// <summary>
-    /// util-linux <c>flock</c>, looked up on the system's default PATH (<c>command -p</c>), so a <c>flock</c> earlier on
-    /// the user's PATH (this tool, installed as a .NET global tool in ~/.dotnet/tools) cannot shadow it.
-    /// </summary>
-    internal const string UtilLinuxFlock = """
-        if command -pv flock >/dev/null 2>&1; then __flock_util() { command -p flock "$@"; }; else __flock_util() { flock "$@"; }; fi
-        """;
-
-    /// <summary>
     /// Takes the first free worktree lock (<c>flock -n</c> on <c>wt-N.lock</c>) and holds it for as long as the
     /// returned lease lives: the lock is held by a remote bash that blocks reading its stdin, so it is released when
     /// the lease is disposed, when the connection drops, or when this process dies. Returns null if all
@@ -399,7 +391,7 @@ public sealed class Remote
     /// </summary>
     public async Task<LockLease?> AcquireWorktreeAsync(string repo, int poolSize, CancellationToken ct)
     {
-        var script = NewScript().Var("REPO", repo).Var("POOL", poolSize.ToString()).Line(UtilLinuxFlock).Line("""
+        var script = NewScript().Var("REPO", repo).Var("POOL", poolSize.ToString()).Line("""
             BASE="$FLOCK_HOME/$REPO"
             mkdir -p "$BASE" || exit 1
             i=0
@@ -430,7 +422,7 @@ public sealed class Remote
     /// </summary>
     public async Task<LockLease?> AcquireEnvLockAsync(string repo, int waitSeconds, CancellationToken ct)
     {
-        var script = NewScript().Var("REPO", repo).Var("WAIT", waitSeconds.ToString()).Line(UtilLinuxFlock).Line("""
+        var script = NewScript().Var("REPO", repo).Var("WAIT", waitSeconds.ToString()).Line("""
             DIR="$FLOCK_HOME/$REPO/env"
             mkdir -p "$DIR" || exit 1
             exec 9>"$DIR/.lock"

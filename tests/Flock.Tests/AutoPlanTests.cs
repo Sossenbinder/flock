@@ -283,6 +283,49 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public async Task A_suite_that_other_machines_do_not_speed_up_runs_here_once_that_is_known()
+    {
+        var store = new TimingStore();
+        store.RecordRun("fleet", 300, 240, ["a", "b"]);
+        Assert.Null(store.SecondsIn("fleet")); // their first builds overlap with the tests
+        store.RecordRun("fleet", 90, 14, ["b", "a"]);
+        store.RecordRun("fleet", 68, 14, ["a", "b"]);
+        Assert.Equal(68, store.SecondsIn("fleet"));
+        Assert.Null(store.QuickerHere("fleet"));
+        store.RecordRun(TimingStore.Local, 160, 105, ["local"]);
+        Assert.Equal((65, 68), store.QuickerHere("fleet")); // without most of the first build
+        Assert.Null(store.QuickerHere("ssh"));
+
+        // The next runs replace the guess, and a suite that has grown goes back.
+        store.RecordRun(TimingStore.Local, 73, 8, ["local"]);
+        Assert.Null(store.QuickerHere("fleet"));
+        for (var i = 0; i < 9; i++)
+            store.RecordRun("fleet", 100 + i, 14, ["a"]);
+        Assert.Equal((73, 107), store.QuickerHere("fleet"));
+        Assert.Equal(5, store.Runs.Count(r => r.Mode == "fleet"));
+        using var dir = new TempDir();
+        store.Save(dir.Path);
+        Assert.Equal((73, 107), TimingStore.Load(dir.Path).QuickerHere("fleet"));
+
+        var log = new List<string>();
+        await File.WriteAllTextAsync(dir.Combine("fleet.json"), "{}", Ct);
+        var options = new TestRunOptions(null, false, null, false, FleetFile: dir.Combine("fleet.json"));
+        Assert.Equal(RunMode.Local, (await ModeSelection.ResolveAsync(options, log.Add, Ct, store)).Mode);
+        Assert.Equal(["mode: this machine only: this suite takes 73 s here and 107 s on the fleet (--fleet runs it there)"], log);
+        Assert.Equal(RunMode.Fleet, (await ModeSelection.ResolveAsync(options with { Mode = RunMode.Fleet }, log.Add, Ct, store)).Mode);
+    }
+
+    [Fact]
+    public void This_machine_alone_is_estimated_from_the_shards_of_other_machines()
+    {
+        var store = Timings("A", new() { ["N.A"] = 40, ["N.B"] = 20 }, (35, 40), (20, 20));
+        Shard[] plan = [new("a-1", "A.csproj", null, null), new("a-2", "A.csproj", null, null)];
+        store.Projects["A.csproj"] = store.Projects["A"];
+        Assert.Equal(10 + 5 + 0.75 * 60, store.EstimateHere(plan, 1));
+        Assert.Null(store.EstimateHere([.. plan, new("b", "B.csproj", null, null)], 1));
+    }
+
+    [Fact]
     public void A_target_framework_nobody_has_is_answered_with_those_there_are()
     {
         var error = Assert.Throws<PlanException>(() => AutoPlan.Build("Demo", new RepoSettings { Frameworks = ["net7.0"] }, ["A.csproj"], new TimingStore(),

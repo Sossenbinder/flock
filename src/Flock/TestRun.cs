@@ -143,6 +143,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         if (run.Plan.Environment is not { } spec)
             return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
+        if (OperatingSystem.IsMacOS() && remote.Host.IsLocal)
+        {
+            const string why = "warm environments need Linux";
+            log($"[{Name}] warning: no environment for this run: {why}");
+            events?.Append(new RunEvent { Type = EventTypes.EnvFailed, Host = Name, Error = why });
+            return Task.FromResult<IReadOnlyDictionary<string, string>?>(null);
+        }
         if (run.EnvKey is null)
         {
             log($"[{Name}] warning: no environment for this run: {run.EnvKeyError}");
@@ -161,6 +168,11 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private async Task BuildTestsAsync(CancellationToken ct)
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
+        if (await MissingRuntime.SdkAsync(remote, WorkDir, ct) is { } noSdk)
+        {
+            events?.Append(new RunEvent { Type = EventTypes.BuildFailed, Host = Name, DurationSeconds = 0, Error = noSdk });
+            throw new InvalidOperationException(noSdk);
+        }
         await LeaveOutWithoutRuntimeAsync(targets, ct);
         var projects = targets.Select(t => t.Project).ToList();
         if (targets.Count > 1 && await BuildTogetherAsync(targets, ct))
@@ -616,6 +628,22 @@ public static class TestCommand
             quiet.Restart();
         }
 
+        var started = Stopwatch.StartNew();
+        string repoRoot;
+        try
+        {
+            repoRoot = await Git.TopLevelAsync(Environment.CurrentDirectory, ct);
+        }
+        catch (GitException)
+        {
+            log.WriteLine("flock: not inside a git repository");
+            return ExitCodes.Usage;
+        }
+
+        var flockDir = Path.Combine(repoRoot, ".flock");
+        // Only runs of everything compare with each other.
+        var wholeSuite = o.PlanPath is null && o.Frameworks is not { Count: > 0 } && o.Hosts is not { Count: > 0 };
+        RunMode mode;
         TestPlan? plan = null;
         IReadOnlyList<HostConfig> hosts = [];
         Fleet.FleetConfig? fleet = null;
@@ -625,7 +653,7 @@ public static class TestCommand
         {
             if (o.PlanPath is not null)
                 plan = PlanParser.Load(o.PlanPath);
-            var (mode, machines) = await ModeSelection.ResolveAsync(o, Log, ct);
+            (mode, var machines) = await ModeSelection.ResolveAsync(o, Log, ct, wholeSuite ? TimingStore.Load(flockDir) : null);
             if (mode == RunMode.Fleet)
             {
                 if (o.IncludeBusy)
@@ -655,20 +683,7 @@ public static class TestCommand
             return ExitCodes.Cancelled;
         }
 
-        var started = Stopwatch.StartNew();
-        string repoRoot;
-        try
-        {
-            repoRoot = await Git.TopLevelAsync(Environment.CurrentDirectory, ct);
-        }
-        catch (GitException)
-        {
-            log.WriteLine("flock: not inside a git repository");
-            return ExitCodes.Usage;
-        }
-
         var runId = $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
-        var flockDir = Path.Combine(repoRoot, ".flock");
         var localRunDir = Path.Combine(flockDir, "runs", runId);
         Directory.CreateDirectory(localRunDir);
         _ = Task.Run(() => Fleet.Housekeeping.DropOldTrx(Path.Combine(flockDir, "runs"), DateTime.UtcNow), CancellationToken.None);
@@ -758,7 +773,13 @@ public static class TestCommand
 
         // After 60 s without a line: where the run stands, so a long shard does not look like a hang.
         var progress = new RunProgress(plan.Shards.Count);
-        events.Observer = progress.Observe;
+        TimeSpan? firstShard = null;
+        events.Observer = e =>
+        {
+            if (e.Type == EventTypes.ShardStarted)
+                firstShard ??= started.Elapsed;
+            progress.Observe(e);
+        };
         using var progressStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var progressLoop = Task.Run(async () =>
         {
@@ -875,6 +896,7 @@ public static class TestCommand
             if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
                 Log(schedule.Hosts.Count == 1 ? "nothing ran" : "no host could prepare the run, so nothing ran");
 
+            string? hint = null;
             summary = Results.Summarize(runId, snapshot.Commit, plan.Shards, schedule, started.Elapsed, localRunDir, hostSummaries);
             var timings = Results.ClassTimingsFrom(plan.Shards, schedule);
             await File.WriteAllTextAsync(Path.Combine(localRunDir, "class-timings.json"),
@@ -884,6 +906,14 @@ public static class TestCommand
                 // What the next plan is made from (flock test without --plan).
                 var store = TimingStore.Load(flockDir);
                 store.Record(plan.Shards, schedule, timings, wholeProjects: o.PlanPath is null);
+                if (wholeSuite && summary.Success && firstShard is { } prepared)
+                {
+                    var name = mode switch { RunMode.Fleet => "fleet", RunMode.Ssh => "ssh", _ => TimingStore.Local };
+                    store.RecordRun(name, summary.DurationSeconds, prepared.TotalSeconds, [.. schedule.Attempts.Select(a => a.Host).Distinct(StringComparer.Ordinal)]);
+                    if (o.Mode == RunMode.Auto && store.SecondsIn(TimingStore.Local) is null && store.SecondsIn(name) is { } there &&
+                        store.EstimateHere(plan.Shards, Hosts.ImplicitLocal().Slots) is { } here && here <= 1.05 * there)
+                        hint = $"hint: this machine alone may be as quick, about {here:0} s. flock test --local tries it; once it has, flock test picks the quicker one by itself";
+                }
                 store.Save(flockDir);
             }
             catch (IOException ex)
@@ -901,6 +931,8 @@ public static class TestCommand
             {
                 Results.PrintTable(summary, stdout);
             }
+            if (hint is not null)
+                (o.Json ? log : stdout).WriteLine(hint);
 
             // Every shard as planned would be the same as flock test again (nothing built, say).
             if (!summary.Success && !schedule.Cancelled && Results.RerunPlan(plan, schedule) is { } rerun && !rerun.Shards.SequenceEqual(plan.Shards))

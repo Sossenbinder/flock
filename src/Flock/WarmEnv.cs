@@ -633,7 +633,6 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             .Var("RES_PORT", ports.ResourceService.ToString(CultureInfo.InvariantCulture))
             .Var("PORTS_JSON", ports.ToJson())
             .Var("PORTS_TAKEN", PortsTakenExit.ToString(CultureInfo.InvariantCulture))
-            .Line(Remote.UtilLinuxFlock)
             .Line("""
             cd "$ENV_DIR" || exit 1
             DLL="$ENV_DIR/bin/$STEM.dll"

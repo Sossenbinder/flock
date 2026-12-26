@@ -242,6 +242,12 @@ using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnInterrup
 using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnInterrupt);
 
 var parsed = root.Parse(args);
+if (!args.Any(a => a is "--help" or "-h" or "-?" or "--version")
+    && Platform.Refuses(Platform.Current, Platform.CommandPath(parsed.CommandResult), parsed.GetValue(fleetOption) || parsed.GetValue(fleetFileOption) is not null) is { } refusal)
+{
+    Console.Error.WriteLine($"flock: {refusal}");
+    return ExitCodes.Usage;
+}
 try
 {
     var code = await parsed.InvokeAsync(new InvocationConfiguration { ProcessTerminationTimeout = null, EnableDefaultExceptionHandler = false }, cts.Token);

@@ -363,6 +363,7 @@ public sealed class Scheduler(
 
     private static string Describe(ShardAttempt a) => a.Outcome switch
     {
+        AttemptOutcome.Failed when a.CannotRunHere => "cannot run here",
         AttemptOutcome.Passed => $"passed ({a.Duration.TotalSeconds:0} s)",
         AttemptOutcome.Failed => $"failed ({a.Duration.TotalSeconds:0} s{(a.ExitCode is { } c ? $", exit {c}" : "")})",
         AttemptOutcome.TimedOut => $"timed out ({a.Duration.TotalSeconds:0} s)",

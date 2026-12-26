@@ -38,8 +38,12 @@ jobs:
 
   # The quick start of the README, in a repository with four test frameworks and a flaky test in each.
   quick-start:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -51,6 +55,30 @@ jobs:
           cp -r samples/frameworks "$RUNNER_TEMP/frameworks" && cd "$RUNNER_TEMP/frameworks" && git init -q
           ~/.dotnet/tools/flock test | tee run.log
           grep '^PASSED: 24 passed (4 flaky), 0 failed' run.log
+          ~/.dotnet/tools/flock test --local   # with timings, and its worktree already there
+      - name: The tests of everything but the fleet
+        if: runner.os == 'macOS'
+        run: dotnet test --project tests/Flock.Tests -c Release --timeout 8m
+      - name: A fleet on macOS is refused in one line
+        if: runner.os == 'macOS'
+        run: |
+          code=0; ~/.dotnet/tools/flock fleet status 2> err.log || code=$?
+          cat err.log; [ $code = 2 ] && [ "$(wc -l < err.log | tr -d ' ')" = 1 ] && grep 'Linux machines only' err.log
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Says in one line that it does not run here
+        shell: bash
+        run: |
+          dotnet build src/Flock -c Release
+          code=0; dotnet run --project src/Flock -c Release --no-build -- test 2> err.log || code=$?
+          cat err.log; [ $code = 2 ] && [ "$(wc -l < err.log | tr -d ' ')" = 1 ] && grep 'WSL 2' err.log
 
   # docs/fleet.md on three virtual machines, from nothing: add-machine over SSH, doctor, a run, an agent restart and a reboot, a
   # machine cut off in the middle of a run and back, a power loss, an update (sandbox/vms).

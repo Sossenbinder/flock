@@ -17,7 +17,7 @@ public static partial class Doctor
 {
     private const string CheckScript = """
         echo "git=$(git --version 2>/dev/null | awk '{print $3}')"
-        for t in flock setsid; do command -pv "$t" >/dev/null 2>&1 || command -v "$t" >/dev/null 2>&1 || echo "missing=$t"; done
+        [ "$(uname -s)" = Darwin ] || for t in flock setsid; do command -pv "$t" >/dev/null 2>&1 || command -v "$t" >/dev/null 2>&1 || echo "missing=$t"; done
         if command -v dotnet >/dev/null 2>&1; then
           echo "dotnet=$(cd "$HOME" && dotnet --version 2>/dev/null)"
           dotnet --list-sdks 2>/dev/null | while read -r v _; do echo "sdk=$v"; done

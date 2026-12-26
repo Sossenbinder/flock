@@ -29,7 +29,7 @@ public sealed class MissingRuntimeTests
 
     [Theory]
     [InlineData("net10.0", null)]
-    [InlineData("net9.0", "net9.0 needs the .NET 9.0 runtime (Microsoft.NETCore.App), which this machine does not have (it has 8.0.3, 10.0.16). Install it: curl -fsSL https://dot.net/v1/dotnet-install.sh | sudo bash -s -- --runtime dotnet --channel 9.0 --install-dir /usr/lib/dotnet")]
+    [InlineData("net9.0", "net9.0 needs the .NET 9.0 runtime (Microsoft.NETCore.App), which this machine does not have (it has 8.0.3, 10.0.16). Test other frameworks only (flock test -f <framework>, or \"frameworks\" in .flock.json), or install it:\n    curl -fsSL https://dot.net/v1/dotnet-install.sh | sudo bash -s -- --runtime dotnet --channel 9.0 --install-dir /usr/lib/dotnet")]
     [InlineData("net10.1", "net10.1 needs")]
     [InlineData("net8.0-linux", null)]
     [InlineData("netcoreapp3.1", "netcoreapp3.1 needs")]
@@ -122,6 +122,21 @@ public sealed class MissingRuntimeTests
         }
         await using (var none = new RemoteHostExecutor(remote, Context(known[..1]), log.Add))
             Assert.StartsWith("net8.0 needs", (await Assert.ThrowsAsync<InvalidOperationException>(() => none.PrepareAsync(Ct))).Message);
+
+        // The SDK that global.json pins is not here: one message with the way out, and no build.
+        log.Clear();
+        await File.WriteAllTextAsync(repo.Combine("global.json"), "{}", Ct);
+        var pinned = await Snapshot.CreateAsync(repo.Path, Ct);
+        await File.WriteAllTextAsync(dotnet, """
+            #!/bin/bash
+            [ -f global.json ] && [ "$1" = --version ] && { printf '%s\n' 'Requested SDK version: 11.0.101' 'Installed SDKs:' '10.0.405 [/x/sdk]'; exit 155; }
+            """, Ct);
+        await using (var old = new RemoteHostExecutor(remote, Context(shards) with { Commit = pinned.Commit }, log.Add))
+            Assert.Equal("global.json asks for the .NET SDK 11.0.101, which this machine does not have (it has 10.0.405). Install it:\n" +
+                         $"    curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --version 11.0.101 --install-dir {tools.Path}",
+                (await Assert.ThrowsAsync<InvalidOperationException>(() => old.PrepareAsync(Ct))).Message);
+        Assert.DoesNotContain(log, l => l.Contains("building"));
+        await File.WriteAllTextAsync(dotnet, "#!/bin/bash\ncase \"$*\" in build*all-tests.proj*) exit 1;; build*) echo 'Bad.cs(1,1): error CS1002: ; expected [Bad.csproj]'; exit 1;; esac\n", Ct);
 
         // Nothing builds here: the host is of no use to the run.
         await using var useless = new RemoteHostExecutor(remote, Context(shards[..1]), log.Add);

@@ -17,7 +17,26 @@ public sealed class BashScript
         // which crash now and then, in the worktree.
         _sb.Append("ulimit -S -c 0\n");
         _sb.Append("__flock_d() { printf '%s' \"$1\" | base64 -d; }\n");
+        _sb.Append(Portable).Append('\n');
     }
+
+    /// <summary>
+    /// What macOS lacks and a local run needs: <c>setsid</c>, util-linux <c>flock</c>, <c>timeout</c>, <c>nproc</c> and <c>/proc/loadavg</c>.
+    /// perl, which macOS ships, makes the same system calls. util-linux <c>flock</c> is looked up on the system's default
+    /// PATH (<c>command -p</c>), so this tool, installed as <c>flock</c> in ~/.dotnet/tools, cannot shadow it.
+    /// </summary>
+    private const string Portable = """
+        if [ "$(uname -s)" = Darwin ]; then
+          command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }
+          __flock_util() { perl -e 'use Fcntl ":flock"; my ($wait, $fd) = @ARGV; open(my $f, ">&=", $fd) or exit 1; my $until = time + $wait; until (flock($f, LOCK_EX | LOCK_NB)) { exit 1 if time >= $until; select(undef, undef, undef, 0.2) }' "$([ "$1" = -w ] && echo "$2" || echo 0)" "${!#}"; }
+          __flock_setsid() { exec perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } @ARGV; exit 127' "$@"; }
+          __flock_load() { echo "$(sysctl -n vm.loadavg | tr -d '{}' | awk '{ print $1 }' | tr , .) $(sysctl -n hw.ncpu)"; }
+        else
+          if command -pv flock >/dev/null 2>&1; then __flock_util() { command -p flock "$@"; }; else __flock_util() { flock "$@"; }; fi
+          __flock_setsid() { exec setsid -w "$@"; }
+          __flock_load() { local l1; read -r l1 _ < /proc/loadavg; echo "$l1 $(nproc)"; }
+        fi
+        """;
 
     public static string B64(string value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
 

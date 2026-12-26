@@ -5,7 +5,7 @@ namespace Flock;
 /// <summary>
 /// <c>flock test</c> without <c>--fleet</c>, <c>--ssh</c> or <c>--local</c>: the fleet when fleet.json exists and an agent
 /// of this flock's protocol is online, else the SSH hosts of hosts.json, else this machine alone. Each choice is said in
-/// one line, with the reason the fleet was passed over.
+/// one line, with the reason the fleet was passed over. A suite too short to gain from other machines runs here, too.
 /// </summary>
 /// <param name="Machines">Fleet: how many agents are online, as far as this looked; else null.</param>
 public sealed record SelectedMode(RunMode Mode, int? Machines = null);
@@ -13,11 +13,18 @@ public sealed record SelectedMode(RunMode Mode, int? Machines = null);
 /// <inheritdoc cref="SelectedMode"/>
 public static class ModeSelection
 {
-    public static async Task<SelectedMode> ResolveAsync(TestRunOptions o, Action<string> log, CancellationToken ct)
+    /// <param name="timings">Of the repository, when the run is its whole suite: a short one runs here once that has proved as quick.</param>
+    public static async Task<SelectedMode> ResolveAsync(TestRunOptions o, Action<string> log, CancellationToken ct, TimingStore? timings = null)
     {
         if (o.Mode != RunMode.Auto)
             return new(o.Mode);
         var hostsFile = o.HostsConfigPath ?? Hosts.DefaultPath;
+        var configured = File.Exists(o.FleetFile ?? FleetConfig.DefaultPath) ? "fleet" : File.Exists(hostsFile) ? "ssh" : TimingStore.Local;
+        if (configured != TimingStore.Local && timings?.QuickerHere(configured) is var (here, there))
+        {
+            log($"mode: this machine only: this suite takes {here:0} s here and {there:0} s on the {(configured == "ssh" ? "SSH hosts" : "fleet")} (--{configured} runs it there)");
+            return new(RunMode.Local);
+        }
         var fallback = File.Exists(hostsFile) ? RunMode.Ssh : RunMode.Local;
         var instead = fallback == RunMode.Ssh ? $"running on the SSH hosts of {hostsFile}" : "running on this machine only";
         var fleetFile = o.FleetFile ?? FleetConfig.DefaultPath;

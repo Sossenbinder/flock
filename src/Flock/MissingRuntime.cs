@@ -3,8 +3,8 @@ using System.Text.RegularExpressions;
 namespace Flock;
 
 /// <summary>
-/// A test project whose target framework has no runtime on the machine: the most common reason a multi-framework
-/// repository does not run on a new machine, and one that <c>dotnet</c> buries in twenty lines of output.
+/// A test project whose target framework has no runtime on the machine, or a repository whose SDK is not there: the most common
+/// reasons a repository does not run on a new machine, and ones that <c>dotnet</c> buries in twenty lines of output.
 /// </summary>
 public static partial class MissingRuntime
 {
@@ -23,6 +23,43 @@ public static partial class MissingRuntime
         return Text(moniker, name, parts.Length >= 2 ? $"{parts[0]}.{parts[1]}" : version, found,
             "Install it, or choose the frameworks to test: flock test -f <framework>, or \"frameworks\" in .flock.json");
     }
+
+    /// <summary>
+    /// The SDK that global.json asks for is not on the machine: what is missing and how to install it, in place of dotnet's
+    /// twenty lines. Null when <paramref name="output"/> says something else.
+    /// </summary>
+    public static string? Sdk(string output, Func<string, string> install)
+    {
+        if (Requested().Match(output) is not { Success: true } m)
+            return null;
+        var found = SdkLine().Matches(output).Select(x => x.Groups[1].Value).Distinct(StringComparer.Ordinal).ToList();
+        return $"global.json asks for the .NET SDK {m.Groups[1].Value}, which this machine does not have" +
+               $"{(found.Count == 0 ? "" : $" (it has {string.Join(", ", found)})")}. Install it:\n    {install($"--version {m.Groups[1].Value}")}";
+    }
+
+    /// <summary><see cref="Sdk(string, Func{string, string})"/>, asked of the machine in <paramref name="workDir"/> (below FLOCK_HOME).</summary>
+    public static async Task<string?> SdkAsync(Remote remote, string workDir, CancellationToken ct)
+    {
+        var r = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", workDir).Line($$"""
+            cd "$FLOCK_HOME/$WORKDIR" || exit 0
+            out="$(dotnet --version 2>&1 < /dev/null)" && exit 0
+            printf '%s\n' "$out"
+            {{WhereDotnetIs}}
+            """), ct);
+        var lines = r.StdOut.Split('\n');
+        return Sdk(r.StdOut, what => InstallCommand(what,
+            lines.LastOrDefault(l => l.StartsWith("root /", StringComparison.Ordinal))?["root ".Length..] ?? "~/.dotnet", lines.Contains("writable")));
+    }
+
+    private const string WhereDotnetIs = """
+        dotnet="$(command -v dotnet)"
+        while [ -L "$dotnet" ]; do link="$(readlink "$dotnet")"; case "$link" in /*) dotnet="$link" ;; *) dotnet="$(dirname "$dotnet")/$link" ;; esac; done
+        root="$(cd "$(dirname "$dotnet")" && pwd -P)"
+        echo "root $root"; [ ! -w "$root" ] || echo writable
+        """;
+
+    private static string InstallCommand(string what, string root, bool writable) =>
+        $"curl -fsSL https://dot.net/v1/dotnet-install.sh | {(writable ? "" : "sudo ")}bash -s -- {what} --install-dir {(root[0] == '~' ? root : UiActions.ShellQuote(root))}";
 
     private static string Text(string moniker, string name, string version, IReadOnlyCollection<string> found, string wayOut) =>
         $"{moniker} needs the {(name == "Microsoft.AspNetCore.App" ? "ASP.NET Core" : ".NET")} {version} runtime ({name}), " +
@@ -44,20 +81,19 @@ public static partial class MissingRuntime
             var (major, minor) = (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value));
             if (Versions.Any(v => v.Major == major && v.Minor >= minor))
                 return null;
-            var install = $"curl -fsSL https://dot.net/v1/dotnet-install.sh | {(Writable ? "" : "sudo ")}bash -s -- --runtime dotnet --channel {major}.{minor} --install-dir {UiActions.ShellQuote(Root)}";
+            var install = InstallCommand($"--runtime dotnet --channel {major}.{minor}", Root, Writable);
             return Text($"net{(major < 5 ? "coreapp" : "")}{major}.{minor}", "Microsoft.NETCore.App", $"{major}.{minor}", [.. Versions.Select(v => v.ToString())],
-                $"Install it: {install}\nor test other frameworks only: flock test -f <framework>, or \"frameworks\" in .flock.json");
+                $"Test other frameworks only (flock test -f <framework>, or \"frameworks\" in .flock.json), or install it:\n    {install}");
         }
     }
 
     /// <summary>Asks the machine; null when it cannot say, or runs every project on whatever runtime there is (<c>DOTNET_ROLL_FORWARD</c>).</summary>
     public static async Task<Installed?> InstalledAsync(Remote remote, CancellationToken ct)
     {
-        var r = await remote.RunScriptAsync(remote.NewScript().Line("""
+        var r = await remote.RunScriptAsync(remote.NewScript().Line($$"""
             case "${DOTNET_ROLL_FORWARD:-}" in *[Mm]ajor*) exit 0 ;; esac
             dotnet --list-runtimes < /dev/null
-            root="$(dirname -- "$(readlink -f -- "$(command -v dotnet)")")"
-            echo "root $root"; [ ! -w "$root" ] || echo writable
+            {{WhereDotnetIs}}
             """), ct);
         return r.Ok ? Parse(r.StdOut) : null;
     }
@@ -70,6 +106,12 @@ public static partial class MissingRuntime
             ? new Installed(versions, root["root ".Length..], lines.Contains("writable"))
             : null;
     }
+
+    [GeneratedRegex(@"Requested SDK version: (\S+)")]
+    private static partial Regex Requested();
+
+    [GeneratedRegex(@"^(\d+\.\d+\.\d+\S*) \[", RegexOptions.Multiline)]
+    private static partial Regex SdkLine();
 
     [GeneratedRegex(@"^Microsoft\.NETCore\.App (\d+\.\d+\.\d+)", RegexOptions.Multiline)]
     private static partial Regex Runtime();
