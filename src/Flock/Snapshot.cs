@@ -82,9 +82,10 @@ public static class Snapshot
         var files = await Git.RunAsync(repoRoot, ["ls-files", "-z", "--", ":(top,attr:filter=lfs)"], ct, env);
         if (files.Length == 0)
             return;
-        // The files by name: `git add` knows the attr pathspec only since git 2.43.
+        // An empty process filter that is not required: git takes the files as they are. By name, because `git add`
+        // knows the attr pathspec only since git 2.43.
         await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithEnvironmentVariables(env)
-            .WithArguments(["--literal-pathspecs", "-c", "filter.lfs.clean=cat", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+            .WithArguments(["--literal-pathspecs", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
                 "add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"])
             .WithStandardInputPipe(PipeSource.FromString(files)).ExecuteBufferedAsync(ct);
     }

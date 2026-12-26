@@ -52,13 +52,14 @@ public sealed class SnapshotTests
     public async Task Files_in_git_lfs_go_along_with_their_content_and_not_as_pointers()
     {
         using var repo = await NewRepoAsync();
-        // As git-lfs sets it up, with a stand-in that makes a pointer of everything.
-        await Git(repo.Path, "config", "filter.lfs.clean", "echo pointer");
+        // As git-lfs sets it up, with a stand-in that makes a pointer of everything; the machine may have the real one.
+        var noLfs = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = "/dev/null", ["GIT_CONFIG_NOSYSTEM"] = "1" };
+        await Git(repo.Path, "config", "filter.lfs.clean", "sed 's/.*/pointer/'");
         await Git(repo.Path, "config", "filter.lfs.required", "true");
         await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "*.png filter=lfs diff=lfs merge=lfs -text\n", Ct);
         await File.WriteAllTextAsync(repo.Combine("a.png"), "picture", Ct);
-        await Git(repo.Path, "add", "-A");
-        await Git(repo.Path, "commit", "-q", "-m", "init");
+        await Flock.Git.RunAsync(repo.Path, ["add", "-A"], Ct, noLfs);
+        await Flock.Git.RunAsync(repo.Path, ["commit", "-q", "-m", "init"], Ct, noLfs);
         Assert.Equal("pointer", await Git(repo.Path, "show", "HEAD:a.png"));
         await File.WriteAllTextAsync(repo.Combine("new.png"), "new picture", Ct);
 
@@ -66,7 +67,7 @@ public sealed class SnapshotTests
 
         Assert.Equal("picture", await Git(repo.Path, "show", $"{snapshot.Commit}:a.png"));
         Assert.Equal("new picture", await Git(repo.Path, "show", $"{snapshot.Commit}:new.png"));
-        Assert.Equal("?? new.png", await Git(repo.Path, "status", "--short"));
+        Assert.Equal("?? new.png", await Flock.Git.RunAsync(repo.Path, ["status", "--short"], Ct, noLfs));
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
