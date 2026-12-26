@@ -654,7 +654,10 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             printf '%s\n' "$PORTS_JSON" > ports.json.tmp && mv -f ports.json.tmp ports.json || exit 1
             exec 8>&-
             # The dashboard listens on the host's LAN address, so it can be opened from other machines.
-            LAN="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
+            # In a fleet that is the address the other machines know it by, which on one with several networks may be another.
+            LAN="${FLOCK_ADVERTISE:-}"
+            [ -n "$LAN" ] && ip -4 -o addr show 2>/dev/null | grep -qF " $LAN/" || LAN=""
+            [ -n "$LAN" ] || LAN="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
             [ -n "$LAN" ] || LAN="$(hostname -I 2>/dev/null | awk '{ print $1 }')"
             [ -n "$LAN" ] || LAN=127.0.0.1
             rm -f env.json env.json.tmp apphost.pid

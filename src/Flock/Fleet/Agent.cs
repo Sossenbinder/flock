@@ -66,6 +66,7 @@ public static class AgentCommand
             if (cfg.Slots < 1)
                 throw new FleetConfigException("--slots must be at least 1");
             advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
+            Environment.SetEnvironmentVariable("FLOCK_ADVERTISE", advertise.ToString()); // WarmEnv: where the dashboard listens
             tls = FleetTls.Load(cfg.TlsDir);
         }
         catch (Exception ex) when (ex is FleetConfigException or FleetCertException)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Xml.Linq;
 
 namespace Flock;
 
@@ -155,6 +156,11 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
         var projects = targets.Select(t => t.Project).ToList();
+        if (targets.Count > 1 && await BuildTogetherAsync(targets, ct))
+        {
+            _testApps = await TestAppsAsync(projects.Distinct(StringComparer.Ordinal).ToList(), ct);
+            return;
+        }
         var errors = new List<string>();
         for (var i = 0; i < projects.Count; i++)
         {
@@ -202,6 +208,64 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             });
         }
         _testApps = await TestAppsAsync(targets.Where(t => !_notBuilt.ContainsKey(t)).Select(t => t.Project).Distinct(StringComparer.Ordinal).ToList(), ct);
+    }
+
+    /// <summary>
+    /// All test projects in one <c>dotnet build</c>, as building a solution of them would: what they share is looked at once,
+    /// and they build next to each other. One by one, ten projects with nothing to do took 45 s. False when that failed; then
+    /// building one by one tells which project it is, and the others still run.
+    /// </summary>
+    private async Task<bool> BuildTogetherAsync(IReadOnlyList<(string Project, string? Framework)> targets, CancellationToken ct)
+    {
+        const string file = "all-tests.proj";
+        var label = Scheduler.Plural(targets.Select(t => t.Project).Distinct(StringComparer.Ordinal).Count(), "test project");
+        var sw = Stopwatch.StartNew();
+        log($"[{Name}] building {label}");
+        events?.Append(new RunEvent { Type = EventTypes.BuildStarted, Host = Name, Project = label });
+        string? error = "cancelled";
+        try
+        {
+            var build = await remote.RunJobAsync(run.RunId, $"{Name}.build", WorkDir,
+                ["dotnet", "build", $"{Remote.RunDirToken}/{file}", "-c", "Release", .. BuildProperties],
+                new Dictionary<string, string> { [file] = AllTestsProject(targets) }, ct);
+            error = build.ExitCode == 0 ? null : "not all of them build; one by one to see which";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            error = ex.Message;
+            throw;
+        }
+        finally
+        {
+            events?.Append(new RunEvent
+            {
+                Type = error is null ? EventTypes.BuildFinished : EventTypes.BuildFailed, Host = Name, Project = label,
+                DurationSeconds = Seconds(sw.Elapsed), Error = error,
+            });
+        }
+        log($"[{Name}] {(error is null ? "built " + label : $"{label}: {error}")} ({sw.Elapsed.TotalSeconds:0} s)");
+        return error is null;
+    }
+
+    /// <summary>
+    /// An MSBuild project that restores and builds the test projects, each for its frameworks. It lies outside the repository, so
+    /// the repository's Directory.Build.props does not apply to it; the paths are relative to the directory of the build.
+    /// NuGet.targets restores all of them as one, which is how the SDK restores a solution.
+    /// </summary>
+    public static string AllTestsProject(IEnumerable<(string Project, string? Framework)> targets)
+    {
+        static string Escape(string s) => string.Concat(s.Select(c => "%*?@$();'".Contains(c) ? $"%{(int)c:X2}" : c.ToString()));
+        var list = targets.ToList();
+        XElement Item(string name, string project, string? framework = null) => new(name,
+            new XAttribute("Include", $"$(MSBuildStartupDirectory)/{Escape(project)}"),
+            framework is null ? null : new XAttribute("AdditionalProperties", $"TargetFramework={Escape(framework)}"));
+        return new XElement("Project", new XAttribute("DefaultTargets", "Build"),
+            new XElement("ItemGroup",
+                list.Select(t => t.Project).Distinct(StringComparer.Ordinal).Select(p => Item("RestoreGraphProjectInputItems", p)),
+                list.Select(t => Item("TestProject", t.Project, t.Framework))),
+            new XElement("Import", new XAttribute("Project", "$(MSBuildToolsPath)/NuGet.targets")),
+            new XElement("Target", new XAttribute("Name", "Build"),
+                new XElement("MSBuild", new XAttribute("Projects", "@(TestProject)"), new XAttribute("BuildInParallel", "true")))).ToString();
     }
 
     /// <summary>

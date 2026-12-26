@@ -24,9 +24,9 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `hostJoined` | `host`, `slots`, `reason` (load, for SSH hosts) | the host takes part |
 | `hostSkipped` | `host`, `reason` (`unreachable`, `busy (...)`) | the probe left it out |
 | `hostDropped` | `host`, `reason` | preparing it failed (no free worktree, push, checkout, build), or it became unreachable mid-run |
-| `buildStarted` | `host`, `project` | `dotnet build` of one project |
+| `buildStarted` | `host`, `project` | `dotnet build` of one project, or of all together (`project` is then a text such as `5 test projects`) |
 | `buildFinished` | `host`, `project`, `durationSeconds` | |
-| `buildFailed` | `host`, `project`, `durationSeconds`, `exitCode`, `error` (log tail) | followed by `hostDropped` |
+| `buildFailed` | `host`, `project`, `durationSeconds`, `exitCode`, `error` (log tail) | when not all build together, one build per project follows; when none builds, `hostDropped` |
 | `shardQueued` | `shard`, `attempt` | at the start (longest first) and for each retry |
 | `shardStarted` | `shard`, `attempt`, `host`, `slot` (0-based) | |
 | `shardFinished` | `shard`, `attempt`, `host`, `slot`, `outcome` (`passed`/`failed`/`cancelled`), `passed`, `failed`, `skipped`, `flaky`, `retriedTests`, `durationSeconds`, `exitCode`, `trx`, `error` (output tail when not passed) | counts are the shard's per-test results over its attempts so far (a test that passed on retry counts as passed) and are absent when this attempt left no TRX; `flaky` lists the display names of tests that failed in one attempt and passed in another; `retriedTests` (fully qualified names) is present when the attempt was a partial retry |
