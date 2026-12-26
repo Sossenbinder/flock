@@ -179,13 +179,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             }
             if (build.ExitCode != 0)
             {
-                var error = Tail(build.OutputTail, 25);
+                var reason = MissingRuntime.Describe(build.OutputTail);
+                var error = (reason is null ? BuildErrors(build.OutputTail, WorkDir) : null) ?? Tail(build.OutputTail, 25);
                 events?.Append(new RunEvent
                 {
                     Type = EventTypes.BuildFailed, Host = Name, Project = projects[i],
                     DurationSeconds = Seconds(sw.Elapsed), ExitCode = build.ExitCode, Error = error,
                 });
-                var reason = MissingRuntime.Describe(build.OutputTail);
                 _notBuilt[targets[i]] = $"build of {label} failed (exit {build.ExitCode}): {reason ?? "\n" + error}";
                 // One project that does not build here fails its own shards; a host where nothing builds is no use to the run.
                 // The same error three times and nothing built: something they share is broken, the rest would only repeat it.
@@ -353,6 +353,21 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 _lease = null;
             }
         }
+    }
+
+    /// <summary>
+    /// What MSBuild reports, readable: each error once (it prints them again at the end), at most ten, with paths as they are in
+    /// the repository rather than in flock's worktree. Null when no line is an error in MSBuild's format.
+    /// </summary>
+    public static string? BuildErrors(string output, string workDir)
+    {
+        var errors = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains(": error ", StringComparison.Ordinal))
+            .Select(l => l.EndsWith(']') && l.LastIndexOf(" [", StringComparison.Ordinal) is > 0 and var project ? l[..project] : l)
+            .Select(l => l.IndexOf($"/{workDir}/", StringComparison.Ordinal) is >= 0 and var at ? l[(at + workDir.Length + 2)..] : l)
+            .Distinct(StringComparer.Ordinal).ToList();
+        if (errors.Count == 0)
+            return null;
+        return string.Join('\n', errors.Take(10)) + (errors.Count > 10 ? $"\n… and {errors.Count - 10} more errors" : "");
     }
 
     /// <summary>The first compiler or MSBuild error of a build's output, else its last line.</summary>

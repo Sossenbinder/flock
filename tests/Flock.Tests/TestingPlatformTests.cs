@@ -106,3 +106,22 @@ public sealed class TestingPlatformTests
         Assert.Null(TestingPlatform.TrxFromConsole("passed One (1ms)\nUnhandled exception"));
     }
 }
+
+public sealed class BuildErrorTests
+{
+    [Fact]
+    public void A_failed_build_shows_each_error_once_with_paths_of_the_repository()
+    {
+        const string wt = "/home/me/.flock/Shop/wt-0/";
+        var error = $"{wt}tests/A/T.cs(5,6): error CS0246: The type 'X[]' is missing [{wt}tests/A/A.csproj]";
+        var output = $"  Determining projects to restore...\n{error}\nBuild FAILED.\n\n{error}\n    0 Warning(s)\n    1 Error(s)\n";
+        Assert.Equal("tests/A/T.cs(5,6): error CS0246: The type 'X[]' is missing", RemoteHostExecutor.BuildErrors(output, "Shop/wt-0"));
+
+        var many = string.Join('\n', Enumerable.Range(1, 14).Select(i => $"{wt}a.cs({i},1): error CS1002: ; expected [{wt}A.csproj]"));
+        var shown = RemoteHostExecutor.BuildErrors(many, "Shop/wt-0")!.Split('\n');
+        Assert.Equal(11, shown.Length);
+        Assert.Equal("… and 4 more errors", shown[^1]);
+
+        Assert.Null(RemoteHostExecutor.BuildErrors("Segmentation fault", "Shop/wt-0"));
+    }
+}
