@@ -41,7 +41,27 @@ public static class ToolShare
         return id;
     }
 
-    /// <summary>Writes the folder of a manifest made by <see cref="Offer"/> into this machine's Playwright cache.</summary>
+    /// <summary>
+    /// Writes the folder of a manifest made by <see cref="Offer"/> into this machine's Playwright cache. Returns the bytes written:
+    /// none when the browser is for another processor (the folder is called the same on x64 and arm64).
+    /// </summary>
     public static long Install(ContentStore store, string home, string requirement, Manifest manifest) =>
-        Folder(requirement, home) is { } dir ? PackageShare.InstallFolder(store, manifest, Path.GetFileName(dir), dir) : 0;
+        Folder(requirement, home) is { } dir && manifest.Entries.Where(e => e.Mode == ManifestEntry.Executable).All(e => RunsHere(store.PathOf(e.Id)))
+            ? PackageShare.InstallFolder(store, manifest, Path.GetFileName(dir), dir) : 0;
+
+    /// <summary>False for a Linux program (ELF) of another processor architecture.</summary>
+    public static bool RunsHere(string file)
+    {
+        var header = new byte[20];
+        using (var f = File.OpenRead(file))
+            if (f.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) < header.Length || !header.AsSpan(0, 4).SequenceEqual("\u007fELF"u8))
+                return true;
+        var machine = BitConverter.ToUInt16(header, 18);
+        return System.Runtime.InteropServices.RuntimeInformation.OSArchitecture switch
+        {
+            System.Runtime.InteropServices.Architecture.X64 => machine == 0x3e,
+            System.Runtime.InteropServices.Architecture.Arm64 => machine == 0xb7,
+            _ => true,
+        };
+    }
 }

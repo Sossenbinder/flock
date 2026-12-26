@@ -230,4 +230,22 @@ public sealed class ToolShareTests : IDisposable
             Assert.True((File.GetUnixFileMode(Path.Combine(installed, "chrome-headless-shell-linux64", "chrome-headless-shell")) & UnixFileMode.UserExecute) != 0);
         Assert.Contains(manifest.Entries[0].Id, PackageShare.Referenced(a));
     }
+
+    [Fact]
+    public void A_browser_for_another_processor_is_not_installed()
+    {
+        var arm = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+        string Program(string name, byte machine)
+        {
+            var path = _dir.Combine(name);
+            File.WriteAllBytes(path, [0x7f, (byte)'E', (byte)'L', (byte)'F', .. new byte[14], machine, 0, 1, 2, 3]);
+            return path;
+        }
+        Assert.Equal(!arm, ToolShare.RunsHere(Program("x64", 0x3e)));
+        Assert.Equal(arm, ToolShare.RunsHere(Program("arm64", 0xb7)));
+        File.WriteAllText(_dir.Combine("script"), "#!/bin/sh\necho this is not a program of any processor\n");
+        Assert.True(ToolShare.RunsHere(_dir.Combine("script")));
+        File.WriteAllText(_dir.Combine("empty"), "");
+        Assert.True(ToolShare.RunsHere(_dir.Combine("empty")));
+    }
 }
