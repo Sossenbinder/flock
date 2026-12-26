@@ -503,7 +503,12 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
           return "$rc"
         }
         # The dashboard URL of a running AppHost $1 (from its environment).
-        __env_url() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^ASPNETCORE_URLS=//p' | head -n 1; }
+        __env_url() {
+          local url token
+          url="$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^ASPNETCORE_URLS=//p' | head -n 1)"
+          token="$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^ASPIRE_DASHBOARD_FRONTEND_BROWSERTOKEN=//p' | head -n 1)"
+          [ -z "$url" ] || echo "$url${token:+/login?t=$token}"
+        }
         """;
 
     private BashScript Script(string envKey) =>
@@ -658,14 +663,19 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             export ASPNETCORE_URLS="http://$LAN:$DASH_PORT"
             export ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL="http://localhost:$OTLP_PORT"
             export ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL="http://localhost:$RES_PORT"
-            export ASPIRE_ALLOW_UNSECURED_TRANSPORT=true ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true
+            # It shows connection strings and can stop containers: only with the token in the link that flock prints.
+            TOKEN="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            [ "${#TOKEN}" -eq 32 ] || { echo "could not make a token for the dashboard" >&2; exit 1; }
+            export ASPIRE_DASHBOARD_FRONTEND_BROWSERTOKEN="$TOKEN" DOTNET_DASHBOARD_FRONTEND_BROWSERTOKEN="$TOKEN" # the second: before Aspire 9.2
+            export ASPIRE_ALLOW_UNSECURED_TRANSPORT=true
+            unset ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS
             unset ASPNETCORE_HTTP_PORTS ASPNETCORE_HTTPS_PORTS DOTNET_URLS
             # Its own session, detached from this connection: the AppHost outlives the run.
             setsid bash -c 'echo $$ > "$1"; shift; exec "$@"' flock-apphost "$ENV_DIR/apphost.pid" dotnet "$DLL" \
               > "$ENV_DIR/apphost.log" 2>&1 < /dev/null &
             for _ in $(seq 1 100); do [ -s apphost.pid ] && break; sleep 0.1; done
             [ -s apphost.pid ] || { echo "the AppHost did not start" >&2; exit 1; }
-            echo "http://$LAN:$DASH_PORT"
+            echo "http://$LAN:$DASH_PORT/login?t=$TOKEN"
             """), ct);
     }
 

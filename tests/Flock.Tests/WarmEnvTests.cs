@@ -614,6 +614,7 @@ public sealed class RemoteEnvHostTests : IDisposable
     private readonly TempDir _state = new();
     private readonly RunEventLog _events;
     private readonly Remote _remote;
+    private readonly List<string> _log = [];
     private readonly string _hostsFile;
 
     private const string FakeDotnet = """
@@ -700,7 +701,7 @@ public sealed class RemoteEnvHostTests : IDisposable
     }
 
     private WarmEnvironment Env(string key, string appHost = "AppHost/Fake.AppHost.csproj", string repo = "R") =>
-        new(new RemoteEnvHost(_remote, repo, "run1", appHost, () => $"{repo}/wt-0"), "local", key, new EnvironmentSpec(appHost, 20), _events, _ => { })
+        new(new RemoteEnvHost(_remote, repo, "run1", appHost, () => $"{repo}/wt-0"), "local", key, new EnvironmentSpec(appHost, 20), _events, _log.Add)
         {
             PollInterval = TimeSpan.FromMilliseconds(100),
         };
@@ -727,6 +728,11 @@ public sealed class RemoteEnvHostTests : IDisposable
         var vars = await Env("key1").PrepareAsync(Ct);
         Assert.NotNull(vars);
         Assert.Matches(@"^http://[0-9.]+:\d+$", vars["DASHBOARD"]);
+        // The dashboard shows connection strings: it needs the token of the link, the same one for as long as the AppHost runs.
+        var link = _log.Last(l => l.Contains("; dashboard ")).Split("; dashboard ")[1];
+        Assert.Matches("^" + System.Text.RegularExpressions.Regex.Escape(vars["DASHBOARD"]) + "/login\\?t=[0-9a-f]{32}$", link);
+        Assert.Equal(link, await new RemoteEnvHost(new Remote(new HostConfig("local", null, 1), _home.Path), "R", "run1", "x.csproj", () => "x").DashboardUrlAsync("key1", Ct));
+        Assert.DoesNotContain("login", UiServer.WithoutDashboardToken($$"""{"dashboardUrl":"{{link}}"}"""));
         Assert.Equal("Host=localhost;Password=p'q", vars["ConnectionStrings__db"]);
         Assert.True(File.Exists(Path.Combine(EnvDir("key1"), "bin", "Fake.AppHost.dll")));
         var first = Pid("key1");

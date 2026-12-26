@@ -251,7 +251,7 @@ public static class UiServer
         app.MapGet("/api/runs/{id}/stream", (string id, HttpContext http) =>
             store.ReadMeta(id) is null
                 ? Task.FromResult<IResult>(HttpResults.NotFound(new { error = $"no run '{id}'" }))
-                : StreamAsync(store, id, http, o.PollInterval, stopping));
+                : StreamAsync(store, id, http, o.PollInterval, o.Lan, stopping));
 
         app.MapGet("/api/runs/{id}/shards/{shardId}/failures", (string id, string shardId, int? attempt) =>
             Failures(store, id, shardId, attempt));
@@ -475,7 +475,7 @@ public static class UiServer
     /// id so a reconnecting EventSource resumes where it stopped (<c>Last-Event-ID</c>, or <c>?after=N</c>). Ends with
     /// an <c>end</c> event once the run has finished or its flock process is gone.
     /// </summary>
-    private static async Task<IResult> StreamAsync(RunStore store, string id, HttpContext http, TimeSpan poll, CancellationToken stopping)
+    private static async Task<IResult> StreamAsync(RunStore store, string id, HttpContext http, TimeSpan poll, bool lan, CancellationToken stopping)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, stopping);
         var ct = cts.Token;
@@ -506,7 +506,7 @@ public static class UiServer
                         finished = true;
                     if (line <= after)
                         continue;
-                    sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(json).Append("\n\n");
+                    sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(lan ? WithoutDashboardToken(json) : json).Append("\n\n");
                 }
 
                 if (!finished && store.ReadMeta(id) is { } meta && RunStore.EffectiveState(meta) != RunStates.Running)
@@ -514,7 +514,7 @@ public static class UiServer
                     // Finished between reads (pick up the last lines first) or the flock process died.
                     foreach (var (line, e, json) in reader.ReadNew())
                         if (line > after)
-                            sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(json).Append("\n\n");
+                            sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(lan ? WithoutDashboardToken(json) : json).Append("\n\n");
                     finished = true;
                 }
 
@@ -540,6 +540,13 @@ public static class UiServer
         }
         return HttpResults.Empty;
     }
+
+    /// <summary>
+    /// For <c>--lan</c>, which anyone may read: a warm environment's Aspire dashboard shows connection strings and can stop
+    /// containers, so the link goes out without what opens it.
+    /// </summary>
+    public static string WithoutDashboardToken(string text) =>
+        System.Text.RegularExpressions.Regex.Replace(text, @"/login\?t=[0-9A-Za-z_\-]+", "");
 
     private static IResult Failures(RunStore store, string id, string shardId, int? attempt)
     {
