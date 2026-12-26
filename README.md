@@ -38,8 +38,8 @@ flock test
 With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository, and it is no
 faster than `dotnet test`; for that you add a second machine.
 
-> **`flock: bad file descriptor: 'test'`?** That is a different program: util-linux, on nearly every Linux, has a `flock` too.
-> Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. In scripts, always use the path.
+> **`flock: bad file descriptor: 'test'`?** That is a different program: util-linux, on nearly every Linux, has a `flock`
+too. > Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. In scripts, always use the path.
 
 ### Add a machine
 
@@ -91,6 +91,8 @@ commit.
 - **Each machine builds for itself.** Only changed files travel, and builds are incremental, but the first run on a new
   machine restores and compiles everything. NuGet packages, Playwright browsers and Docker images are copied from a machine
   that has them.
+- **The first run in a repository is the slow one.** flock has no timings yet, so each test project is one piece. From the
+  second run on it splits them.
 - **Tests that share something outside their process**, such as one database or a fixed port, collide when a machine runs
   more than one shard at a time. Testcontainers is fine. For containers that start slowly, flock can keep an Aspire AppHost
   [warm on each machine](docs/warm-env.md).
@@ -109,8 +111,8 @@ commit.
 | [Security](SECURITY.md) | who can run code where, and what is protected |
 | [Contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md) | |
 
-**Uninstall:** `flock fleet remove-machine <name>` for each machine you added, then `dotnet tool uninstall --global Flock.Cli`,
-and delete `~/.flock`, `~/.config/flock` and `~/.local/state/flock`.
+**Uninstall:** `flock fleet remove-machine <name>` for each machine you added, then `dotnet tool uninstall --global
+Flock.Cli`, and delete `~/.flock`, `~/.config/flock` and `~/.local/state/flock`.
 
 ## License
 

@@ -206,7 +206,8 @@ Limits:
 - System packages (ffmpeg, a browser's shared libraries) need root and stay with you; `add-machine` and `doctor` print the
   command.
 - An image tagged `latest`, or one a machine built itself, is not shared; the tests pull or build it.
-- In a repository's first run each test project is one shard. Later runs split long projects by the measured times.
+- In a repository's first run each test project is one shard. Later runs split the long ones by the measured times, so do not
+  judge the speed by the first run.
 
 ## Reference
 

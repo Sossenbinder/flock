@@ -14,10 +14,10 @@ submodules with their files.
   application of it. No restore is needed for that. The answer is cached in `.flock/` until a project, props or targets file
   changes.
 - **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
-- **Shards**: one per test project and framework on the first run. After that, a project whose tests take longer than
-  `shardSeconds` (default 240, start-up included) is split by test class, sized from the timings of earlier runs
-  (`.flock/timings.json`, updated after every run). The last shard of a split project runs every class the others do not
-  list, so a class added since still runs.
+- **Shards**: one per test project and framework on the first run. After that, long projects are split by test class, from
+  the timings of earlier runs (`.flock/timings.json`, updated after every run). A shard aims at 240 s, start-up included, or
+  less when there is less to share out: about three shards per machine, none below 20 s. `shardSeconds` sets it. The last
+  shard of a split project runs every class the others do not list, so a class added since still runs.
 - **Where**: the [fleet](fleet.md) when one of its agents is online; else the [SSH hosts](ssh-hosts.md) of
   `~/.config/flock/hosts.json`; else this machine alone (a slot per 8 CPUs, at most 4). The first line says which and why.
   `--fleet`, `--ssh` or `--local` force one.
@@ -39,7 +39,7 @@ A repository can check in `.flock.json` with its defaults (every field optional)
   "filter": "Category!=Flaky",                  // VSTest syntax; ANDed with every shard's filter
   "environment": { "appHost": "src/tests/Shop.AppHost/Shop.AppHost.csproj" },  // warm-env.md
   "requires": [],                                // tools every shard needs (plan-schema.md)
-  "shardSeconds": 240,                           // aim for shards this long (start-up included)
+  "shardSeconds": 120,                           // aim for shards this long (start-up included)
   "projects": {                                  // per test project (csproj name without extension)
     "Shop.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"], "shards": 6 }
   },
