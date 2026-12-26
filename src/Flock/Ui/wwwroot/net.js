@@ -6,14 +6,8 @@ import { esc, fmtBytes, fmtDur } from "./util.js";
 
 const seconds = (s) => (s == null ? "" : s < 10 ? `${Number(s).toFixed(1)}s` : fmtDur(s));
 
-/** Bytes per second, short: "4.1 MB/s". */
-export function fmtRate(bps) {
-  if (bps == null) return "";
-  if (bps < 1000) return `${Math.round(bps)} B/s`;
-  if (bps < 1e6) return `${(bps / 1e3).toFixed(bps < 1e4 ? 1 : 0)} kB/s`;
-  if (bps < 1e9) return `${(bps / 1e6).toFixed(bps < 1e7 ? 1 : 0)} MB/s`;
-  return `${(bps / 1e9).toFixed(2)} GB/s`;
-}
+/** Bytes per second: "4.1 MiB/s". */
+export const fmtRate = (bps) => (bps == null ? "" : `${fmtBytes(Math.round(bps))}/s`);
 
 /** One chip per source: "client 31 KiB", "agent-1 4.6 MiB" (peers marked). */
 export function sourceChips(sources) {
@@ -59,7 +53,7 @@ export function freshRates(rates) {
   return last && Date.now() - Date.parse(last.at) < 20_000 ? rates : [];
 }
 
-/** The newest rate, as "↑ 12 kB/s ↓ 4.1 MB/s"; nothing when it is stale. */
+/** The newest rate, as "↑ 12.0 KiB/s ↓ 4.1 MiB/s"; nothing when it is stale. */
 export function rateHtml(rates) {
   const r = freshRates(rates).at(-1);
   return r ? `<span class="rate">↑ ${esc(fmtRate(r.sent))} <span class="faint">·</span> ↓ ${esc(fmtRate(r.received))}</span>` : "";

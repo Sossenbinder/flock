@@ -111,7 +111,7 @@ step_update() {
   laptop 'flock test' | tee "$out/update.log" | grep -iE 'updat|joins|PASSED' || fail "the run after the update"
   expect "$out/update.log" '^PASSED: 24 passed' "the result"
   local version; version="$(laptop 'flock --version')"
-  [ "$(count "$out/update.log" "joins .*agent ${version%%+*}")" = 2 ] || fail "not both agents run ${version%%+*}"
+  [ "$(count "$out/update.log" "joins .*flock ${version%%+*}")" = 2 ] || fail "not both agents run ${version%%+*}"
 }
 
 steps=("$@"); [ $# -gt 0 ] || steps=(install server desktop run restart cutoff power update)

@@ -144,7 +144,7 @@ function machineCard(x, f, doctor) {
       <div class="slots" title="${m.busySlots} of ${plural(m.slots, "slot")} busy">${pips}<span class="faint" style="margin-left:6px;font-size:12px">${m.busySlots}/${m.slots} slots</span></div>
       <div class="meters">
         <div class="meter-box"><div class="label"><span>CPU · ${m.cpus}</span><b>${pct(m.cpuLoad)}</b></div>${sparkline(cpu, { w: 150, h: 30 })}</div>
-        <div class="meter-box"><div class="label"><span>Memory</span><b>${(m.memoryAvailableMb / 1024).toFixed(1)} GB free</b></div>${sparkline(mem, { w: 150, h: 30, cls: "mem" })}</div>
+        <div class="meter-box"><div class="label"><span>Memory</span><b>${(m.memoryAvailableMb / 1024).toFixed(1)} GiB free</b></div>${sparkline(mem, { w: 150, h: 30, cls: "mem" })}</div>
         ${live}
       </div>
       <dl class="kv">

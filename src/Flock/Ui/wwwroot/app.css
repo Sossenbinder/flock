@@ -652,7 +652,7 @@ button.item { cursor: pointer; }
 .slots { display: flex; gap: 4px; align-items: center; }
 .slots i { width: 16px; height: 8px; border-radius: 3px; background: var(--panel-2); border: 1px solid var(--border-strong); }
 .slots i.busy { background: var(--run); border-color: var(--run); }
-.meters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .meter-box .label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
 .meter-box .label b { color: var(--text); font-variant-numeric: tabular-nums; }
 .kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
@@ -862,4 +862,4 @@ table.net td .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   table.net td.machine { display: block; font-weight: 600; }
   table.net td.machine::before { content: none; }
 }
-.meter-box.net .spark { width: 100%; }
+.meter-box .spark { width: 100%; }

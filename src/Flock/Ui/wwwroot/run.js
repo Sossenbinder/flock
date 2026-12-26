@@ -654,7 +654,7 @@ function hostDetail(h) {
     return [
       plural(h.slots, "slot"),
       mc ? `CPU ${pct(mc.load)}` : null,
-      mc ? `${(mc.free / 1024).toFixed(1)} GB free` : null,
+      mc ? `${(mc.free / 1024).toFixed(1)} GiB free` : null,
       h.transfer?.bytes === 0 ? "code up to date" : h.transfer ? `code ${h.transfer.bytes != null ? fmtBytes(h.transfer.bytes) : ""}${h.transfer.peerBytes ? ` (${fmtBytes(h.transfer.peerBytes)} from peers)` : ""}${h.transfer.seconds != null ? ` in ${h.transfer.seconds}s` : ""}` : null,
       h.live && !h.traffic && freshRates(S.rates?.[h.name]).length
         ? (() => { const r = S.rates[h.name].at(-1); return `↑ ${fmtRate(r.sent)} ↓ ${fmtRate(r.received)}`; })() : null,
