@@ -12,7 +12,7 @@ namespace Flock.Tests;
 /// </summary>
 public sealed class UiApiTests : IAsyncLifetime
 {
-    private const string Token = "0123456789abcdef0123456789abcdef";
+    private static readonly string Token = new('a', 32);
 
     private readonly TempDir _state = new();
     private readonly TempDir _repo = new();
@@ -213,7 +213,36 @@ public sealed class UiApiTests : IAsyncLifetime
         using var req = new HttpRequestMessage(HttpMethod.Post, "/api/runs") { Content = JsonContent.Create(new { repo = _repo.Path }) };
         req.Headers.Add("X-Flock-Action", "1");
         Assert.Equal(HttpStatusCode.Forbidden, (await http.SendAsync(req, Ct)).StatusCode);
+        using var rebound = new HttpRequestMessage(HttpMethod.Get, "/api/runs") { Headers = { Host = "attacker.example" } };
+        Assert.Equal(HttpStatusCode.MisdirectedRequest, (await http.SendAsync(rebound, Ct)).StatusCode);
         await app.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("localhost", true, true)]
+    [InlineData("192.0.2.7", false, true)]
+    [InlineData("[2001:db8::7]", false, true)]
+    [InlineData("desktop", false, true)]
+    [InlineData("other.local", false, true)]
+    [InlineData("Desktop.home.example", false, true)]
+    [InlineData("desktop-attacker.example", false, false)]
+    [InlineData("attacker.example", false, false)]
+    [InlineData("", false, false)]
+    public void Only_names_of_this_machine_are_answered(string host, bool onLoopback, bool withLan)
+    {
+        Assert.Equal(onLoopback, UiServer.IsOurName(host, lan: false, "desktop"));
+        Assert.Equal(withLan, UiServer.IsOurName(host, lan: true, "desktop"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task The_page_runs_no_script_but_its_own_and_cannot_be_framed()
+    {
+        using var page = await _http.GetAsync("/", Ct);
+        var policy = Assert.Single(page.Headers.GetValues("Content-Security-Policy"));
+        Assert.Matches("script-src 'self' 'sha256-[A-Za-z0-9+/=]{44}';", policy);
+        Assert.Contains("frame-ancestors 'none'", policy);
+        // Scripts in the page itself: only the one the hash is for.
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(await page.Content.ReadAsStringAsync(Ct), "<script(?! [^>]*src=)"));
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

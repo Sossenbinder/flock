@@ -115,8 +115,17 @@ public static class UiServer
         var store = new RunStore(o.StateDir ?? StateDir.Default);
         var stopping = app.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
 
-        if (!o.Lan)
-            app.Use(RejectForeignHosts);
+        app.Use((http, next) => RejectForeignHosts(http, next, o.Lan));
+        var policy = ContentSecurityPolicy();
+        app.Use((http, next) =>
+        {
+            // Test names, messages and output come from the code under test: should the page ever forget to escape some, a
+            // browser still runs no script but the page's own, and no other site can frame it.
+            http.Response.Headers.ContentSecurityPolicy = policy;
+            http.Response.Headers.XContentTypeOptions = "nosniff";
+            http.Response.Headers["Referrer-Policy"] = "no-referrer";
+            return next();
+        });
         var token = o.Lan ? null : o.ActionToken ?? LoadOrCreateToken(store.Root);
         if (token is not null)
             app.Use((http, next) => TakeToken(http, next, token));
@@ -458,16 +467,37 @@ public static class UiServer
             .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a));
 
     /// <summary>
-    /// Bound to loopback, the only legitimate Host headers are loopback names. Anything else is a page on another
-    /// site reaching us through DNS rebinding, so refuse it.
+    /// A page on another site can reach this server through DNS rebinding, but its requests still carry that site's name. On
+    /// loopback only loopback names are ours; with <c>--lan</c> also addresses and names no public site can have: one label
+    /// (<c>desktop</c>), <c>.local</c>, or this machine's own name in the network's domain.
     /// </summary>
-    private static Task RejectForeignHosts(HttpContext http, Func<Task> next)
+    private static Task RejectForeignHosts(HttpContext http, Func<Task> next, bool lan)
     {
-        var host = http.Request.Host.Host;
-        if (host is "localhost" or "127.0.0.1" or "[::1]" or "::1")
+        if (IsOurName(http.Request.Host.Host, lan, Environment.MachineName))
             return next();
         http.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
         return Task.CompletedTask;
+    }
+
+    public static bool IsOurName(string host, bool lan, string machine)
+    {
+        if (host is "localhost" or "127.0.0.1" or "[::1]" or "::1")
+            return true;
+        return lan && host.Length > 0
+               && (IPAddress.TryParse(host.Trim('[', ']'), out _) || !host.Contains('.') || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+                   || host.StartsWith(machine.Split('.')[0] + ".", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Only this server's own scripts, and the one line in index.html that sets the theme, by its hash.</summary>
+    private static string ContentSecurityPolicy()
+    {
+        using var stream = typeof(UiServer).Assembly.GetManifestResourceStream("wwwroot/index.html")!;
+        var html = new StreamReader(stream).ReadToEnd();
+        var from = html.IndexOf("<script>", StringComparison.Ordinal) + "<script>".Length;
+        var script = html[from..html.IndexOf("</script>", from, StringComparison.Ordinal)];
+        var hash = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(script)));
+        return $"default-src 'self'; script-src 'self' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+               + "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
     }
 
     /// <summary>
