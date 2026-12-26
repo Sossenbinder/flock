@@ -216,9 +216,9 @@ var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md
 
 var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };
 var planCommand = new Command("plan", "Print the plan flock test would make here (test projects, .flock.json, earlier runs' timings), without running it") { planOutOption };
-planCommand.SetAction((parse, ct) => PlanCommand.RunAsync(parse.GetValue(planOutOption), Console.Out, Console.Error, ct));
+planCommand.SetAction((parse, ct) => PlanCommand.RunAsync(parse.GetValue(planOutOption), parse.GetValue(hostsOption), parse.GetValue(fleetFileOption), Console.Out, Console.Error, ct));
 
-var root = new RootCommand("flock: run a repository's tests across your own machines: an Orleans fleet, SSH hosts or this one")
+var root = new RootCommand("Run a .NET repository's tests on all your machines. Documentation: https://github.com/Sossenbinder/Flock")
 {
     doctor, test, planCommand, ui, env, hostsCommand, agent, fleetCommand, hostsOption, fleetFileOption,
 };

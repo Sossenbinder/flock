@@ -7,12 +7,16 @@ namespace Flock;
 /// of this flock's protocol is online, else the SSH hosts of hosts.json, else this machine alone. Each choice is said in
 /// one line, with the reason the fleet was passed over.
 /// </summary>
+/// <param name="Machines">Fleet: how many agents are online, as far as this looked; else null.</param>
+public sealed record SelectedMode(RunMode Mode, int? Machines = null);
+
+/// <inheritdoc cref="SelectedMode"/>
 public static class ModeSelection
 {
-    public static async Task<RunMode> ResolveAsync(TestRunOptions o, Action<string> log, CancellationToken ct)
+    public static async Task<SelectedMode> ResolveAsync(TestRunOptions o, Action<string> log, CancellationToken ct)
     {
         if (o.Mode != RunMode.Auto)
-            return o.Mode;
+            return new(o.Mode);
         var hostsFile = o.HostsConfigPath ?? Hosts.DefaultPath;
         var fallback = File.Exists(hostsFile) ? RunMode.Ssh : RunMode.Local;
         var instead = fallback == RunMode.Ssh ? $"running on the SSH hosts of {hostsFile}" : "running on this machine only";
@@ -20,7 +24,7 @@ public static class ModeSelection
         if (!File.Exists(fleetFile))
         {
             log($"mode: {(fallback == RunMode.Ssh ? $"SSH hosts ({hostsFile})" : "this machine only (no fleet.json or hosts.json)")}");
-            return fallback;
+            return new(fallback);
         }
 
         FleetDiagnostics.Report report;
@@ -37,13 +41,13 @@ public static class ModeSelection
                                    (ex is OperationCanceledException && !ct.IsCancellationRequested))
         {
             log($"fleet: {(ex is OperationCanceledException ? "the store did not answer in 20 s" : ex.Message)}; {instead}");
-            return fallback;
+            return new(fallback);
         }
 
         if (report.StoreProblem is { } problem)
         {
             log($"fleet: {problem}: {cfg.Redis}; {instead}");
-            return fallback;
+            return new(fallback);
         }
         HashSet<string> updatable = [];
         try
@@ -56,17 +60,38 @@ public static class ModeSelection
         if (Online(members, updatable, DateTimeOffset.UtcNow) is { } online)
         {
             log($"mode: fleet ({online})");
-            return RunMode.Fleet;
+            return new(RunMode.Fleet, Count(members, updatable));
         }
         if (cfg.WakeOnRun && await WakeAsync(cfg, fleetFile, updatable, log, ct) is { } woken)
         {
             if (woken.Online)
-                return RunMode.Fleet;
+                return new(RunMode.Fleet, Count(woken.Members, updatable));
             members = woken.Members;
         }
         log($"fleet: {FleetDiagnostics.Explain(members, FleetProtocol.Version, DateTimeOffset.UtcNow)}; {instead}");
-        return fallback;
+        return new(fallback);
     }
+
+    /// <summary>
+    /// For <c>flock plan</c>, which connects to nothing: the machines set up from here for the fleet, else the slots of hosts.json,
+    /// else those of this machine. <c>flock test</c> counts the agents that are online.
+    /// </summary>
+    public static int ConfiguredSlots(string? hostsFile, string? fleetFile)
+    {
+        try
+        {
+            if (File.Exists(fleetFile ?? FleetConfig.DefaultPath))
+                return Math.Max(1, MachineRegistry.Load(fleetFile ?? FleetConfig.DefaultPath).Count);
+            if (File.Exists(hostsFile ?? Hosts.DefaultPath))
+                return Hosts.Load(hostsFile ?? Hosts.DefaultPath).Sum(h => h.Slots);
+        }
+        catch (Exception ex) when (ex is FleetConfigException or HostsConfigException) { /* flock test says what is wrong with it */ }
+        return Hosts.ImplicitLocal().Slots;
+    }
+
+    private static int Count(IReadOnlyList<MemberInfo> members, IReadOnlySet<string> updatable) =>
+        members.Where(m => m.Live(DateTimeOffset.UtcNow) && (m.Protocol == FleetProtocol.Version || updatable.Contains(m.SiloName)))
+            .Select(m => m.SiloName).Distinct(StringComparer.Ordinal).Count();
 
     /// <summary>The agents a fleet run can use, in words, or null when there are none.</summary>
     /// <param name="updatable">Machines this one set up and can update: on another protocol, the fleet run updates them first.</param>

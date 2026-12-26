@@ -526,17 +526,20 @@ public static class TestCommand
         IReadOnlyList<HostConfig> hosts = [];
         Fleet.FleetConfig? fleet = null;
         Fleet.FleetTls? fleetTls = null;
+        int slots;
         try
         {
             if (o.PlanPath is not null)
                 plan = PlanParser.Load(o.PlanPath);
-            var mode = await ModeSelection.ResolveAsync(o, Log, ct);
+            var (mode, machines) = await ModeSelection.ResolveAsync(o, Log, ct);
             if (mode == RunMode.Fleet)
             {
                 if (o.IncludeBusy)
                     Log("note: --include-busy is for SSH hosts; the fleet places shards by load itself");
                 fleet = Fleet.FleetConfig.Load(o.FleetFile);
                 fleetTls = Fleet.FleetTls.Load(fleet.TlsDir);
+                // For the size of the shards only. How many slots each machine has shows when it joins.
+                slots = Math.Min(machines ?? 2, o.Hosts is { Count: > 0 } named ? named.Count : int.MaxValue);
             }
             else
             {
@@ -545,6 +548,7 @@ public static class TestCommand
                     : Hosts.Select(Hosts.Load(o.HostsConfigPath), o.Hosts);
                 if (mode == RunMode.Local)
                     hosts = hosts.Where(h => h.IsLocal).DefaultIfEmpty(Hosts.ImplicitLocal()).ToList();
+                slots = hosts.Sum(h => h.Slots);
             }
         }
         catch (Exception ex) when (ex is PlanException or HostsConfigException or Fleet.FleetConfigException or Fleet.FleetCertException)
@@ -587,7 +591,7 @@ public static class TestCommand
             Log($"snapshot {snapshot.Commit[..12]} (run {runId})");
             if (plan is null)
             {
-                var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, Log, ct, o.Frameworks);
+                var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, Log, ct, o.Frameworks, slots);
                 plan = auto.Plan;
                 Log($"plan: {Scheduler.Plural(plan.Shards.Count, "shard")} from {Scheduler.Plural(plan.Shards.Select(x => x.Project).Distinct().Count(), "test project")}" +
                     (File.Exists(Path.Combine(repoRoot, RepoSettings.FileName)) ? $" ({RepoSettings.FileName})" : ""));

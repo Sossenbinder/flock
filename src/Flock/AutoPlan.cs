@@ -20,15 +20,16 @@ public sealed record RepoSettings(
     IReadOnlyList<string>? Requires = null,
     IReadOnlyList<string>? TestProjects = null,
     IReadOnlyList<string>? Exclude = null,
-    double ShardSeconds = RepoSettings.DefaultShardSeconds,
+    double? ShardSeconds = null,
     IReadOnlyDictionary<string, ProjectSettings>? Projects = null,
     IReadOnlyList<string>? Frameworks = null)
 {
     public const string FileName = ".flock.json";
 
     /// <summary>
-    /// The wall time a shard aims at, its start-up included: a project whose tests take longer is split by class. (One with
-    /// about 50 s of start-up and 1,130 s of work gets 6 shards.)
+    /// The wall time a shard aims at, its start-up included, when the repository does not say: a project whose tests take
+    /// longer is split by class. (One with about 50 s of start-up and 1,130 s of work gets 6 shards.) Less when there is less
+    /// to do than the machines could share out, see <see cref="AutoPlan.TargetSeconds"/>.
     /// </summary>
     public const double DefaultShardSeconds = 240;
 }
@@ -147,7 +148,7 @@ public static class RepoSettingsFile
             PlanParser.ParseRequires(raw.Requires, $"{f}: requires").ToList(),
             raw.TestProjects?.Select(p => p!).ToList(),
             raw.Exclude?.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e!.Trim()).ToList(),
-            raw.ShardSeconds ?? RepoSettings.DefaultShardSeconds,
+            raw.ShardSeconds,
             projects,
             raw.Frameworks?.Select(x => PlanParser.ParseFramework(x, $"{f}: frameworks entry")).OfType<string>().ToList());
     }
@@ -366,7 +367,7 @@ public static class AutoPlan
     public sealed record Result(TestPlan Plan, IReadOnlyList<string> Notes);
 
     public static async Task<Result> CreateAsync(string repoRoot, string commit, Action<string> log, CancellationToken ct,
-        IReadOnlyList<string>? frameworks = null)
+        IReadOnlyList<string>? frameworks = null, int slots = 1)
     {
         var settings = RepoSettingsFile.Load(repoRoot);
         if (frameworks is { Count: > 0 })
@@ -386,7 +387,7 @@ public static class AutoPlan
         if (projects.Count == 0)
             throw new PlanException($"no test projects found in this repository (name them in {RepoSettings.FileName}: \"testProjects\")");
         var repoName = settings.RepoName ?? SafeId(Path.GetFileName(repoRoot.TrimEnd('/')));
-        return Build(repoName, settings, projects, TimingStore.Load(flockDir), found);
+        return Build(repoName, settings, projects, TimingStore.Load(flockDir), found, slots);
     }
 
     public static string StemOf(string project) => Path.GetFileNameWithoutExtension(project.Split('/')[^1]);
@@ -411,8 +412,22 @@ public static class AutoPlan
         return (0, s.Sum(x => x.WallSeconds) / s.Sum(x => x.ClassSeconds));
     }
 
+    /// <summary>
+    /// How long a shard should be when the repository does not say: <see cref="RepoSettings.DefaultShardSeconds"/>, or less when
+    /// all tests together are too short to give every slot a few of those. A suite of 90 s in one project would otherwise
+    /// never be split, and a second machine would have nothing to do. Three per slot, so a slow machine can take fewer; at
+    /// least 20 s, since each one starts a test host.
+    /// </summary>
+    public static double TargetSeconds(IEnumerable<TimingStore.ProjectTimings?> projects, int slots)
+    {
+        if (slots < 2)
+            return RepoSettings.DefaultShardSeconds;
+        var total = projects.Sum(p => p is not null && Model(p.Shards) is { } m ? m.Startup + m.Rate * p.Classes.Values.Sum() : 0);
+        return Math.Clamp(total / (3 * slots), 20, RepoSettings.DefaultShardSeconds);
+    }
+
     public static Result Build(string repoName, RepoSettings settings, IReadOnlyList<string> projects, TimingStore timings,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1)
     {
         var notes = new List<string>();
         var targets = Targets(projects, frameworks, settings.Frameworks, notes);
@@ -423,15 +438,18 @@ public static class AutoPlan
         // A project's name, or its path when another test project has the same name.
         string Label(string project) => projects.Count(p => StemOf(p) == StemOf(project)) == 1 ? StemOf(project) : project;
         var ids = new HashSet<string>(StringComparer.Ordinal);
+        // By path; by name only when no other test project has that name (old stores and seeded timings are by name).
+        TimingStore.ProjectTimings? Known(string project, string suffix) =>
+            timings.Projects.GetValueOrDefault(project + suffix)
+            ?? (projects.Count(p => StemOf(p) == StemOf(project)) == 1 ? timings.Projects.GetValueOrDefault(StemOf(project) + suffix) : null);
+        var shardSeconds = settings.ShardSeconds ?? TargetSeconds(targets.Select(t => Known(t.Project, Shard.FrameworkSuffix(t.Framework))), slots);
         foreach (var (project, framework) in targets)
         {
             var suffix = Shard.FrameworkSuffix(framework);
             var stem = StemOf(project);
             var own = settings.Projects?.GetValueOrDefault(project) ?? settings.Projects?.GetValueOrDefault(stem);
             var requires = (settings.Requires ?? []).Concat(own?.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
-            // By path; by name only when no other test project has that name (old stores and seeded timings are by name).
-            var known = timings.Projects.GetValueOrDefault(project + suffix)
-                        ?? (projects.Count(p => StemOf(p) == stem) == 1 ? timings.Projects.GetValueOrDefault(stem + suffix) : null);
+            var known = Known(project, suffix);
             var classes = known?.Classes.Where(c => c.Value >= 0).ToList() ?? [];
             var model = known is null ? null : Model(known.Shards);
 
@@ -443,7 +461,7 @@ public static class AutoPlan
             else if (model is { } m)
                 // Work per shard: what the target leaves after start-up, but never less than the start-up itself, so
                 // splitting never spends more on starting shards than on running tests.
-                count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / Math.Max(1, Math.Max(settings.ShardSeconds - m.Startup, m.Startup)) - 1e-6);
+                count = (int)Math.Ceiling(m.Rate * classes.Sum(c => c.Value) / Math.Max(1, Math.Max(shardSeconds - m.Startup, m.Startup)) - 1e-6);
             else
             {
                 count = 1;
@@ -735,13 +753,13 @@ public static partial class TestProjectFinder
 /// <summary><c>flock plan</c>: the plan <c>flock test</c> would make in this repository, printed or written.</summary>
 public static class PlanCommand
 {
-    public static async Task<int> RunAsync(string? outPath, TextWriter stdout, TextWriter log, CancellationToken ct)
+    public static async Task<int> RunAsync(string? outPath, string? hostsFile, string? fleetFile, TextWriter stdout, TextWriter log, CancellationToken ct)
     {
         try
         {
             var repoRoot = await Git.TopLevelAsync(Environment.CurrentDirectory, ct);
             var snapshot = await Snapshot.CreateAsync(repoRoot, ct);
-            var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, m => log.WriteLine(m), ct);
+            var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, m => log.WriteLine(m), ct, slots: ModeSelection.ConfiguredSlots(hostsFile, fleetFile));
             var p = auto.Plan;
             log.WriteLine($"{Scheduler.Plural(p.Shards.Count, "shard")} from {Scheduler.Plural(p.Shards.Select(x => x.Project).Distinct().Count(), "test project")}" +
                           (p.Shards.All(x => x.EstimatedSeconds is null) ? "" : $", about {p.Shards.Sum(x => x.EstimatedSeconds ?? 0):0} s of shard time"));

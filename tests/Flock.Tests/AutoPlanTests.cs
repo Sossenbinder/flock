@@ -281,11 +281,29 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void A_short_suite_in_one_project_is_split_for_the_machines_there_are()
+    {
+        // 90 s in one project: far below the default of 240 s a shard.
+        var classes = Enumerable.Range(0, 30).ToDictionary(i => $"N.C{i:00}", _ => 3.0);
+        var timings = Timings("Shop.Tests", classes, (90, 90));
+        int Shards(int slots, RepoSettings? s = null) => AutoPlan.Build("Demo", s ?? new RepoSettings(), ["Shop.Tests.csproj"], timings, slots: slots).Plan.Shards.Count;
+
+        Assert.Equal(1, Shards(1)); // nobody to share with
+        Assert.Equal(5, Shards(2)); // 20 s each: less would be mostly start-up
+        Assert.Equal(5, Shards(8));
+        Assert.Equal(1, Shards(8, new RepoSettings(ShardSeconds: 240))); // the repository's word counts
+        // A long suite keeps the default.
+        var known = new TimingStore.ProjectTimings { Classes = new(classes.ToDictionary(c => c.Key, _ => 100.0)), Shards = [new(3000, 3000)] };
+        Assert.Equal(240, AutoPlan.TargetSeconds([known, null], 4));
+        Assert.Equal(125, AutoPlan.TargetSeconds([known], 8));
+    }
+
+    [Fact]
     public async Task Without_fleet_json_or_hosts_json_the_run_stays_on_this_machine()
     {
         using var tmp = new TempDir();
         var lines = new List<string>();
-        var mode = await ModeSelection.ResolveAsync(
+        var (mode, _) = await ModeSelection.ResolveAsync(
             new TestRunOptions(null, false, null, false, HostsConfigPath: tmp.Combine("hosts.json"), FleetFile: tmp.Combine("fleet.json")), lines.Add, Ct);
         Assert.Equal(RunMode.Local, mode);
         Assert.Equal("mode: this machine only (no fleet.json or hosts.json)", Assert.Single(lines));
@@ -293,7 +311,7 @@ public sealed class AutoPlanTests
         File.WriteAllText(tmp.Combine("hosts.json"), """[{ "name": "a", "ssh": "u@a" }]""");
         File.WriteAllText(tmp.Combine("fleet.json"), """{ "clusterId": "x", "redis": "127.0.0.1:1", "tlsDir": "/nonexistent" }""");
         lines.Clear();
-        mode = await ModeSelection.ResolveAsync(
+        (mode, _) = await ModeSelection.ResolveAsync(
             new TestRunOptions(null, false, null, false, HostsConfigPath: tmp.Combine("hosts.json"), FleetFile: tmp.Combine("fleet.json")), lines.Add, Ct);
         Assert.Equal(RunMode.Ssh, mode);
         Assert.StartsWith("fleet: ", Assert.Single(lines));
