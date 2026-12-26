@@ -873,7 +873,7 @@ public static class TestCommand
             var executors = probes.Where(p => p.joined).Select(p => new RemoteHostExecutor(p.remote, run, Log, events)).ToList();
             if (executors.Count == 0)
             {
-                log.WriteLine("flock: no host can take part in this run");
+                log.WriteLine("flock: no machine can take part in this run");
                 return ExitCodes.Failed;
             }
 
@@ -898,7 +898,7 @@ public static class TestCommand
         async Task<int> SummarizeAsync(ScheduleResult schedule, List<HostSummary> hostSummaries)
         {
             if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
-                Log(schedule.Hosts.Count == 1 ? "nothing ran" : "no host could prepare the run, so nothing ran");
+                Log(schedule.Hosts.Count == 1 ? "nothing ran" : "no machine could prepare the run, so nothing ran");
 
             string? hint = null;
             summary = Results.Summarize(runId, snapshot.Commit, plan.Shards, schedule, started.Elapsed, localRunDir, hostSummaries);

@@ -15,8 +15,8 @@ doctor.SetAction((parse, ct) => Doctor.RunAsync(parse.GetValue(hostsOption), Con
 var planOption = new Option<string?>("--plan") { Description = "Shard plan JSON (docs/plan-schema.md); default: made from the repository's test projects, .flock.json and earlier runs' timings" };
 var jsonOption = new Option<bool>("--json") { Description = "Print the summary as JSON and write summary.json" };
 var frameworkOption = new Option<string[]>("--framework", "-f") { Description = "Only these target frameworks, e.g. -f net10.0 (default: each one that runs on Linux)" };
-var hostOption = new Option<string?>("--host") { Description = "Only use these hosts (comma-separated names)" };
-var busyOption = new Option<bool>("--include-busy") { Description = "Also use hosts whose load is at or above 0.75 x CPUs" };
+var hostOption = new Option<string?>("--host") { Description = "Only use these machines (comma-separated names)" };
+var busyOption = new Option<bool>("--include-busy") { Description = "SSH hosts: also those whose load is at or above 0.75 x CPUs" };
 
 var fleetOption = new Option<bool>("--fleet") { Description = "Only the fleet (default: the fleet when an agent is online, else the SSH hosts, else this machine)" };
 var sshOption = new Option<bool>("--ssh") { Description = "Only the SSH hosts of hosts.json" };
@@ -78,10 +78,10 @@ ui.SetAction((parse, ct) =>
 List<string>? HostNames(string? value) =>
     value?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
 
-var envHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
+var envHostOption = new Option<string?>("--host") { Description = "Only these machines (comma-separated names)" };
 var envRepoOption = new Option<string?>("--repo") { Description = "Only this repo's environments (the plan's repoName; default: every repo)" };
 var purgeOption = new Option<bool>("--purge") { Description = "Also remove the environment's persistent containers and their volumes" };
-var envStatus = new Command("status", "Show each host's warm environments: repo, envKey, AppHost alive and ready, uptime, dashboard") { envHostOption, envRepoOption };
+var envStatus = new Command("status", "Show each machine's warm environments: repo, envKey, AppHost alive and ready, uptime, dashboard") { envHostOption, envRepoOption };
 envStatus.SetAction((parse, ct) =>
     EnvCommand.StatusAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), Console.Out, Console.Error, ct,
         repo: parse.GetValue(envRepoOption)));
@@ -91,7 +91,7 @@ envDown.SetAction((parse, ct) =>
         Console.Out, Console.Error, ct, repo: parse.GetValue(envRepoOption)));
 var env = new Command("env", "Show or stop the warm test environments that flock keeps on each machine (docs/warm-env.md)") { envStatus, envDown };
 
-var setupHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
+var setupHostOption = new Option<string?>("--host") { Description = "Only these machines (comma-separated names)" };
 var setupPlanOption = new Option<string?>("--plan") { Description = "Shard plan whose test projects' runtimes to install (default: the repository's test projects, as flock test finds them)" };
 var hostsSetup = new Command("setup",
     "Install the .NET SDK and runtimes the tests need on the hosts, without root, and print what needs root. Safe to run again") { setupHostOption, setupPlanOption };

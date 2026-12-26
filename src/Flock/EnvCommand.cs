@@ -51,7 +51,7 @@ public static class EnvCommand
             }
         }));
 
-        var rows = new List<string[]> { new[] { "HOST", "REPO", "ENVKEY", "APPHOST", "READY", "UPTIME", "DASHBOARD" } };
+        var rows = new List<string[]> { new[] { "MACHINE", "REPO", "ENVKEY", "APPHOST", "READY", "UPTIME", "DASHBOARD" } };
         foreach (var (name, error, envs) in results)
         {
             if (error is not null)

@@ -10,7 +10,7 @@ public class TerminalColorsTests
     [InlineData("12:00:01 [server] Shop.Tests-1 failed (3 s, exit 2); retrying 1 failed test", "<2>12:00:01<> [server] Shop.Tests-1 <31>failed<> (3 s, exit 2); retrying 1 failed test")]
     [InlineData("12:00:01 [server] Shop.Tests-1 started (attempt 2, 1 failed test only)", "<2>12:00:01<> [server] Shop.Tests-1 started (attempt 2, 1 failed test only)")]
     [InlineData("Shop.Tests-1  server  3s        6       0       passed (attempt 2: retried 1 failed test)  1", "Shop.Tests-1  server  3s        6       0       <32>passed<> (attempt 2: retried 1 failed test)  1")]
-    [InlineData("SHARD  HOST  DURATION  PASSED  FAILED  RESULT  FLAKY", "SHARD  HOST  DURATION  PASSED  FAILED  RESULT  FLAKY")]
+    [InlineData("SHARD  MACHINE  DURATION  PASSED  FAILED  RESULT  FLAKY", "SHARD  MACHINE  DURATION  PASSED  FAILED  RESULT  FLAKY")]
     [InlineData("  FAIL docker: not running", "  <31>FAIL<> docker: not running")]
     [InlineData("  ok   ssh: me@server", "  <32>ok<>   ssh: me@server")]
     [InlineData("  \"outcome\": \"passed\",", "  \"outcome\": \"passed\",")]

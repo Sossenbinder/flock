@@ -308,7 +308,7 @@ public sealed class Scheduler(
             if (hostLost)
             {
                 if (firstLoss)
-                    _log($"[{host.Name}] dropped: unreachable; its shards go to the other hosts");
+                    _log($"[{host.Name}] dropped: unreachable; its shards go to the other machines");
                 return;
             }
         }
@@ -367,7 +367,7 @@ public sealed class Scheduler(
         AttemptOutcome.Passed => $"passed ({a.Duration.TotalSeconds:0} s)",
         AttemptOutcome.Failed => $"failed ({a.Duration.TotalSeconds:0} s{(a.ExitCode is { } c ? $", exit {c}" : "")})",
         AttemptOutcome.TimedOut => $"timed out ({a.Duration.TotalSeconds:0} s)",
-        AttemptOutcome.HostLost => $"lost its host after {a.Duration.TotalSeconds:0} s; queued again",
+        AttemptOutcome.HostLost => $"lost its machine after {a.Duration.TotalSeconds:0} s; queued again",
         _ => "cancelled",
     };
 

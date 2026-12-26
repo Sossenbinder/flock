@@ -40,7 +40,7 @@ public static class Hosts
     {
         path ??= DefaultPath;
         if (!File.Exists(path))
-            throw new HostsConfigException($"hosts config not found: {path} (see samples/hosts.json in the Flock repo)");
+            throw new HostsConfigException($"hosts file not found: {path} (docs/ssh-hosts.md shows one)");
         return Parse(File.ReadAllText(path), path);
     }
 

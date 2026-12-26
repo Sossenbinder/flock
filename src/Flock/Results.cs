@@ -317,7 +317,7 @@ public static class Results
                 : $"{Words(x.Outcome)} (attempt {x.Attempts}: retried the whole shard)",
             x.Flaky == 0 ? "" : x.Flaky.ToString(),
         }).ToList();
-        WriteTable(w, ["SHARD", "HOST", "DURATION", "PASSED", "FAILED", "RESULT", "FLAKY"], rows);
+        WriteTable(w, ["SHARD", "MACHINE", "DURATION", "PASSED", "FAILED", "RESULT", "FLAKY"], rows);
 
         foreach (var id in s.NotRun)
             w.WriteLine($"not run: {id}");

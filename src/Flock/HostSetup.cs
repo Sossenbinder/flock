@@ -142,7 +142,7 @@ public static partial class HostSetup
             stdout.WriteLine();
         }
 
-        Results.WriteTable(stdout, ["HOST", "RESULT"], reports.Select(r => new[] { r.Host, r.Result }).ToList());
+        Results.WriteTable(stdout, ["MACHINE", "RESULT"], reports.Select(r => new[] { r.Host, r.Result }).ToList());
         return ct.IsCancellationRequested ? ExitCodes.Cancelled
             : reports.All(r => r.Result == "ready") ? ExitCodes.Passed : ExitCodes.Failed;
     }
@@ -626,7 +626,7 @@ public static partial class HostSetup
         else if (Satisfies(inv.Home, req))
         {
             done.Add($"dotnet ok: {installDir}/dotnet has {Describe(inv.Home!, req)}");
-            notes.Add($"flock uses {(inv.Current?.Path ?? "no dotnet (none on PATH)")} on this host; set \"dotnet\": \"{installDir}/dotnet\" for {host.Name} in hosts.json");
+            notes.Add($"flock uses {(inv.Current?.Path ?? "no dotnet (none on PATH)")} on this machine; set \"dotnet\": \"{installDir}/dotnet\" for {host.Name} in hosts.json");
         }
         else if (inv.Home?.Broken is { } broken)
             notes.Add($"{installDir}/dotnet does not run: {broken}");

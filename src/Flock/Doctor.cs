@@ -58,7 +58,7 @@ public static partial class Doctor
         stdout.WriteLine($"client: dotnet {clientVersion ?? "not found"}" +
                          (repoTf is { } tf ? $", repo targets net{tf}.0 (src/Directory.Build.props)" : ""));
         stdout.WriteLine();
-        Results.WriteTable(stdout, ["HOST", "SSH", "GIT", "DOTNET", "SDKS", "DOCKER", "RESULT"],
+        Results.WriteTable(stdout, ["MACHINE", "SSH", "GIT", "DOTNET", "SDKS", "DOCKER", "RESULT"],
             reports.Select(r => new[]
             {
                 r.Host, r.Ssh, r.Git, r.Dotnet, r.Sdks.Count == 0 ? "-" : string.Join(",", r.Sdks), r.Docker, r.Result,
