@@ -15,12 +15,24 @@
     <ToolCommandName>flock</ToolCommandName>
     <PackageId>Flock.Cli</PackageId>
     <Version>0.1.0</Version>
-    <Description>Run a test shard plan across your own machines over SSH.</Description>
+    <Description>Run a .NET test suite on all the machines you own: flock test splits the tests, sends your working tree to every machine that is online, and brings back one result. xUnit, NUnit, MSTest and TUnit. Linux only.</Description>
+    <Authors>Sossenbinder</Authors>
+    <PackageTags>test;testing;test-runner;distributed;parallel;sharding;dotnet-tool;xunit;nunit;mstest;tunit;orleans</PackageTags>
+    <PackageProjectUrl>https://github.com/Sossenbinder/Flock</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Sossenbinder/Flock</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageReleaseNotes>https://github.com/Sossenbinder/Flock/blob/main/CHANGELOG.md</PackageReleaseNotes>
     <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/nupkg</PackageOutputPath>
     <DefineConstants Condition="'$(FleetProtocolNext)' == 'true'">$(DefineConstants);FLEET_PROTOCOL_NEXT</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Its own: README.md at the root has relative links and a picture, which nuget.org does not resolve. -->
+    <None Include="PackageReadme.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Ui/wwwroot/**" LogicalName="wwwroot/%(RecursiveDir)%(Filename)%(Extension)" />

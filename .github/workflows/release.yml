@@ -1,0 +1,44 @@
+# Publishes a version: push a tag like v0.1.0. Nothing else starts this.
+# Before the first one: a trusted publishing policy for this repository and this file on nuget.org, an environment called
+# "release" here, and the repository variable NUGET_USER (the nuget.org profile name).
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: write # the GitHub release
+      id-token: write # nuget.org gives a key for one hour in exchange
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Test
+        run: dotnet test --solution Flock.slnx -c Release --timeout 5m
+      - name: Pack
+        run: dotnet pack src/Flock -c Release -p:Version="${GITHUB_REF_NAME#v}" -p:ContinuousIntegrationBuild=true -o out
+      - name: The package installs and starts
+        run: |
+          dotnet tool install Flock.Cli --tool-path tool --add-source out --version "${GITHUB_REF_NAME#v}"
+          tool/flock --version
+      - uses: NuGet/login@v1
+        id: nuget
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Publish
+        env:
+          NUGET_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dotnet nuget push out/*.nupkg --api-key "$NUGET_KEY" --source https://api.nuget.org/v3/index.json
+          gh release create "$GITHUB_REF_NAME" out/*.nupkg --title "$GITHUB_REF_NAME" --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md)."
