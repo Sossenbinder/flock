@@ -103,7 +103,7 @@ public static class Hosts
             return hosts;
         var unknown = names.Where(n => hosts.All(h => h.Name != n)).ToList();
         if (unknown.Count > 0)
-            throw new HostsConfigException($"unknown host(s): {string.Join(", ", unknown)}; configured: {string.Join(", ", hosts.Select(h => h.Name))}");
+            throw new HostsConfigException($"unknown machine: {string.Join(", ", unknown)}; configured: {string.Join(", ", hosts.Select(h => h.Name))}");
         return hosts.Where(h => names.Contains(h.Name)).ToList();
     }
 }

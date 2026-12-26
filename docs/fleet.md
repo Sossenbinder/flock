@@ -66,7 +66,7 @@ that. If you are logged in to that machine's desktop and the line put you into t
 again. The command ends with:
 
 ```
-[server] joined the fleet: server (2 slot(s), 16 CPUs at 3 %, 29120 MB free)
+[server] joined the fleet: server (2 slots, 16 CPUs at 3 %, 29120 MB free)
 ```
 
 **3. Every other machine**, the same way:

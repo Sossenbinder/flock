@@ -117,7 +117,7 @@ public static class FleetCommand
         var fleet = c.Grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
         var machines = await fleet.GetMachines();
         var runs = await fleet.GetActiveRuns();
-        stdout.WriteLine($"fleet {c.Config.OrleansClusterId} via {c.Config.Redis}: {machines.Count(m => m.Online)} of {machines.Length} machine(s) online");
+        stdout.WriteLine($"fleet {c.Config.ClusterId} via {c.Config.Redis}: {machines.Count(m => m.Online)} of {Scheduler.Plural(machines.Length, "machine")} online");
         var (nameWidth, versionWidth) = (machines.Select(m => m.Status.Name.Length).Append(12).Max(), machines.Select(m => m.Status.Version.Length).Append(8).Max());
         stdout.WriteLine($"{"MACHINE".PadRight(nameWidth)} {"STATE",-9} {"SLOTS",-6} {"CPUS",-5} {"CPU",-5} {"FREE MB",-8} {"DOCKER",-7} {"DOTNET",-10} {"VERSION".PadRight(versionWidth)} ENVIRONMENTS");
         foreach (var m in machines)
@@ -428,7 +428,7 @@ public static class FleetCommand
             if (ct.IsCancellationRequested)
                 throw;
             var why = ex is OperationCanceledException ? "no gateway of this fleet protocol answered within 20 s" : AgentCommand.FirstLine(ex).Split(" - Last Connection Exception")[0];
-            log.WriteLine($"flock: cannot connect to fleet {cfg.OrleansClusterId} via {cfg.Redis}: {why}");
+            log.WriteLine($"flock: cannot connect to fleet {cfg.ClusterId} via {cfg.Redis}: {why}");
             return null;
         }
         return new Client(host, cfg, tls);

@@ -32,8 +32,6 @@ public static class FleetRun
         using var host = await ConnectAsync(cfg, tls, log, ct);
         if (host is null)
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
-        var traffic0 = OrleansTraffic.Instance.Snapshot();
-        long resultBytes = 0;
         var grains = host.Services.GetRequiredService<IClusterClient>();
         var grain = grains.GetGrain<IRunGrain>(run.RunId);
         var fleetGrain = grains.GetGrain<IFleetGrain>(IFleetGrain.Key);
@@ -101,7 +99,6 @@ public static class FleetRun
             {
                 var path = Path.Combine(run.LocalRunDir, machine, name);
                 await ContentDistribution.FetchAsync(grains.GetGrain<IContentGrain>(machine), id, path, ct);
-                Interlocked.Add(ref resultBytes, new FileInfo(path).Length);
                 return name;
             }
             catch (Exception ex)
@@ -119,7 +116,7 @@ public static class FleetRun
             var machines = await fleetGrain.GetMachines();
             if (cfg.WakeOnRun)
                 await WakeOfflineAsync(machines, o.FleetFile, log, ct);
-            log($"fleet {cfg.OrleansClusterId}: {machines.Count(m => m.Online)} agent(s) online"
+            log($"fleet {cfg.ClusterId}: {Scheduler.Plural(machines.Count(m => m.Online), "machine")} online"
                 + (machines.Length > 0 ? ": " + string.Join(", ", machines.Where(m => m.Online).Select(Describe)) : ""));
             if (o.Hosts is { Count: > 0 } chosen)
             {
@@ -227,7 +224,7 @@ public static class FleetRun
             var stuck = page.Running == 0 && page.Pending > 0 && page.Unplaceable == page.Pending;
             if (stuck && page.MissingTools is { Length: > 0 } tools && !(lastMissing ?? []).SequenceEqual(tools))
             {
-                log($"warning: no machine in the run can take the {page.Pending} queued shard(s); missing: {string.Join(", ", tools)} (flock fleet doctor prints how to get it)");
+                log($"warning: no machine in the run can take the {Scheduler.Plural(page.Pending, "queued shard")}; missing: {string.Join(", ", tools)} (flock fleet doctor prints how to get it)");
                 lastMissing = tools;
             }
             if (!stuck)
@@ -278,8 +275,6 @@ public static class FleetRun
             try
             {
                 var t = await grains.GetGrain<IContentGrain>(machine).Traffic().WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None) - start;
-                log($"[{machine}] cluster traffic during the run: {FormatBytes(t.SentBytes)} sent, {FormatBytes(t.ReceivedBytes)} received " +
-                    $"({t.SentMessages + t.ReceivedMessages} messages)");
                 events.Append(new RunEvent
                 {
                     Type = EventTypes.NetworkStats, Host = machine, SentBytes = t.SentBytes, ReceivedBytes = t.ReceivedBytes,
@@ -288,9 +283,6 @@ public static class FleetRun
             }
             catch (Exception) { /* the machine is gone; its numbers with it */ }
         }
-        var traffic = OrleansTraffic.Instance.Snapshot() - traffic0;
-        log($"cluster traffic here: {FormatBytes(traffic.SentBytes)} sent, {FormatBytes(traffic.ReceivedBytes)} received " +
-            $"({traffic.SentMessages + traffic.ReceivedMessages} messages); results {FormatBytes(resultBytes)}");
 
         var attempts = outcome.Attempts.Select(a => ToShardAttempt(a, shards, run.LocalRunDir)).ToList();
         var statuses = outcome.Machines.Select(m => new HostRunStatus(m.Name, m.Prepared, m.Error)).ToList();
@@ -382,12 +374,12 @@ public static class FleetRun
         var first = await FleetDiagnostics.DiagnoseAsync(cfg, tls, ct);
         if (first is { Permanent: true })
         {
-            log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {first.Text}");
+            log($"flock: cannot connect to fleet {cfg.ClusterId}: {first.Text}");
             return null;
         }
         var why = first?.Text;
         if (why is not null)
-            log($"waiting for fleet {cfg.OrleansClusterId}: {why}");
+            log($"waiting for fleet {cfg.ClusterId}: {why}");
         while (true)
         {
             var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
@@ -405,7 +397,7 @@ public static class FleetRun
                     try { await host.StartAsync(attempt.Token); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("no gateway answered within 20 s"); }
                 }
-                log($"connected to fleet {cfg.OrleansClusterId} (store {cfg.Redis})");
+                log($"connected to fleet {cfg.ClusterId} (store {cfg.Redis})");
                 return host;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -415,10 +407,10 @@ public static class FleetRun
                 why = d?.Text ?? AgentCommand.FirstLine(ex);
                 if (sw.Elapsed > TimeSpan.FromSeconds(60) || d is { Permanent: true })
                 {
-                    log($"flock: cannot connect to fleet {cfg.OrleansClusterId}: {why}");
+                    log($"flock: cannot connect to fleet {cfg.ClusterId}: {why}");
                     return null;
                 }
-                log($"waiting for fleet {cfg.OrleansClusterId}: {why}");
+                log($"waiting for fleet {cfg.ClusterId}: {why}");
                 await Task.Delay(TimeSpan.FromSeconds(3), ct);
             }
             catch (OperationCanceledException)
@@ -450,15 +442,15 @@ public static class FleetRun
                     inRun.Add(raw.Host);
                     joined = raw.Host;
                     lost.Remove(raw.Host);
-                    log($"[{raw.Host}] joins ({raw.Slots} slot(s); {raw.Reason})");
+                    log($"[{raw.Host}] joins ({Scheduler.Plural(raw.Slots ?? 0, "slot")}; {raw.Reason})");
                 }
                 else if (raw.Type == EventTypes.ToolsInstalled)
                     log($"[{raw.Host}] {raw.Reason}");
                 else if (raw.Type == EventTypes.PrepareStats)
-                    log($"[{raw.Host}] prepared: code complete after {raw.ContentSeconds:0.0} s, worktree {raw.FilesWritten} file(s) " +
+                    log($"[{raw.Host}] prepared: code complete after {raw.ContentSeconds:0.0} s, {Scheduler.Plural(raw.FilesWritten ?? 0, "file")} written " +
                         $"({FormatBytes(raw.Bytes ?? 0)}) in {raw.WorktreeSeconds:0.0} s, NuGet downloaded {FormatBytes(raw.NugetBytes ?? 0)}" +
                         (raw.NugetPeer is { } peer ? $", {FormatBytes(raw.NugetPeerBytes ?? 0)} from {peer} in {raw.NugetPeerSeconds:0.0} s" : "") +
-                        (raw.Images is { Count: > 0 } im ? $", {im.Count} Docker image(s) ({FormatBytes(im.Sum(i => i.Bytes))}) from {string.Join(", ", im.Select(i => i.From).Distinct())} in {im.Max(i => i.Seconds):0.0} s" : ""));
+                        (raw.Images is { Count: > 0 } im ? $", {Scheduler.Plural(im.Count, "Docker image")} ({FormatBytes(im.Sum(i => i.Bytes))}) from {string.Join(", ", im.Select(i => i.From).Distinct())} in {im.Max(i => i.Seconds):0.0} s" : ""));
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
                     log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
                 else if (raw.Type is EventTypes.BuildStarted)
@@ -535,7 +527,7 @@ public static class FleetRun
     };
 
     internal static string Describe(MachineView m) =>
-        $"{m.Status.Name} ({m.Status.Slots} slot(s), {m.Status.Cpus:0.#} CPUs at {m.Status.CpuLoad:P0}, {m.Status.MemoryAvailableMb} MB free{(m.Status.Draining ? ", draining" : "")})";
+        $"{m.Status.Name} ({Scheduler.Plural(m.Status.Slots, "slot")}, {m.Status.Cpus:0.#} CPUs at {m.Status.CpuLoad:P0}, {m.Status.MemoryAvailableMb} MB free{(m.Status.Draining ? ", draining" : "")})";
 
     /// <summary>"12 files (3.4 MiB) from here, 4973 files (331.0 MiB) from server, 0 already there, in 9.1 s".</summary>
     public static string DescribeSync(SyncReport r)

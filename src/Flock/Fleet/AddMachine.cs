@@ -357,7 +357,7 @@ public static partial class AddMachine
         if (!write.Ok)
             return Fail(log, $"could not write {RemoteFleetFile}: {write.ErrorText}");
         Step($"fleet.json: cluster {local.ClusterId}, store {set.Redis}, advertise {set.Advertise}, ports {set.SiloPort}/{set.GatewayPort}, " +
-             $"{set.Slots} slot(s){(set.Transient ? ", transient" : "")}");
+             $"{Scheduler.Plural(set.Slots, "slot")}{(set.Transient ? ", transient" : "")}");
         // So that flock fleet update, and flock test for an agent on another build, can do this again by name.
         try
         {

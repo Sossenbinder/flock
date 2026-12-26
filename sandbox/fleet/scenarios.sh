@@ -120,7 +120,7 @@ scenario_network() {
     say "$phase run"
     FLOCK_REPO="$repo" "$F" fl test "${args[@]}" > "$log.$phase" 2>&1 || true
     say "$phase: wall $((SECONDS - t0)) s, Redis $(( ($(redis_bytes) - r0) / 1024 )) KiB in+out"
-    grep -E "snapshot:|\] code:|git fetch|git push|prepared:|cluster traffic|code transfer|built .*Tests|environment .*(started|reused)|PASSED|FAILED" "$log.$phase" | tee -a "$log"
+    grep -E "snapshot:|\] code:|git fetch|git push|prepared:|code transfer|built .*Tests|environment .*(started|reused)|PASSED|FAILED" "$log.$phase" | tee -a "$log"
   done
   git -C "$work" checkout -q -- "$file"
   for n in $agents; do rm -rf "$state/$n/nuget.old"; done

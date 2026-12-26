@@ -111,7 +111,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 var runs = await fleet.GetActiveRuns().WaitAsync(TimeSpan.FromSeconds(10), ct);
                 var traffic = await TrafficAsync(c, machines.Where(m => m.Online).Select(m => m.Status.Name), ct);
                 _wakeOnRun = c.Config.WakeOnRun;
-                return Snapshot(c.Config.OrleansClusterId, c.Config.Redis, machines, runs, DateTimeOffset.UtcNow, traffic);
+                return Snapshot(c.Config.ClusterId, c.Config.Redis, machines, runs, DateTimeOffset.UtcNow, traffic);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
@@ -119,7 +119,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
                 _client = null;
                 await c.DisposeAsync();
                 _lastProblem = $"lost the fleet: {AgentCommand.FirstLine(ex)}";
-                return FleetSnapshot.Unavailable(_lastProblem, c.Config.OrleansClusterId, c.Config.Redis);
+                return FleetSnapshot.Unavailable(_lastProblem, c.Config.ClusterId, c.Config.Redis);
             }
         }
         finally

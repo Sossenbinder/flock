@@ -157,7 +157,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         Raw(new RunEvent
         {
             Type = EventTypes.HostJoined, Host = machine, Slots = slots,
-            Reason = $"agent {version}, silo {silo}" + (missing is { Length: > 0 } ? $"; lacks {string.Join(", ", missing)}" : ""),
+            Reason = $"flock {version}" + (missing is { Length: > 0 } ? $"; lacks {string.Join(", ", missing)}" : ""),
         });
         return new JoinResult(true, null);
     }

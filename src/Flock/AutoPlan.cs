@@ -438,7 +438,7 @@ public static class AutoPlan
             settings = settings with { Frameworks = frameworks };
         var settingsPath = Path.Combine(repoRoot, RepoSettings.FileName);
         if (File.Exists(settingsPath) && RepoSettingsFile.UnknownKeys(await File.ReadAllTextAsync(settingsPath, ct)) is { Count: > 0 } unknown)
-            log($"warning: {RepoSettings.FileName}: unknown setting(s) ignored: {string.Join(", ", unknown)} (docs/usage.md lists the known ones)");
+            log($"warning: {RepoSettings.FileName}: unknown settings ignored: {string.Join(", ", unknown)} (docs/usage.md lists the known ones)");
         var flockDir = Path.Combine(repoRoot, ".flock");
         var found = await TestProjectFinder.FindAsync(repoRoot, commit, flockDir, log, ct, settings.TestProjects);
         IReadOnlyList<string> projects = found.Keys.ToList();

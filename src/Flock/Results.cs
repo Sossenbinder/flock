@@ -345,7 +345,7 @@ public static class Results
         }
 
         // Shards that failed for one reason (a project that does not build, a missing runtime) say it once.
-        foreach (var g in s.Shards.Where(x => x.Error is not null).GroupBy(x => (x.Host, x.Error)))
+        foreach (var g in s.Shards.Where(x => x.Error is not null and not "cancelled").GroupBy(x => (x.Host, x.Error)))
         {
             w.WriteLine();
             w.WriteLine($"{string.Join(", ", g.Select(x => x.Id))} on {g.Key.Host}:");
