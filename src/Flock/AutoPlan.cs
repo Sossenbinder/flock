@@ -119,6 +119,22 @@ public static class AutoPlan
     private static int ShardCount(double startup, double work, double target) =>
         Math.Max(1, (int)Math.Ceiling(work / Math.Max(1, Math.Max(target - startup, startup)) - 1e-6));
 
+    /// <summary>
+    /// <paramref name="count"/>, or a number of shards the project ran in before, when that was clearly quicker than
+    /// <paramref name="count"/> was, or <paramref name="count"/> does not promise to be clearly quicker. Start-up plus a share of the work does not describe every project: with NUnit, a shard's start-up
+    /// grows with the classes in its filter. Only while every shard has a slot of its own: then the slowest is what one waits for.
+    /// </summary>
+    private static int Proven(TimingStore.ProjectTimings known, int slots, int count, (double Startup, double Rate) model)
+    {
+        var ran = known.Splits.Where(s => s.Key <= slots && s.Value.Holds(slots, known.Classes.Count)).ToDictionary(s => s.Key, s => s.Value.Seconds);
+        if (ran.Count == 0 || count > slots)
+            return count;
+        var best = ran.MinBy(s => s.Value);
+        // Staying needs no reason; an untried number has to promise a tenth less.
+        return ran.TryGetValue(count, out var before) ? best.Value < 0.9 * before ? best.Key : count
+            : model.Startup + model.Rate * known.Classes.Values.Sum() / count < 0.9 * best.Value ? count : best.Key;
+    }
+
     public static Result Build(string repoName, RepoSettings settings, IReadOnlyList<string> projects, TimingStore timings,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1, IReadOnlySet<string>? rollForward = null)
     {
@@ -155,7 +171,7 @@ public static class AutoPlan
             else if (own?.Shards is { } fixedCount)
                 count = fixedCount;
             else if (model is { } m)
-                count = ShardCount(m.Startup, m.Rate * classes.Sum(c => c.Value), shardSeconds);
+                count = Proven(known, slots, ShardCount(m.Startup, m.Rate * classes.Sum(c => c.Value), shardSeconds), m);
             else
             {
                 count = 1;

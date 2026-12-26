@@ -40,6 +40,26 @@ public sealed class SchedulerTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task The_last_shards_go_to_the_host_that_has_none()
+    {
+        var both = new TaskCompletionSource();
+        var running = 0;
+        async Task<ShardExecution> RunAsync()
+        {
+            if (Interlocked.Increment(ref running) == 2)
+                both.SetResult();
+            await both.Task;
+            return Pass;
+        }
+        var first = new FakeHost("a", slots: 2) { Run = (_, _, _) => RunAsync() };
+        var later = new FakeHost("b", slots: 2) { Run = (_, _, _) => RunAsync(), Prepare = async ct => { await Task.Delay(500, ct); return true; } };
+        var result = await new Scheduler([first, later]).RunAsync([new("s1", "T.csproj", null, 9), new("s2", "T.csproj", null, 8)], TestContext.Current.CancellationToken);
+        Assert.False(result.Cancelled);
+        Assert.Equal(["s1"], first.Started.Select(s => s.Shard));
+        Assert.Equal(["s2"], later.Started.Select(s => s.Shard));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Runs_longest_estimate_first_with_unknown_estimates_last()
     {
         var host = new FakeHost("a");

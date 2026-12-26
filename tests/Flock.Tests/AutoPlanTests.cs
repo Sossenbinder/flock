@@ -68,6 +68,27 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void A_number_of_shards_that_proved_quicker_wins_over_what_the_model_expects()
+    {
+        // As measured: NUnit, whose start-up grows with the classes in a shard's filter. The model says two shards; four took 52 s.
+        var classes = Enumerable.Range(1, 100).ToDictionary(i => $"Ns.C{i:000}", _ => 0.76);
+        (double, double)[] shards = [(31.2, 28.5), (40.6, 16.3), (46.8, 16.1), (52.3, 15.4), (83.6, 71.9)];
+        int Count(int slots, params (int Shards, double Seconds)[] ran)
+        {
+            var timings = Timings("Tiny.Tests", classes, shards);
+            foreach (var (n, seconds) in ran)
+                timings.Projects["Tiny.Tests"].Splits[n] = new TimingStore.Split(seconds, 4, 100);
+            return AutoPlan.Build("Demo", new RepoSettings(), ["Tiny.Tests.csproj"], timings, slots: slots).Plan.Shards.Count;
+        }
+        Assert.Equal(2, Count(4));
+        Assert.Equal(4, Count(4, (1, 83.6), (4, 52.3)));
+        Assert.Equal(4, Count(4, (1, 83.6), (4, 52.3), (2, 135)));
+        Assert.Equal(1, Count(4, (1, 50), (4, 90), (2, 80)));
+        Assert.Equal(2, Count(4, (2, 80), (4, 76))); // no more than a tenth: stay
+        Assert.Equal(2, Count(3, (4, 52.3))); // other machines than then
+    }
+
+    [Fact]
     public void Test_projects_of_one_name_in_different_folders_keep_their_own_timings()
     {
         var timings = new TimingStore

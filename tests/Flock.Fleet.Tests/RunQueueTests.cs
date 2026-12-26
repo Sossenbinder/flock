@@ -48,6 +48,37 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void The_last_shards_go_to_the_machine_that_has_none_but_not_for_ever()
+    {
+        var q = NewQueue(shards: Shards[..2]);
+        Ready(q, "m1", "s1", slots: 2);
+        Assert.True(q.Join("m2", "s2", 2, "0.1.0", FleetProtocol.Version).Accepted); // still builds
+        Take(q, "m1", "s1", 0);
+        Assert.Equal((null, false), (q.Take("m1", "s1", 1).Lease, q.Take("m1", "s1", 1).Done));
+        q.Prepared("m2", "s2");
+        Assert.Equal("short", Take(q, "m2", "s2").Shard.Id);
+
+        // m2 has a long build ahead of it.
+        q = NewQueue(shards: Shards[..2]);
+        Ready(q, "m1", "s1", slots: 2);
+        Assert.True(q.Join("m2", "s2", 2, "0.1.0", FleetProtocol.Version).Accepted);
+        Take(q, "m1", "s1", 0);
+        Assert.Null(q.Take("m1", "s1", 1).Lease);
+        _now += RunQueue.LeaveToOthers;
+        Assert.Equal("short", Take(q, "m1", "s1", 1).Shard.Id);
+
+        // Enough for all: nobody waits. A retry that has to leave m2 does not wait for m2.
+        q = NewQueue(shards: Shards[..3]);
+        Ready(q, "m1", "s1", slots: 2);
+        Ready(q, "m2", "s2", slots: 2);
+        Take(q, "m1", "s1", 0);
+        Take(q, "m1", "s1", 1);
+        q.Complete(Take(q, "m2", "s2").LeaseId, Failed());
+        q.Complete(q.State.Leases.Values.First().Lease.LeaseId, Passed);
+        Assert.Equal(2, Take(q, "m1", "s1", 0).Attempt);
+    }
+
+    [Fact]
     public void A_machine_gets_work_only_after_it_prepared()
     {
         var q = NewQueue();

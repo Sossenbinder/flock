@@ -163,7 +163,7 @@ public sealed class Scheduler(
         var ordered = Order(shards);
         foreach (var s in ordered)
             _observer.ShardQueued(s, 1);
-        var run = new RunState(ordered.Select(s => new WorkItem(s, 1, null)), hosts.Select(h => h.Name));
+        var run = new RunState(ordered.Select(s => new WorkItem(s, 1, null)), hosts.ToDictionary(h => h.Name, h => h.Slots, StringComparer.Ordinal));
         var statuses = new HostRunStatus[hosts.Count];
 
         await Task.WhenAll(hosts.Select((h, i) => RunHostAsync(h, run, ct, status => statuses[i] = status)));
@@ -235,8 +235,11 @@ public sealed class Scheduler(
                 if (item is null && run.Pending.Count == 0 && run.InFlight == 0)
                     return;
                 if (item is not null)
+                {
                     run.InFlight++;
-                changed = run.Changed;
+                    run.Held[host.Name]++;
+                }
+                changed = run.LeavingSince.ContainsKey(host.Name) ? Task.WhenAny(run.Changed, Task.Delay(TimeSpan.FromSeconds(1), ct)) : run.Changed;
             }
 
             if (item is null)
@@ -298,6 +301,7 @@ public sealed class Scheduler(
             {
                 run.Attempts.Add(attempt);
                 run.InFlight--;
+                run.Held[host.Name]--;
                 if (retry)
                     run.Pending.Insert(0, next);
                 run.Pulse();
@@ -375,10 +379,14 @@ public sealed class Scheduler(
     {
         private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public RunState(IEnumerable<WorkItem> items, IEnumerable<string> hostNames)
+        private readonly IReadOnlyDictionary<string, int> _slots;
+
+        public RunState(IEnumerable<WorkItem> items, IReadOnlyDictionary<string, int> slots)
         {
+            _slots = slots;
             Pending = items.ToList();
-            Alive = hostNames.ToHashSet(StringComparer.Ordinal);
+            Alive = slots.Keys.ToHashSet(StringComparer.Ordinal);
+            Held = slots.Keys.ToDictionary(h => h, _ => 0, StringComparer.Ordinal);
         }
 
         public object Gate { get; } = new();
@@ -389,6 +397,12 @@ public sealed class Scheduler(
         /// <summary>Hosts that became unreachable mid-run, with the reason.</summary>
         public Dictionary<string, string> Lost { get; } = new(StringComparer.Ordinal);
         public int InFlight { get; set; }
+
+        /// <summary>Attempts each host runs now.</summary>
+        public Dictionary<string, int> Held { get; }
+
+        /// <summary>Hosts whose free slot leaves the queue's rest to hosts with less to do, and since when.</summary>
+        public Dictionary<string, long> LeavingSince { get; } = new(StringComparer.Ordinal);
 
         /// <summary>Completes on the next state change. Read under <see cref="Gate"/>.</summary>
         public Task Changed => _changed.Task;
@@ -407,10 +421,30 @@ public sealed class Scheduler(
                 var w = Pending[i];
                 if ((w.AvoidHost == host || w.CannotRun.Contains(host)) && w.HasOther(Alive, than: host))
                     continue;
+                if (LessBusyTakeIt(w, host))
+                    return null;
                 Pending.RemoveAt(i);
+                LeavingSince.Remove(host);
                 return w;
             }
             return null;
+        }
+
+        /// <summary>
+        /// The last shards go to the hosts with the fewest: the first one to finish building would otherwise fill all its
+        /// slots while another has nothing to do. Not for long, for that one may still have to build.
+        /// </summary>
+        private bool LessBusyTakeIt(WorkItem w, string host)
+        {
+            var mine = Held[host];
+            if (mine == 0 || Pending.Count > Alive.Where(h => h != host && h != w.AvoidHost && !w.CannotRun.Contains(h))
+                    .Sum(h => Math.Max(0, Math.Min(_slots[h], mine) - Held[h])))
+            {
+                LeavingSince.Remove(host);
+                return false;
+            }
+            LeavingSince.TryAdd(host, Stopwatch.GetTimestamp());
+            return Stopwatch.GetElapsedTime(LeavingSince[host]) < TimeSpan.FromSeconds(8);
         }
 
         public void HostGone(string host)

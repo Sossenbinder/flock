@@ -320,7 +320,7 @@ public static class TestCommand
             {
                 // What the next plan is made from (flock test without --plan).
                 var store = TimingStore.Load(flockDir);
-                store.Record(plan.Shards, schedule, timings, wholeProjects: o.PlanPath is null);
+                store.Record(plan.Shards, schedule, timings, wholeProjects: o.PlanPath is null, slots);
                 if (wholeSuite && summary.Success && firstShard is { } prepared)
                 {
                     var name = mode switch { RunMode.Fleet => "fleet", RunMode.Ssh => "ssh", _ => TimingStore.Local };

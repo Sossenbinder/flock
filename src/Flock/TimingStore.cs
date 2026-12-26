@@ -22,6 +22,8 @@ public sealed class TimingStore
         /// among them the longest. One run's shards are often all of one length, and one length does not tell start-up from work.
         /// </summary>
         public List<ShardSample> Shards { get; set; } = [];
+        /// <summary>By the number of shards: how long the slowest took when the project last ran in that many.</summary>
+        public SortedDictionary<int, Split> Splits { get; set; } = [];
         /// <summary>TUnit: its filters cannot say "every class but these", so its projects are not split.</summary>
         public bool Whole { get; set; }
     }
@@ -35,6 +37,14 @@ public sealed class TimingStore
         if (older.MaxBy(s => s.ClassSeconds) is { } longest && kept.All(s => s.ClassSeconds < longest.ClassSeconds))
             kept[^1] = longest;
         return kept;
+    }
+
+    /// <param name="Slots">How many shards the machines of that run ran at once.</param>
+    /// <param name="Classes">How many test classes the project had.</param>
+    public sealed record Split(double Seconds, int Slots, int Classes)
+    {
+        /// <summary>Whether it still says something: as many slots, and about as many classes.</summary>
+        public bool Holds(int slots, int classes) => Slots == slots && Math.Abs(Classes - classes) <= 0.1 * Math.Max(Classes, classes);
     }
 
     public sealed record ShardSample(double WallSeconds, double ClassSeconds);
@@ -222,7 +232,7 @@ public sealed class TimingStore
     /// whose first attempt ran in full become its wall-time samples. Otherwise (a plan from elsewhere, a rerun of failed
     /// tests) the classes are only merged in and the samples kept.
     /// </summary>
-    public void Record(IReadOnlyList<Shard> plan, ScheduleResult schedule, ClassTimings run, bool wholeProjects = true)
+    public void Record(IReadOnlyList<Shard> plan, ScheduleResult schedule, ClassTimings run, bool wholeProjects = true, int slots = 1)
     {
         // Keyed by the project's path: two test projects of one name in different folders keep their own timings.
         // (class-timings.json, the planner cache format, is keyed by name, so it is computed per project here.)
@@ -263,6 +273,8 @@ public sealed class TimingStore
             }
             if (samples.Count > 0 && wholeProjects && complete)
                 p.Shards = Keep(samples, p.Shards);
+            if (samples.Count == shardIds.Count && wholeProjects && complete)
+                p.Splits[samples.Count] = new Split(samples.Max(s => s.WallSeconds), slots, p.Classes.Count);
         }
     }
 }

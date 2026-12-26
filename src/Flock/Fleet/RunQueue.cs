@@ -46,6 +46,9 @@ public sealed class RunMachine
     /// <summary>Required tools of this run's plan that the machine lacks; it never gets a shard that needs one.</summary>
     [Id(6)] public List<string> Missing { get; set; } = [];
 
+    /// <summary>Since when its free slot leaves the queue's rest to machines with less to do (<see cref="RunQueue.Take"/>).</summary>
+    [Id(7)] public DateTimeOffset? LeavingSince { get; set; }
+
     public bool CanRun(FleetShard shard) => shard.Requires is not { Length: > 0 } r || !r.Any(Missing.Contains);
 }
 
@@ -88,6 +91,9 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
     /// many lost attempts its last one is final.
     /// </summary>
     public const int MaxLostAttempts = 3;
+
+    /// <summary>How long a free slot leaves work to machines with less to do: they ask every second, unless they are busy otherwise.</summary>
+    public static readonly TimeSpan LeaveToOthers = TimeSpan.FromSeconds(8);
 
     private readonly Func<DateTimeOffset> _now = clock ?? (() => DateTimeOffset.UtcNow);
 
@@ -234,14 +240,36 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
             // Retry elsewhere, but only wait for machines that can run this shard at all.
             if ((w.AvoidMachine == machine || w.CannotRunOn(machine)) && HasOther(w, than: machine))
                 continue;
+            if (LessBusyTakeIt(w, m))
+                return new TakeResult(null, false);
             state.Pending.RemoveAt(i);
             var now = _now();
             var lease = new ShardLease($"{machine}.{w.Shard.Id}.a{w.Attempt}.{++state.LeaseCounter}", w.Shard, w.Attempt, w.Tests, slot);
             state.Leases[lease.LeaseId] = new LeaseState(lease, w, machine, silo, now, now);
+            m.LeavingSince = null;
             Emit(new FleetEvent(0, FleetEventKind.Started, ShardId: w.Shard.Id, Attempt: w.Attempt, Machine: machine, Slot: slot));
             return new TakeResult(lease, false);
         }
         return new TakeResult(null, false);
+    }
+
+    /// <summary>
+    /// The last shards go to the machines with the fewest: the first one to finish building would otherwise fill all its slots
+    /// while another has nothing to do.
+    /// </summary>
+    private bool LessBusyTakeIt(WorkItem w, RunMachine m)
+    {
+        int Held(string machine) => state.Leases.Values.Count(l => l.Machine == machine);
+        var mine = Held(m.Name);
+        if (m.Slots < 2 || mine == 0 || state.Pending.Count > state.Machines.Values
+                .Where(x => x.Name != m.Name && x.Name != w.AvoidMachine && MachineStates.InRun(x.State) && x.CanRun(w.Shard) && !w.CannotRunOn(x.Name))
+                .Sum(x => Math.Max(0, Math.Min(x.Slots, mine) - Held(x.Name))))
+        {
+            m.LeavingSince = null;
+            return false;
+        }
+        m.LeavingSince ??= _now();
+        return _now() - m.LeavingSince < LeaveToOthers;
     }
 
     /// <summary>Whether another machine of the run can do it, as far as is known.</summary>
