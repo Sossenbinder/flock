@@ -123,6 +123,7 @@ public sealed class ToolCheckTests : IDisposable
         Assert.Contains("""Environment="DOTNET_ROOT=/opt/my dotnet" """.TrimEnd(), unit);
         Assert.Contains("""Environment="PATH=/usr/bin:/p$q" """.TrimEnd(), unit);
         Assert.Contains("KillMode=process", unit);
+        Assert.Contains("OOMPolicy=continue", unit);
         Assert.Equal("\"a\\\"b\\\\c\"", FleetCommand.Quote("a\"b\\c", exec: false));
     }
 }

@@ -296,12 +296,13 @@ public static class Results
 
     public static void PrintTable(RunSummary s, TextWriter w)
     {
+        static string Words(string outcome) => outcome switch { "hostlost" => "machine lost", "timedout" => "timed out", _ => outcome };
         var rows = s.Shards.Select(x => new[]
         {
             x.Id, x.Host, $"{x.DurationSeconds:0}s", x.Passed.ToString(), x.Failed.ToString(),
-            x.Attempts <= 1 ? x.Outcome
-                : x.RetriedTests is { } n ? $"{x.Outcome} (attempt {x.Attempts}: retried {Scheduler.Plural(n, "failed test")})"
-                : $"{x.Outcome} (attempt {x.Attempts}: retried the whole shard)",
+            x.Attempts <= 1 ? Words(x.Outcome)
+                : x.RetriedTests is { } n ? $"{Words(x.Outcome)} (attempt {x.Attempts}: retried {Scheduler.Plural(n, "failed test")})"
+                : $"{Words(x.Outcome)} (attempt {x.Attempts}: retried the whole shard)",
             x.Flaky == 0 ? "" : x.Flaky.ToString(),
         }).ToList();
         WriteTable(w, ["SHARD", "HOST", "DURATION", "PASSED", "FAILED", "RESULT", "FLAKY"], rows);

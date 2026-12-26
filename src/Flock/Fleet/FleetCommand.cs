@@ -226,6 +226,8 @@ public static class FleetCommand
             KillSignal=SIGTERM
             KillMode=process
             TimeoutStopSec=90
+            # A test that eats all memory gets killed; by default systemd would then stop the agent as well.
+            OOMPolicy=continue
 
             [Install]
             WantedBy=default.target

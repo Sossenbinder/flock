@@ -89,6 +89,9 @@ public sealed class RemoteLocalTests : IDisposable
         var result = await _remote.RunJobAsync("run1", "env", "work", ["sh", "-c", "echo reuse=$MSBUILDDISABLENODEREUSE"], null, Ct);
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("reuse=1", await File.ReadAllTextAsync(_home.Combine("runs", "run1", "env.log"), Ct));
+        // English output to read, and the first to go when memory runs out.
+        result = await _remote.RunJobAsync("run1", "env2", "work", ["sh", "-c", "echo $DOTNET_CLI_UI_LANGUAGE $(cat /proc/self/oom_score_adj); exit 1"], null, Ct);
+        Assert.Matches(@"en ([5-9]\d\d|1000)\b", result.OutputTail);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

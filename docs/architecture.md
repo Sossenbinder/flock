@@ -63,8 +63,8 @@ lease in the run's state rather than a grain activation that placement could put
 2. Every agent polls the `FleetGrain` every 2 s, finds the run, and calls `Join`. As each machine joins, the client asks its
    `ContentGrain` which blobs it lacks. It has the machine copy from a peer what a peer already has, waits for what it is
    sending another machine right now, and sends the rest itself, so each blob leaves the laptop once per run ([Code and
-   results](#code-packages-and-images)). The agent locks a worktree, waits until the manifest and its blobs are in its store, and
-   writes into the worktree only the files that changed. Then it builds and brings up the warm environment with the same
+   results](#code-packages-and-images)). The agent locks a worktree, waits until the manifest and its blobs are in its store,
+   and writes into the worktree only the files that changed. Then it builds and brings up the warm environment with the same
    `RemoteHostExecutor` and `WarmEnvironment` code as SSH mode.
 3. Each free slot calls `Take`. It gets a lease (the longest shard first) or "nothing now" or "done". The agent renews the
    lease every 5 s while the attempt runs, puts the TRX into its store, then calls `Complete` with the outcome, the TRX's id
@@ -193,7 +193,14 @@ was last.
   Classes whose names contain one another stay together, because VSTest's `~` matches substrings.
 - **Shard size from measured wall time, not from the sum of test times.** xUnit runs classes in parallel: one project sums
   6,196 s of class time and takes about 430 s. Each run records wall time against class time held; the plan fits start-up
-  plus rate to that.
+  plus rate to that, over the shards of several runs: one run's are often all of one length, which does not tell the two
+  apart.
+- **A short suite gets as many shards as end soonest.** The plan is played through for the machines there are, with every
+  shard paying its start-up; the finest split within a tenth of the best time wins, because small shards suit machines of
+  different speed.
+- **One `dotnet build` for all test projects**, from a generated project outside the repository that restores and builds them
+  like a solution would. Polly's ten (five projects, two frameworks) took 40 to 50 s one by one with nothing to compile, and
+  8 s together. When that build fails, they are built one by one, so one broken project fails only its own shards.
 - **The mode follows from what answers**, and the first line says which and why; `--fleet`, `--ssh`, `--local` force one.
 
 ### Coordination

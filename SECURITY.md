@@ -78,8 +78,9 @@ A clone of an unknown repository is unknown code. `flock test` in it is as dange
 
 The [Aspire dashboard](docs/warm-env.md) of a warm environment listens on the machine's LAN address, over plain HTTP. It
 shows connection strings and logs. It asks for a token, a new one at each start of the environment, which is part of the link
-that `flock test` and `flock ui` show; `flock ui --lan` leaves the token out. Someone who can read the network's traffic can
-read it. Databases of the environment listen where your AppHost puts them. Use passwords that are worth nothing.
+that `flock test` and `flock ui` show. `flock ui` shows it only to a browser that may also start and stop runs. Someone who
+can read the network's traffic can read it. Databases of the environment listen where your AppHost puts them. Use passwords
+that are worth nothing.
 
 ## On a network you do not control
 

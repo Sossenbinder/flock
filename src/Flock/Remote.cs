@@ -135,6 +135,8 @@ public sealed class Remote
                 mkdir -p "$RUN_DIR" || __flock_exit 96
                 PIDFILE="$RUN_DIR/$JOB.pid"; CANCEL="$RUN_DIR/$JOB.cancel"; LOG="$RUN_DIR/$JOB.log"
                 [ -e "$CANCEL" ] && __flock_exit 143
+                # When memory runs out, the kernel takes the tests before the agent, the desktop or anything else here.
+                [ "$(cat /proc/self/oom_score_adj 2>/dev/null || echo 1000)" -ge 500 ] || echo 500 2>/dev/null > /proc/self/oom_score_adj || true
                 """);
         foreach (var (name, content) in files ?? new Dictionary<string, string>())
         {
