@@ -339,12 +339,12 @@ public static class Bootstrap
         chmod 644 "$d/tls/ca.crt" "$d/tls/node.crt"; chmod 600 "$d/tls/node.key"
         docker rm -f flock-redis >/dev/null 2>&1
         docker run -d --name flock-redis --restart unless-stopped --network host --user "$(id -u):$(id -g)" --label "flock.config=$want" \
-          -v "$d/tls:/tls:ro" -v "$d/data:/data" "$IMAGE" redis-server --port 0 --tls-port "$PORT" --bind "$BIND" \
+          -v "$d/tls:/tls:ro,z" -v "$d/data:/data:z" "$IMAGE" redis-server --port 0 --tls-port "$PORT" --bind "$BIND" \
           --tls-cert-file /tls/node.crt --tls-key-file /tls/node.key --tls-ca-cert-file /tls/ca.crt --tls-auth-clients yes \
           --appendonly yes --appendfsync everysec --dir /data >/dev/null || exit 1
         sleep 3
         [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' flock-redis)" = "true 0" ] \
-          || { echo "Redis did not stay up:" >&2; docker logs flock-redis 2>&1 | tail -n 5 >&2; exit 1; }
+          || { echo "Redis did not stay up:" >&2; docker logs flock-redis 2>&1 | tail -n 5 >&2; docker rm -f flock-redis >/dev/null 2>&1; exit 1; }
         echo redis=started
         """;
 

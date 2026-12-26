@@ -18,6 +18,13 @@ case "${1:-}" in
   *) echo "usage: ./install.sh [--no-path]" >&2; exit 2 ;;
 esac
 command -v dotnet >/dev/null || { echo "install.sh: dotnet not found; it needs the .NET 10 SDK (https://dot.net)" >&2; exit 1; }
+sdk="$(cd "$here" && dotnet --version 2>&1)" || {
+  case "$sdk" in
+    *ICU*) echo "install.sh: .NET cannot start without ICU; install it first: Debian, Ubuntu: sudo apt-get install -y libicu-dev; Fedora: sudo dnf install -y libicu; Arch: sudo pacman -S icu" >&2 ;;
+    *) echo "install.sh: this needs the .NET 10 SDK (https://dot.net); dotnet says:" >&2; printf '%s\n' "$sdk" >&2 ;;
+  esac
+  exit 1
+}
 
 v="0.1.0-dev.$(date +%Y%m%d%H%M%S)"
 out="$(mktemp -d)"
