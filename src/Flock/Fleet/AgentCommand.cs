@@ -1,0 +1,230 @@
+using CliWrap.Buffered;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Orleans.Statistics;
+
+namespace Flock.Fleet;
+
+public sealed record AgentCliOptions(
+    string? FleetFile,
+    string? Name,
+    int? Slots,
+    string? Advertise,
+    int? SiloPort,
+    int? GatewayPort);
+
+/// <summary>What the agent knows about itself; shared by every silo generation of one <c>flock agent</c> process.</summary>
+/// <param name="Transient">The machine comes and goes (fleet.json <c>transient</c>): coordinators are not placed on it while others are there.</param>
+public sealed record AgentOptions(string Name, int Slots, string FlockHome, string? Dotnet, string ResultsDir, bool Transient = false)
+{
+    /// <summary>When the coordinator cannot be reached for this long, the agent gives up an attempt or a run.</summary>
+    public TimeSpan OrphanTimeout { get; init; } = DefaultOrphanTimeout;
+
+    public static readonly TimeSpan DefaultOrphanTimeout = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// <c>FLOCK_AGENT_ORPHAN_SECONDS</c>: how long the coordinator may stay unreachable before the agent leaves the run.
+    /// Only for testing the leave-and-rejoin path (the sandbox sets it low); anything not a positive number is the default.
+    /// </summary>
+    public static TimeSpan OrphanTimeoutFrom(string? seconds) =>
+        int.TryParse(seconds, out var s) && s > 0 ? TimeSpan.FromSeconds(s) : DefaultOrphanTimeout;
+
+    /// <summary>Below this much free memory the agent does not take shards.</summary>
+    public long MinFreeMemoryMb { get; init; } = 768;
+}
+
+/// <summary>
+/// <c>flock agent</c>: one Orleans silo per machine plus <see cref="AgentWorker"/>. Orleans ends a silo it declared
+/// dead (a paused or partitioned machine that comes back) with <c>Environment.FailFast</c>; the agent replaces that
+/// handler with one that stops the host, and then starts a new silo (a new generation) in the same process, so a
+/// machine rejoins by itself.
+/// </summary>
+public static class AgentCommand
+{
+    public static async Task<int> RunAsync(AgentCliOptions cli, TextWriter log, CancellationToken ct)
+    {
+        FleetConfig cfg;
+        FleetTls tls;
+        System.Net.IPAddress advertise;
+        try
+        {
+            cfg = FleetConfig.Load(cli.FleetFile);
+            cfg = cfg with
+            {
+                Slots = cli.Slots ?? cfg.Slots,
+                Advertise = cli.Advertise ?? cfg.Advertise,
+                SiloPort = cli.SiloPort ?? cfg.SiloPort,
+                GatewayPort = cli.GatewayPort ?? cfg.GatewayPort,
+            };
+            if (cfg.Slots < 1)
+                throw new FleetConfigException("--slots must be at least 1");
+            advertise = FleetConfig.ResolveAdvertise(cfg.Advertise);
+            Environment.SetEnvironmentVariable("FLOCK_ADVERTISE", advertise.ToString()); // WarmEnv: where the dashboard listens
+            tls = FleetTls.Load(cfg.TlsDir);
+        }
+        catch (Exception ex) when (ex is FleetConfigException or FleetCertException)
+        {
+            log.WriteLine($"flock: {ex.Message}");
+            return ExitCodes.Usage;
+        }
+
+        var name = cli.Name ?? cfg.Name ?? tls.Name;
+        if (!PlanParser.SafeName().IsMatch(name))
+        {
+            log.WriteLine($"flock: agent name '{name}' may only contain letters, digits, '.', '_' and '-'");
+            return ExitCodes.Usage;
+        }
+        var flockHome = cfg.FlockHome ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".flock");
+        var options = new AgentOptions(name, cfg.Slots, flockHome, cfg.Dotnet, Path.Combine(flockHome, "fleet-results"), cfg.Transient)
+        {
+            OrphanTimeout = AgentOptions.OrphanTimeoutFrom(Environment.GetEnvironmentVariable("FLOCK_AGENT_ORPHAN_SECONDS")),
+        };
+        var monitor = new ResourceMonitor();
+        monitor.Sample();
+        // One store for the agent's life: it outlives a silo that rejoins, and its "last received" with it.
+        var store = new ContentStore(Path.Combine(flockHome, "store"));
+        var images = new ImageShare(Path.Combine(flockHome, "store", "images"));
+
+        var backoff = TimeSpan.FromSeconds(5);
+        var generation = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            generation++;
+            // Not disposed when the process ends: without the store that waits another minute for it.
+            var host = BuildHost(cfg, tls, options, monitor, store, images, advertise);
+            var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Flock.Agent");
+            try
+            {
+                logger.LogInformation("agent {Name}: starting silo (generation {Generation}) at {Address}:{SiloPort}, gateway {GatewayPort}, cluster {Cluster}, store {Redis}",
+                    name, generation, advertise, cfg.SiloPort, cfg.GatewayPort, cfg.OrleansClusterId, cfg.Redis);
+                await host.StartAsync(ct);
+                backoff = TimeSpan.FromSeconds(5);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError("agent {Name}: could not join the fleet: {Error}; trying again in {Seconds} s", name,
+                    FirstLine(ex), backoff.TotalSeconds);
+                try { await host.StopAsync(TimeSpan.FromSeconds(10)); } catch { /* it never started */ }
+                if (ct.IsCancellationRequested)
+                    break;
+                host.Dispose();
+                try { await Task.Delay(backoff, ct); } catch (OperationCanceledException) { break; }
+                backoff = TimeSpan.FromSeconds(Math.Min(60, backoff.TotalSeconds * 2));
+                continue;
+            }
+
+            var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+            using (var either = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.ApplicationStopping))
+            {
+                try { await Task.Delay(Timeout.Infinite, either.Token); }
+                catch (OperationCanceledException) { }
+            }
+            var stopping = host.StopAsync(CancellationToken.None);
+            var work = host.Services.GetServices<IHostedService>().OfType<AgentWorker>().Single().ExecuteTask ?? Task.CompletedTask;
+            var stopped = await LeaveAsync(stopping, work, c => FleetDiagnostics.StoreAnswersAsync(cfg, c), TimeSpan.FromSeconds(45), ct);
+            if (!stopped)
+                logger.LogWarning("agent {Name}: the store does not answer; stopped without telling the fleet, which notices by itself", name);
+            if (ct.IsCancellationRequested)
+                break;
+            host.Dispose();
+            logger.LogWarning("agent {Name}: the silo stopped (declared dead or a fatal error); rejoining as a new silo in 5 s", name);
+            try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { break; }
+        }
+        return ExitCodes.Passed;
+    }
+
+    /// <summary>
+    /// Waits for the silo to stop. Orleans tries for two minutes to tell the store, so a laptop away from its fleet would hold up
+    /// every shutdown: when the process is ending (<paramref name="ending"/>) and the store does not answer, this waits only for
+    /// the agent's own <paramref name="work"/> (its jobs killed, its worktrees released), at most <paramref name="workLimit"/>. False then.
+    /// </summary>
+    public static async Task<bool> LeaveAsync(Task stopping, Task work, Func<CancellationToken, Task<bool>> storeAnswers, TimeSpan workLimit, CancellationToken ending)
+    {
+        var silent = 0;
+        while (!stopping.IsCompleted)
+        {
+            await Task.WhenAny(stopping, Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None));
+            if (stopping.IsCompleted || !ending.IsCancellationRequested)
+                continue;
+            silent = await storeAnswers(CancellationToken.None) ? 0 : silent + 1;
+            if (silent < 2)
+                continue;
+            await Task.WhenAny(stopping, work, Task.Delay(workLimit, CancellationToken.None));
+            if (!stopping.IsCompleted)
+                return false;
+        }
+        await stopping;
+        return true;
+    }
+
+    private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, ContentStore store, ImageShare images,
+        System.Net.IPAddress advertise)
+    {
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+        FleetLogging.Configure(builder.Logging);
+        builder.Services.AddSingleton(monitor);
+        builder.Services.AddSingleton(store);
+        builder.Services.AddSingleton(images);
+        builder.Services.AddSingleton(tls);
+        builder.Services.AddSingleton(options);
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(60));
+        builder.UseOrleans(silo => cfg.ConfigureSilo(silo, tls, options.Name, advertise));
+        // After UseOrleans, so these win over Orleans' own registrations.
+        builder.Services.AddSingleton<IEnvironmentStatisticsProvider, MachineStatisticsProvider>();
+        builder.Services.AddSingleton<IFatalErrorHandler, AgentFatalErrorHandler>();
+        builder.Services.AddHostedService<AgentWorker>();
+        return builder.Build();
+    }
+
+    internal static string FirstLine(Exception ex)
+    {
+        var inner = ex;
+        while (inner.InnerException is not null && inner is AggregateException or OrleansException)
+            inner = inner.InnerException;
+        return inner.Message.Split('\n')[0].Trim();
+    }
+}
+
+/// <summary>Stops the host instead of <c>Environment.FailFast</c>, so <see cref="AgentCommand"/> can start a new silo.</summary>
+public sealed class AgentFatalErrorHandler(IHostApplicationLifetime lifetime, ILogger<AgentFatalErrorHandler> logger) : IFatalErrorHandler
+{
+    public bool IsUnexpected(Exception exception) => exception is not ThreadInterruptedException;
+
+    public void OnFatalException(object? sender, string? context, Exception? exception)
+    {
+        logger.LogError(exception, "fatal error from {Sender}: {Context}; stopping this silo", sender, context);
+        lifetime.StopApplication();
+    }
+}
+
+public static class FleetLogging
+{
+    public static void Configure(ILoggingBuilder logging)
+    {
+        logging.ClearProviders();
+        logging.AddSimpleConsole(o =>
+        {
+            o.SingleLine = true;
+            o.TimestampFormat = "HH:mm:ss ";
+            o.IncludeScopes = false;
+        });
+        var orleans = Environment.GetEnvironmentVariable("FLOCK_ORLEANS_LOG") is { Length: > 0 } l && Enum.TryParse<LogLevel>(l, true, out var lvl)
+            ? lvl
+            : LogLevel.Warning;
+        logging.SetMinimumLevel(LogLevel.Information);
+        logging.AddFilter("Orleans", orleans);
+        logging.AddFilter("Microsoft", LogLevel.Warning);
+        // Connection churn while machines come and go is expected; Orleans logs it at Warning.
+        logging.AddFilter("Orleans.Runtime.Messaging", LogLevel.Error);
+        logging.AddFilter("Orleans.Networking", LogLevel.Error);
+        logging.AddFilter("Orleans.Runtime.Silo", LogLevel.Error); // the ServerGC notes
+        // Every retry of every call, several a second while another machine is unreachable: the agent says it once itself.
+        logging.AddFilter("Polly", LogLevel.None);
+        logging.AddFilter("Orleans.Messaging", LogLevel.None);
+    }
+}

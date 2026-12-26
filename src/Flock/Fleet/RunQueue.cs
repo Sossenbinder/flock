@@ -355,19 +355,6 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         Raw(new RunEvent { Type = EventTypes.RunCancelled, Reason = reason });
     }
 
-    /// <summary>
-    /// Leases still held when the run is cancelled and their agents are gone: records them as cancelled, so the run
-    /// can finish.
-    /// </summary>
-    public void AbandonLeases(string reason)
-    {
-        foreach (var l in state.Leases.Values.ToList())
-        {
-            state.Leases.Remove(l.Lease.LeaseId);
-            Finish(l, Outcomes.Cancelled, (_now() - l.StartedAt).TotalSeconds, null, null, reason, null);
-        }
-    }
-
     public RunOutcome Outcome() => new(
         state.Attempts.ToArray(),
         state.Machines.Values.Select(m => new MachineRunStatus(m.Name, m.WasPrepared, m.Error)).ToArray(),

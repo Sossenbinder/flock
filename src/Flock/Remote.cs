@@ -523,8 +523,6 @@ public sealed class LockLease : IAsyncDisposable
 
     public int Index { get; internal set; } = -1;
 
-    public string HostName => _remote.Name;
-
     /// <summary>The first line the holder script printed (<c>LOCKED …</c>).</summary>
     public string? Status { get; internal set; }
 

@@ -109,7 +109,6 @@ h1, h2, h3 { margin: 0; }
 .mono { font-family: var(--mono); font-size: 0.92em; }
 .muted { color: var(--muted); }
 .faint { color: var(--faint); }
-.nowrap { white-space: nowrap; }
 .num { font-variant-numeric: tabular-nums; }
 
 /* ------------------------------------------------------------ top bar */
@@ -309,7 +308,7 @@ html[data-theme="light"] #theme::before { background: transparent; border-width:
 .badge.passed, .badge.online { background: var(--pass-soft); color: var(--pass); }
 .badge.failed, .badge.interrupted, .badge.offline { background: var(--fail-soft); color: var(--fail); }
 .badge.running { background: var(--run-soft); color: var(--run); }
-.badge.stale, .badge.draining, .badge.flaky, .badge.warn { background: var(--flaky-soft); color: var(--flaky); }
+.badge.stale, .badge.draining, .badge.flaky { background: var(--flaky-soft); color: var(--flaky); }
 .badge.plain { text-transform: none; font-weight: 500; }
 
 .chip {
