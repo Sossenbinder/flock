@@ -62,10 +62,10 @@ start() {
 }
 
 stop() {
-  local p="$state/$1/pid"
+  local p="$state/$1/pid" _
   [ -f "$p" ] || return 0
   kill -9 "$(cat "$p")" 2>/dev/null || true
-  while kill -0 "$(cat "$p")" 2>/dev/null; do sleep 0.1; done
+  for _ in $(seq 50); do kill -0 "$(cat "$p")" 2>/dev/null || break; sleep 0.1; done
   rm -f "$p"
 }
 

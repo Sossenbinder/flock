@@ -2,15 +2,23 @@ name: CI
 
 on:
   push:
+    branches-ignore: ["dependabot/**"]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
       - name: Build
@@ -27,3 +35,47 @@ jobs:
           dotnet build samples/aspire-env/Sample.Tests -c Release
       - name: Build Aspire.Hosting.Testing sample
         run: dotnet build samples/aspire-testing/Sample.Tests -c Release
+
+  # The quick start of the README, in a repository with four test frameworks and a flaky test in each.
+  quick-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - run: ./install.sh
+      - name: flock test
+        run: |
+          cp -r samples/frameworks "$RUNNER_TEMP/frameworks" && cd "$RUNNER_TEMP/frameworks" && git init -q
+          ~/.dotnet/tools/flock test | tee run.log
+          grep '^PASSED: 24 passed (4 flaky), 0 failed' run.log
+
+  # docs/fleet.md on three virtual machines, from nothing: add-machine over SSH, doctor, a run, an agent restart and a reboot, a
+  # machine cut off in the middle of a run and back, a power loss, an update (sandbox/vms).
+  machines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FLOCK_VMS: ${{ github.workspace }}/../vms
+    steps:
+      - uses: actions/checkout@v7
+      - name: KVM and qemu
+        run: |
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+      - name: Start three machines
+        run: sandbox/vms/vms.sh up
+      - name: Set them up and use them
+        run: sandbox/vms/e2e.sh
+      - name: What the agents say
+        if: failure()
+        run: for m in server desktop; do echo "== $m"; sandbox/vms/vms.sh ssh $m 'journalctl --user -u flock-agent -n 200 --no-pager' || true; done
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: machines
+          path: ${{ env.FLOCK_VMS }}/results
+          retention-days: 7
