@@ -204,24 +204,14 @@ public static class AutoPlan
                 continue;
             }
 
-            // The last shard is "everything not in the others", so a class added since the timings were taken still runs, there.
-            // It gets the shortest classes, most of its share, for every class named in a filter costs time (NUnit compares each
-            // with every test) and those are the many. The others: longest first onto the lightest shard.
+            // Longest group first onto the lightest shard. The last shard is "everything not in the others", so a class
+            // added since the timings were taken still runs, there.
             var all = Enumerable.Range(0, count).Select(_ => (classes: new List<string>(), seconds: 0.0)).ToArray();
-            var ordered = groups.Select(g => (Classes: g, Seconds: g.Sum(c => weights[c])))
-                .OrderByDescending(g => g.Seconds).ThenBy(g => g.Classes[0], StringComparer.Ordinal).ToList();
-            var unnamed = 0.8 * ordered.Sum(g => g.Seconds) / count;
-            while (ordered.Count > 0 && all[^1].seconds + ordered[^1].Seconds <= unnamed)
-            {
-                all[^1].classes.AddRange(ordered[^1].Classes);
-                all[^1].seconds += ordered[^1].Seconds;
-                ordered.RemoveAt(ordered.Count - 1);
-            }
-            foreach (var (g, seconds) in ordered)
+            foreach (var g in groups.OrderByDescending(g => g.Sum(c => weights[c])).ThenBy(g => g[0], StringComparer.Ordinal))
             {
                 var i = Enumerable.Range(0, count).MinBy(i => (all[i].seconds, all[i].classes.Count));
                 all[i].classes.AddRange(g);
-                all[i].seconds += seconds;
+                all[i].seconds += g.Sum(c => weights[c]);
             }
             var bins = all.Where(b => b.classes.Count > 0).ToArray();
             if (bins.Length < 2)
