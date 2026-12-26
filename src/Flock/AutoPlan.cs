@@ -612,18 +612,19 @@ public static partial class TestProjectFinder
         var globalJson = Path.Combine(repoRoot, "global.json");
         var testingPlatform = File.Exists(globalJson) && TestingPlatform.Selected(await File.ReadAllTextAsync(globalJson, ct));
         var guessed = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var unread = new System.Collections.Concurrent.ConcurrentBag<string>();
         await Parallel.ForEachAsync(ask, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
         {
-            var (isTest, evaluated, frameworks) = await IsTestProjectAsync(repoRoot, p, testingPlatform, token);
+            var (isTest, evaluated, frameworks) = await IsTestProjectAsync(repoRoot, p, testingPlatform, unread, token);
             if (isTest || named is not null)
                 found[p] = frameworks;
             if (!evaluated)
                 guessed.Add(p);
         });
         var projects = new SortedDictionary<string, List<string>>(found, StringComparer.Ordinal);
-        if (!guessed.IsEmpty && named is null)
-            log($"{Scheduler.Plural(guessed.Count, "project file")} read rather than evaluated ({string.Join(", ", guessed.Order(StringComparer.Ordinal).Take(3))}" +
-                $"{(guessed.Count > 3 ? ", …" : "")}; a restore gives an exact answer)");
+        if (!unread.IsEmpty && named is null)
+            log($"dotnet msbuild could not read {Scheduler.Plural(unread.Count, "project file")} ({string.Join(", ", unread.Order(StringComparer.Ordinal).Take(3))}" +
+                $"{(unread.Count > 3 ? ", …" : "")}); flock went by the text");
         FlockDir.Ensure(flockDir);
         AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList()), Results.Json));
         return Answer(projects);
@@ -632,7 +633,8 @@ public static partial class TestProjectFinder
             p.ToDictionary(x => x.Key, x => (IReadOnlyList<string>)x.Value, StringComparer.Ordinal);
     }
 
-    private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks)> IsTestProjectAsync(string repoRoot, string project, bool testingPlatform, CancellationToken ct)
+    private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks)> IsTestProjectAsync(string repoRoot, string project, bool testingPlatform,
+        System.Collections.Concurrent.ConcurrentBag<string> unread, CancellationToken ct)
     {
         var full = Path.Combine(repoRoot, project);
         List<string> frameworks = [];
@@ -651,14 +653,15 @@ public static partial class TestProjectFinder
                 frameworks = Frameworks(r.StandardOutput);
                 if (Evaluated(r.StandardOutput, testingPlatform) is { } answer)
                     return (answer, true, frameworks);
-                if (ReferencesTestPackage(r.StandardOutput)) // also one that a Directory.Build.props adds
-                    return (true, false, frameworks);
+                // Not restored yet: the packages say it, also those a Directory.Build.props adds. Asked again next time.
+                return (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct)), false, frameworks);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // dotnet missing or the evaluation failed: read the file.
         }
+        unread.Add(project);
         var text = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : "";
         if (frameworks.Count == 0 && FrameworksElement().Match(text) is { Success: true } m && !m.Groups[1].Value.Contains('$'))
             frameworks = Split(m.Groups[1].Value);

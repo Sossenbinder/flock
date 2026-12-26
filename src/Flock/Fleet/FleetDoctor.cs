@@ -126,7 +126,7 @@ public static class FleetDoctor
         try
         {
             repoRoot = await Git.TopLevelAsync(repoDir ?? Environment.CurrentDirectory, ct);
-            var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
+            var head = (await Snapshot.CreateAsync(repoRoot, ct)).Commit;
             var plan = (await AutoPlan.CreateAsync(repoRoot, head, _ => { }, ct)).Plan;
             req = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
             requires = plan.Shards.SelectMany(s => s.Requires ?? []).Distinct(StringComparer.Ordinal).ToList();
@@ -231,6 +231,7 @@ public static class FleetDoctor
                     // A new SSH session has the docker group, the systemd user manager that runs the agent does not yet.
                     ? new Check("docker", false, "usable over SSH, but the agent has no access to it", AddMachine.StaleGroupsStep(probe).Command, Root: !probe.Graphical)
                     : new Check("docker", true, "usable")
+                : inv.Docker == "missing" && !req.Docker ? new Check("docker", true, "not installed; this repository's tests do not seem to need it")
                 : new Check("docker", false, inv.Docker,
                     HostSetup.DockerSteps(inv) is { Count: > 0 } steps ? string.Join(" && ", steps.Select(c => c.Command)) : "sudo systemctl restart docker.service", Root: true));
             if (requires.Count > 0)

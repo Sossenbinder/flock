@@ -1,3 +1,4 @@
+using CliWrap;
 using System.Text.Json;
 using CliWrap.Buffered;
 using System.Text.RegularExpressions;
@@ -20,6 +21,9 @@ public sealed record SetupRequirements(
     IReadOnlyList<string> Sources)
 {
     public const string DefaultRollForward = "patch";
+
+    /// <summary>False when nothing in the repository says that its tests start containers.</summary>
+    public bool Docker { get; init; } = true;
 
     public string DescribeSdk() =>
         SdkVersion is { } v ? $"SDK {v} (global.json, rollForward {RollForward})"
@@ -99,7 +103,7 @@ public static partial class HostSetup
             // The plan flock test would make here: its test projects decide the runtimes too.
             try
             {
-                var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
+                var head = (await Snapshot.CreateAsync(repoRoot, ct)).Commit;
                 plan = (await AutoPlan.CreateAsync(repoRoot, head, m => stdout.WriteLine(m), ct)).Plan;
             }
             catch (Exception ex) when (ex is PlanException or GitException)
@@ -169,7 +173,18 @@ public static partial class HostSetup
                     majors.Add(int.Parse(m.Groups[1].Value));
         }
 
-        return new SetupRequirements(version, rollForward, version is null && majors.Count > 0 ? majors.Max : null, majors.ToList(), sources);
+        return new SetupRequirements(version, rollForward, version is null && majors.Count > 0 ? majors.Max : null, majors.ToList(), sources)
+        {
+            Docker = plan is null || plan.Environment is not null || plan.Shards.Any(s => s.Requires?.Contains("docker") == true) || await StartsContainersAsync(repoRoot, ct),
+        };
+    }
+
+    /// <summary>Whether a project file mentions Testcontainers, Aspire or Docker; true when that cannot be told.</summary>
+    private static async Task<bool> StartsContainersAsync(string repoRoot, CancellationToken ct)
+    {
+        var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
+            .WithArguments(["grep", "-qiE", "Testcontainers|Aspire\\.|Docker", "--", "*.csproj", "*.props", "*.targets"]).ExecuteAsync(ct);
+        return r.ExitCode != 1;
     }
 
     public static (string? Version, string? RollForward) ParseGlobalJson(string json)
@@ -364,7 +379,7 @@ public static partial class HostSetup
     };
 
     /// <summary>Commands that need root on a reachable host, for the package manager it has.</summary>
-    public static IReadOnlyList<RootStep> RootCommandsFor(HostInventory inv)
+    public static IReadOnlyList<RootStep> RootCommandsFor(HostInventory inv, bool docker = true)
     {
         var cmds = new List<RootStep>();
         string Install(params string[] packages) => InstallCommand(inv.PackageManager, packages);
@@ -383,7 +398,8 @@ public static partial class HostSetup
 
         if (inv.Home?.Broken is { } broken && broken.Contains("ICU", StringComparison.OrdinalIgnoreCase))
             cmds.Add(IcuStep(inv.PackageManager));
-        cmds.AddRange(DockerSteps(inv));
+        if (docker)
+            cmds.AddRange(DockerSteps(inv));
         return cmds;
     }
 
@@ -629,7 +645,7 @@ public static partial class HostSetup
             var other => $"docker: {other}",
         });
 
-        var root = RootCommandsFor(inv);
+        var root = RootCommandsFor(inv, req.Docker);
         var result = failed || !ready ? "failed" : root.Count > 0 ? "needs root" : "ready";
         return new HostSetupReport(host.Name, result, done, notes, root);
     }

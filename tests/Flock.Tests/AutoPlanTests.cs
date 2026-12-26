@@ -241,10 +241,31 @@ public sealed class AutoPlanTests
         snap = await Snapshot.CreateAsync(repo.Path, Ct);
         Assert.Equal(["A.Tests/A.Tests.csproj", "Lib/Lib.csproj", "tësts/Ü.Tests.csproj"],
             (await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct)).Keys.Order(StringComparer.Ordinal));
-        Assert.Contains(logged, l => l.StartsWith("1 project file read rather than evaluated", StringComparison.Ordinal));
+        Assert.Contains(logged, l => l.StartsWith("dotnet msbuild could not read 1 project file", StringComparison.Ordinal));
         var count = logged.Count;
         await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct);
         Assert.True(logged.Count > count);
+    }
+
+    [Fact]
+    public async Task Docker_is_asked_for_only_where_the_tests_look_like_they_need_it()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        File.WriteAllText(repo.Combine("A.csproj"), """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+        await Git.RunAsync(repo.Path, ["add", "-A"], Ct);
+        var plan = new TestPlan("A", null, [new Shard("a", "A.csproj", null, null)]);
+        Assert.False((await HostSetup.DiscoverAsync(repo.Path, plan, null, Ct)).Docker);
+        Assert.True((await HostSetup.DiscoverAsync(repo.Path, plan with { Environment = new EnvironmentSpec("H.csproj") }, null, Ct)).Docker);
+        Assert.True((await HostSetup.DiscoverAsync(repo.Path, plan with { Shards = [new Shard("a", "A.csproj", null, null, ["docker"])] }, null, Ct)).Docker);
+        Assert.True((await HostSetup.DiscoverAsync(repo.Path, null, null, Ct)).Docker);
+        File.WriteAllText(repo.Combine("Directory.Packages.props"), """<Project><ItemGroup><PackageVersion Include="Testcontainers.PostgreSql" Version="4.0.0" /></ItemGroup></Project>""");
+        await Git.RunAsync(repo.Path, ["add", "-A"], Ct);
+        Assert.True((await HostSetup.DiscoverAsync(repo.Path, plan, null, Ct)).Docker);
+
+        var bare = new HostInventory("dev", "apt-get", "2.43", [], true, "missing", null, null, "~/.dotnet");
+        Assert.NotEmpty(HostSetup.RootCommandsFor(bare));
+        Assert.Empty(HostSetup.RootCommandsFor(bare, docker: false));
     }
 
     [Fact]

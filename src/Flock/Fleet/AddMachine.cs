@@ -128,7 +128,7 @@ public static partial class AddMachine
             try
             {
                 var repoRoot = await Git.TopLevelAsync(Path.GetFullPath(o.Repo), ct);
-                var head = await Git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct);
+                var head = (await Snapshot.CreateAsync(repoRoot, ct)).Commit;
                 var plan = (await AutoPlan.CreateAsync(repoRoot, head, _ => { }, ct)).Plan;
                 planReq = await HostSetup.DiscoverAsync(repoRoot, plan, null, ct);
                 repoFor = repoRoot;
@@ -283,7 +283,7 @@ public static partial class AddMachine
 
         // 3. .NET: the runtime flock needs, and an SDK to build with (before flock, so a slow or failed setup leaves the
         //    running agent as it was).
-        var req = FlockRequirements;
+        var req = FlockRequirements with { Docker = planReq?.Docker ?? true };
         var setup = await HostSetup.SetUpAsync(remote, req, ct);
         foreach (var d in setup.Done)
             Step($"setup: {d}");
