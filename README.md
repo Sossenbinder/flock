@@ -38,8 +38,8 @@ flock test
 With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository, and it is no
 faster than `dotnet test`; for that you add a second machine.
 
-> **`flock: bad file descriptor: 'test'`?** That is a different program: util-linux, on nearly every Linux, has a `flock`
-too. > Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. In scripts, always use the path.
+> **`flock: bad file descriptor: 'test'`?** That is a different program: util-linux, on nearly every Linux, has a `flock` too.
+> Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. In scripts, always use the path.
 
 ### Add a machine
 
