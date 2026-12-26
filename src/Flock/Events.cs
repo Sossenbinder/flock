@@ -485,7 +485,7 @@ public sealed class RunStore(string stateDir)
             if (e.Type == EventTypes.ShardStarted)
                 final[e.Shard] = "running";
             else if (e.Type is EventTypes.ShardFinished or EventTypes.ShardTimedOut)
-                final[e.Shard] = e.Outcome == "passed" ? "passed" : "failed";
+                final[e.Shard] = e.Outcome is "passed" or "cancelled" ? e.Outcome : "failed";
             else if (e.Type == EventTypes.ShardRetried)
                 final[e.Shard] = "queued";
         }

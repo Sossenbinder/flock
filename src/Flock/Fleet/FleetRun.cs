@@ -17,7 +17,7 @@ public sealed record FleetRunResult(ScheduleResult? Schedule, List<HostSummary> 
 public static class FleetRun
 {
     public static async Task<FleetRunResult> ExecuteAsync(RunContext run, string planJson, RunEventLog events, FleetConfig cfg,
-        FleetTls tls, TestRunOptions o, Action<string> log, CancellationToken ct)
+        FleetTls tls, TestRunOptions o, SchedulerOptions scheduling, Action<string> log, CancellationToken ct)
     {
         // Code and results travel through the machines' content grains over the cluster's own connections: this
         // machine opens no port and needs no SSH for a run.
@@ -41,10 +41,9 @@ public static class FleetRun
         log($"snapshot: {Scheduler.Plural(manifest.Entries.Count, "file")}, {FormatBytes(manifest.TotalBytes)}; each machine gets what it lacks, " +
             "from a machine that has it or from here");
 
-        var timeout = new SchedulerOptions();
         var spec = new RunSpec(run.RunId, run.Plan.RepoName, run.Commit, planJson, run.BaseRunsettings, run.EnvKey, run.EnvKeyError,
             "", "", FleetProtocol.FlockVersion, FleetProtocol.Version,
-            timeout.ShardTimeout.TotalSeconds, timeout.MaxAttempts, timeout.RetryFailedTestsOnly,
+            scheduling.ShardTimeout.TotalSeconds, scheduling.MaxAttempts, scheduling.RetryFailedTestsOnly,
             o.Hosts is { Count: > 0 } only ? only.ToArray() : null, ManifestId: content.ManifestId);
         if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);

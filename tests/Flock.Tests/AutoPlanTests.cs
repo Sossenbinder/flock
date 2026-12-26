@@ -265,6 +265,24 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Retries_can_be_switched_off_in_the_repository_or_for_one_run()
+    {
+        var options = new TestRunOptions(null, false, null, false);
+        Assert.Equal(2, options.Scheduling(new RepoSettings()).MaxAttempts);
+        Assert.Equal(1, options.Scheduling(RepoSettingsFile.Parse("""{ "retry": false }""")).MaxAttempts);
+        Assert.Equal(1, (options with { NoRetry = true }).Scheduling(RepoSettingsFile.Parse("""{ "retry": true }""")).MaxAttempts);
+    }
+
+    [Fact]
+    public void The_plan_names_the_runtime_each_shard_needs_unless_the_project_rolls_forward()
+    {
+        var frameworks = new Dictionary<string, IReadOnlyList<string>> { ["A.csproj"] = ["net8.0", "net10.0"], ["B.csproj"] = ["net8.0"], ["C.csproj"] = ["net8.0"], ["D.csproj"] = [] };
+        var plan = AutoPlan.Build("Demo", new RepoSettings(), [.. frameworks.Keys], new TimingStore(), frameworks, rollForward: new HashSet<string> { "C.csproj" }).Plan;
+        Assert.Equal([("A-net8.0", "net8.0"), ("A-net10.0", "net10.0"), ("B", "net8.0"), ("C", null), ("D", null)], plan.Shards.Select(s => (s.Id, s.Runtime)));
+        Assert.Equal(plan.Shards.Select(s => s.Runtime), PlanParser.Parse(PlanParser.Serialize(plan)).Shards.Select(s => s.Runtime));
+    }
+
+    [Fact]
     public void A_target_framework_nobody_has_is_answered_with_those_there_are()
     {
         var error = Assert.Throws<PlanException>(() => AutoPlan.Build("Demo", new RepoSettings { Frameworks = ["net7.0"] }, ["A.csproj"], new TimingStore(),

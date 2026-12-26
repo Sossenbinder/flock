@@ -22,7 +22,12 @@ public sealed record EnvironmentSpec(string AppHost, int ReadyTimeoutSeconds = E
 /// the shard to a machine that lacks one; SSH mode ignores it.
 /// </param>
 /// <param name="Framework">The target framework to run (<c>dotnet test -f</c>), for a project with several; null: the project's only one.</param>
-public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds, IReadOnlyList<string>? Requires = null, string? Framework = null)
+/// <param name="Runtime">
+/// The framework whose shared runtime the tests need (<c>net8.0</c>), when flock's own plan knows it: a machine without it says so
+/// before it builds (<see cref="MissingRuntime"/>). Null: unknown, or the project may roll forward to a newer major version.
+/// </param>
+public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds, IReadOnlyList<string>? Requires = null, string? Framework = null,
+    string? Runtime = null)
 {
     /// <summary>The csproj file name without extension, and the framework when the shard names one; keys class-timings.json.</summary>
     public string ProjectStem => Path.GetFileNameWithoutExtension(Project.Split('/')[^1]) + FrameworkSuffix(Framework);
@@ -73,6 +78,7 @@ public static partial class PlanParser
         public double? EstimatedSeconds { get; set; }
         public List<string?>? Requires { get; set; }
         public string? Framework { get; set; }
+        public string? Runtime { get; set; }
     }
 
     /// <summary>The plan in the format <see cref="Parse"/> reads (docs/plan-schema.md).</summary>
@@ -82,7 +88,7 @@ public static partial class PlanParser
             plan.RepoName,
             plan.Runsettings,
             Environment = plan.Environment is { } e ? new { e.AppHost, e.ReadyTimeoutSeconds } : null,
-            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Framework, s.Filter, s.EstimatedSeconds, s.Requires }),
+            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Framework, s.Runtime, s.Filter, s.EstimatedSeconds, s.Requires }),
         }, WriteOptions) + "\n";
 
     private static readonly JsonSerializerOptions WriteOptions = new()
@@ -143,7 +149,8 @@ public static partial class PlanParser
             var requires = ParseRequires(raw.Requires, "plan.requires").Concat(ParseRequires(s.Requires, $"{where}.requires"))
                 .Distinct(StringComparer.Ordinal).ToList();
             shards.Add(new Shard(s.Id, s.Project, string.IsNullOrEmpty(s.Filter) ? null : s.Filter, estimate,
-                requires.Count == 0 ? null : requires, ParseFramework(s.Framework, $"{where}.framework")));
+                requires.Count == 0 ? null : requires, ParseFramework(s.Framework, $"{where}.framework"),
+                ParseFramework(s.Runtime, $"{where}.runtime")));
         }
 
         return new TestPlan(raw.RepoName, raw.Runsettings, shards, ParseEnvironment(raw.Environment));

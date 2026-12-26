@@ -27,6 +27,30 @@ public sealed class MissingRuntimeTests
         Assert.Null(MissingRuntime.Describe(null));
     }
 
+    [Theory]
+    [InlineData("net10.0", null)]
+    [InlineData("net9.0", "net9.0 needs the .NET 9.0 runtime (Microsoft.NETCore.App), which this machine does not have (it has 8.0.3, 10.0.16). Install it: curl -fsSL https://dot.net/v1/dotnet-install.sh | sudo bash -s -- --runtime dotnet --channel 9.0 --install-dir /usr/lib/dotnet")]
+    [InlineData("net10.1", "net10.1 needs")]
+    [InlineData("net8.0-linux", null)]
+    [InlineData("netcoreapp3.1", "netcoreapp3.1 needs")]
+    [InlineData("net48", null)] // not known here
+    [InlineData(null, null)]
+    public void A_missing_runtime_is_known_before_the_build(string? framework, string? expected)
+    {
+        var installed = MissingRuntime.Parse("""
+            Microsoft.AspNetCore.App 9.0.1 [/usr/lib/dotnet/shared/Microsoft.AspNetCore.App]
+            Microsoft.NETCore.App 8.0.3 [/usr/lib/dotnet/shared/Microsoft.NETCore.App]
+            Microsoft.NETCore.App 10.0.16 [/usr/lib/dotnet/shared/Microsoft.NETCore.App]
+            root /usr/lib/dotnet
+            """)!;
+        if (expected is null)
+            Assert.Null(installed.Lacks(framework));
+        else
+            Assert.StartsWith(expected, installed.Lacks(framework));
+        Assert.Null(MissingRuntime.Parse("root /usr/lib/dotnet\n")); // no answer is no reason to leave tests out
+        Assert.DoesNotContain("sudo", MissingRuntime.Parse("Microsoft.NETCore.App 10.0.1 [/x]\nroot /home/a b/.dotnet\nwritable\n")!.Lacks("net8.0")!);
+    }
+
     [Fact]
     public void One_msbuild_project_restores_and_builds_all_test_projects_each_for_its_frameworks()
     {
@@ -54,6 +78,7 @@ public sealed class MissingRuntimeTests
             {{Output}}
             EOF
               exit 1;;
+              --list-runtimes) echo "Microsoft.NETCore.App 10.0.1 [/x]";;
             esac
             """, Ct);
         File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -83,6 +108,20 @@ public sealed class MissingRuntimeTests
         await using (var good = new RemoteHostExecutor(remote, Context(shards[1..]), log.Add))
             Assert.True(await good.PrepareAsync(Ct));
         Assert.StartsWith("[local] built 1 test project (", Assert.Single(log, l => l.Contains("] buil") && !l.Contains("building")));
+
+        // A plan that knows which runtime the tests need: said before the build, which leaves it out.
+        log.Clear();
+        Shard[] known = [shards[1] with { Runtime = "net8.0" }, shards[2] with { Runtime = "net10.0" }];
+        await using (var early = new RemoteHostExecutor(remote, Context(known), log.Add))
+        {
+            Assert.True(await early.PrepareAsync(Ct));
+            var said = log.FindIndex(l => l.StartsWith("[local] Good: net8.0 needs the .NET 8.0 runtime", StringComparison.Ordinal));
+            Assert.InRange(said, 0, log.FindIndex(l => l.Contains("] building Good.csproj (net10.0)")));
+            Assert.True(await early.RunShardAsync(known[0], 1, Ct) is { Succeeded: false, CannotRunHere: true });
+            Assert.True((await early.RunShardAsync(known[1], 1, Ct)).Succeeded);
+        }
+        await using (var none = new RemoteHostExecutor(remote, Context(known[..1]), log.Add))
+            Assert.StartsWith("net8.0 needs", (await Assert.ThrowsAsync<InvalidOperationException>(() => none.PrepareAsync(Ct))).Message);
 
         // Nothing builds here: the host is of no use to the run.
         await using var useless = new RemoteHostExecutor(remote, Context(shards[..1]), log.Add);

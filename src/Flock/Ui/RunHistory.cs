@@ -114,6 +114,9 @@ public sealed record RunDigest(
             }
         }
 
+        // Stopped with the run, not failed.
+        static bool Failed(RunEvent e) => e.Outcome is not ("passed" or "cancelled");
+
         var duration = finished?.DurationSeconds
             ?? (meta.FinishedAt is { } f ? (f - meta.StartedAt).TotalSeconds : null);
         return new RunDigest(
@@ -123,11 +126,11 @@ public sealed record RunDigest(
             finished?.Failed ?? last.Values.Sum(e => e.Failed ?? 0),
             finished?.Skipped ?? last.Values.Sum(e => e.Skipped ?? 0),
             started?.Shards?.Count ?? last.Count,
-            last.Values.Count(e => e.Outcome != "passed"),
+            last.Values.Count(Failed),
             retries,
             machines.ToList(),
             last.Values.SelectMany(e => e.Flaky ?? []).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList(),
-            last.Values.Where(e => e.Outcome != "passed").Select(e => e.Shard!).Order(StringComparer.Ordinal).ToList(),
+            last.Values.Where(Failed).Select(e => e.Shard!).Order(StringComparer.Ordinal).ToList(),
             started?.ResultsDir)
         {
             Transfers = transfers,

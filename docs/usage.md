@@ -48,6 +48,7 @@ A repository can check in `.flock.json` with its defaults (every field optional)
   },
   "exclude": ["Some.Slow.Tests"],                // test projects to leave out
   "frameworks": ["net10.0"],                     // only these target frameworks (default: each that runs on Linux)
+  "retry": false,                                // a failed test is not run a second time (default: true)
   "testProjects": null                           // or a list of project files instead of finding them
 }
 ```
@@ -59,6 +60,7 @@ A repository can check in `.flock.json` with its defaults (every field optional)
 ```sh
 flock test [--fleet|--ssh|--local]   # plan and run; exit 0 when every test passed
            [-f net10.0]              # only these target frameworks
+           [--no-retry]              # a failed test makes the run red at once
            [--host desktop,server]   # only these machines
            [--plan plan.json]        # a plan made elsewhere (plan-schema.md), or a failed run's rerun.json
            [--json]                  # the summary as JSON, also in summary.json

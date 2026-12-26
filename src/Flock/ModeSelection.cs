@@ -72,6 +72,9 @@ public static class ModeSelection
         return new(fallback);
     }
 
+    public static bool OnlyThisMachine(string? hostsFile, string? fleetFile) =>
+        !File.Exists(fleetFile ?? FleetConfig.DefaultPath) && !File.Exists(hostsFile ?? Hosts.DefaultPath);
+
     /// <summary>
     /// For <c>flock plan</c>, which connects to nothing: the machines set up from here for the fleet, else the slots of hosts.json,
     /// else those of this machine. <c>flock test</c> counts the agents that are online.

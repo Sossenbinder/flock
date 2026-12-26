@@ -22,7 +22,8 @@ public sealed record RepoSettings(
     IReadOnlyList<string>? Exclude = null,
     double? ShardSeconds = null,
     IReadOnlyDictionary<string, ProjectSettings>? Projects = null,
-    IReadOnlyList<string>? Frameworks = null)
+    IReadOnlyList<string>? Frameworks = null,
+    bool? Retry = null)
 {
     public const string FileName = ".flock.json";
 
@@ -59,6 +60,7 @@ public static class RepoSettingsFile
         public double? ShardSeconds { get; set; }
         public Dictionary<string, RawProject?>? Projects { get; set; }
         public List<string?>? Frameworks { get; set; }
+        public bool? Retry { get; set; }
     }
 
     private sealed class RawEnvironment
@@ -150,7 +152,8 @@ public static class RepoSettingsFile
             raw.Exclude?.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e!.Trim()).ToList(),
             raw.ShardSeconds,
             projects,
-            raw.Frameworks?.Select(x => PlanParser.ParseFramework(x, $"{f}: frameworks entry")).OfType<string>().ToList());
+            raw.Frameworks?.Select(x => PlanParser.ParseFramework(x, $"{f}: frameworks entry")).OfType<string>().ToList(),
+            raw.Retry);
     }
 }
 
@@ -401,7 +404,7 @@ public static class AutoPlan
         if (projects.Count == 0)
             throw new PlanException($"no test projects found in this repository (name them in {RepoSettings.FileName}: \"testProjects\")");
         var repoName = settings.RepoName ?? SafeId(Path.GetFileName(repoRoot.TrimEnd('/')));
-        return Build(repoName, settings, projects, TimingStore.Load(flockDir), found, slots);
+        return Build(repoName, settings, projects, TimingStore.Load(flockDir), found, slots, found.RollForward);
     }
 
     public static string StemOf(string project) => Path.GetFileNameWithoutExtension(project.Split('/')[^1]);
@@ -478,7 +481,7 @@ public static class AutoPlan
         Math.Max(1, (int)Math.Ceiling(work / Math.Max(1, Math.Max(target - startup, startup)) - 1e-6));
 
     public static Result Build(string repoName, RepoSettings settings, IReadOnlyList<string> projects, TimingStore timings,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1, IReadOnlySet<string>? rollForward = null)
     {
         var notes = new List<string>();
         var targets = Targets(projects, frameworks, settings.Frameworks, notes);
@@ -532,12 +535,17 @@ public static class AutoPlan
                 return unique;
             }
 
+            var runtime = rollForward?.Contains(project) == true ? null
+                : framework ?? (frameworks?.GetValueOrDefault(project) is [var only] ? only : null);
+            Shard New(string id, string? filter, double classSeconds) =>
+                new(id, project, filter, Estimate(classSeconds), requires.Count == 0 ? null : requires, framework, runtime);
+
             double? Estimate(double classSeconds) => model is { } mm ? Math.Round(mm.Startup + mm.Rate * classSeconds, 1) : null;
             var weights = classes.ToDictionary(c => c.Key, c => c.Value, StringComparer.Ordinal);
 
             if (count == 1)
             {
-                shards.Add(new Shard(NewId(name), project, settings.Filter, Estimate(classes.Sum(c => c.Value)), requires.Count == 0 ? null : requires, framework));
+                shards.Add(New(NewId(name), settings.Filter, classes.Sum(c => c.Value)));
                 continue;
             }
 
@@ -553,7 +561,7 @@ public static class AutoPlan
             var bins = all.Where(b => b.classes.Count > 0).ToArray();
             if (bins.Length < 2)
             {
-                shards.Add(new Shard(NewId(name), project, settings.Filter, Estimate(classes.Sum(c => c.Value)), requires.Count == 0 ? null : requires, framework));
+                shards.Add(New(NewId(name), settings.Filter, classes.Sum(c => c.Value)));
                 continue;
             }
             count = bins.Length;
@@ -561,12 +569,12 @@ public static class AutoPlan
             var listed = bins.Where(b => !ReferenceEquals(b.classes, rest.classes)).ToList();
             var n = 0;
             foreach (var b in listed)
-                shards.Add(new Shard(NewId($"{name}-{++n}"), project,
+                shards.Add(New(NewId($"{name}-{++n}"),
                     Combine(settings.Filter, string.Join("|", b.classes.Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName~{Retry.Escape(c + ".")}"))),
-                    Estimate(b.seconds), requires.Count == 0 ? null : requires, framework));
-            shards.Add(new Shard(NewId($"{name}-{++n}"), project,
+                    b.seconds));
+            shards.Add(New(NewId($"{name}-{++n}"),
                 Combine(settings.Filter, string.Join("&", listed.SelectMany(b => b.classes).Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName!~{Retry.Escape(c + ".")}"))),
-                Estimate(rest.seconds), requires.Count == 0 ? null : requires, framework));
+                rest.seconds));
             notes.Add($"{Label(project)}{suffix} in {count} shards by the class timings of earlier runs");
         }
 
@@ -637,7 +645,15 @@ public static partial class TestProjectFinder
 {
     /// <param name="Guessed">Projects whose answer was read from the file, not evaluated: asked again next time.</param>
     /// <param name="Projects">Test projects with their target frameworks.</param>
-    private sealed record Cache(string Key, SortedDictionary<string, List<string>> Projects, List<string>? Guessed = null);
+    private sealed record Cache(string Key, SortedDictionary<string, List<string>> Projects, List<string>? Guessed = null, SortedSet<string>? RollForward = null);
+
+    /// <summary>Each test project with its target frameworks (empty: unknown).</summary>
+    /// <param name="rollForward">Projects whose tests may run on another major version than the one they target.</param>
+    public sealed class Found(IDictionary<string, IReadOnlyList<string>> projects, IReadOnlySet<string> rollForward)
+        : System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<string>>(projects)
+    {
+        public IReadOnlySet<string> RollForward => rollForward;
+    }
 
     [GeneratedRegex("""Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|Sdk\s*=\s*"MSTest\.Sdk|Include\s*=\s*"(xunit|xunit\.v3(\.mtp-v\d+)?|NUnit|MSTest|MSTest\.TestFramework|TUnit)"\s""", RegexOptions.IgnoreCase)]
     private static partial Regex TestMarker();
@@ -646,8 +662,7 @@ public static partial class TestProjectFinder
     private static partial Regex TestPackage();
 
     /// <param name="named">The repository's own list (<c>testProjects</c>): only these, and only their frameworks are asked.</param>
-    /// <returns>Each test project with its target frameworks (empty: unknown).</returns>
-    public static async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> FindAsync(string repoRoot, string commit, string flockDir, Action<string> log,
+    public static async Task<Found> FindAsync(string repoRoot, string commit, string flockDir, Action<string> log,
         CancellationToken ct, IReadOnlyList<string>? named = null)
     {
         // -z: paths outside ASCII would otherwise come back C-quoted ("t\303\253sts/...csproj") and not end in .csproj.
@@ -659,7 +674,7 @@ public static partial class TestProjectFinder
                                           p[1].EndsWith(".targets", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith("global.json", StringComparison.Ordinal)))
             .ToList();
-        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks").Concat(named ?? [])))));
+        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward").Concat(named ?? [])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
         Cache? cached = null;
         try
@@ -669,7 +684,7 @@ public static partial class TestProjectFinder
         }
         catch (JsonException) { }
         if (cached is { Guessed: null or { Count: 0 } })
-            return Answer(cached.Projects);
+            return Answer(cached.Projects, cached.RollForward);
 
         var csprojs = named ?? relevant.Select(p => p[1]).Where(IsProjectFile).ToList();
         // MSBuild's answers stay until a project file changes; answers read from a file (no restore yet, or no dotnet)
@@ -682,12 +697,17 @@ public static partial class TestProjectFinder
         var globalJson = Path.Combine(repoRoot, "global.json");
         var testingPlatform = File.Exists(globalJson) && TestingPlatform.Selected(await File.ReadAllTextAsync(globalJson, ct));
         var guessed = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var rolls = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var p in cached?.RollForward ?? [])
+            rolls[p] = true;
         var unread = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(ask, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
         {
-            var (isTest, evaluated, frameworks) = await IsTestProjectAsync(repoRoot, p, testingPlatform, unread, token);
+            var (isTest, evaluated, frameworks, roll) = await IsTestProjectAsync(repoRoot, p, testingPlatform, unread, token);
             if (isTest || named is not null)
                 found[p] = frameworks;
+            if (roll)
+                rolls[p] = true;
             if (!evaluated)
                 guessed.Add(p);
         });
@@ -701,25 +721,27 @@ public static partial class TestProjectFinder
             log($"dotnet msbuild could not read {Scheduler.Plural(unread.Count, "project file")} ({string.Join(", ", unread.Keys.Order(StringComparer.Ordinal).Take(3))}" +
                 $"{(unread.Count > 3 ? ", …" : "")}); flock went by the text");
         FlockDir.Ensure(flockDir);
-        AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList()), Results.Json));
-        return Answer(projects);
+        AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList(), [.. rolls.Keys]), Results.Json));
+        return Answer(projects, [.. rolls.Keys]);
 
-        static IReadOnlyDictionary<string, IReadOnlyList<string>> Answer(SortedDictionary<string, List<string>> p) =>
-            p.ToDictionary(x => x.Key, x => (IReadOnlyList<string>)x.Value, StringComparer.Ordinal);
+        static Found Answer(SortedDictionary<string, List<string>> p, SortedSet<string>? roll) =>
+            new(p.ToDictionary(x => x.Key, x => (IReadOnlyList<string>)x.Value, StringComparer.Ordinal), roll ?? []);
     }
 
-    private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks)> IsTestProjectAsync(string repoRoot, string project, bool testingPlatform,
+    private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks, bool RollForward)> IsTestProjectAsync(string repoRoot, string project, bool testingPlatform,
         System.Collections.Concurrent.ConcurrentDictionary<string, string> unread, CancellationToken ct)
     {
         var full = Path.Combine(repoRoot, project);
         List<string> frameworks = [];
+        // Next to the project, its settings go into the built runtimeconfig.json.
+        var roll = File.Exists(Path.Combine(Path.GetDirectoryName(full)!, "runtimeconfig.template.json"));
         var error = "";
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             var r = await Cli.Wrap("dotnet")
-                .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject", "-getProperty:IsTestingPlatformApplication", "-getItem:PackageReference", "-getProperty:ProjectAssetsFile", "-getProperty:TargetFramework", "-getProperty:TargetFrameworks"])
+                .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject", "-getProperty:IsTestingPlatformApplication", "-getItem:PackageReference", "-getProperty:ProjectAssetsFile", "-getProperty:TargetFramework", "-getProperty:TargetFrameworks", "-getProperty:RollForward"])
                 .WithWorkingDirectory(repoRoot)
                 .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1").Set("DOTNET_CLI_UI_LANGUAGE", "en"))
                 .WithValidation(CommandResultValidation.None)
@@ -727,10 +749,11 @@ public static partial class TestProjectFinder
             if (r.ExitCode == 0)
             {
                 frameworks = Frameworks(r.StandardOutput);
+                roll |= Property(r.StandardOutput, "RollForward").Contains("Major", StringComparison.OrdinalIgnoreCase);
                 if (Evaluated(r.StandardOutput, testingPlatform) is { } answer)
-                    return (answer, true, frameworks);
+                    return (answer, true, frameworks, roll);
                 // Not restored yet: the packages say it, also those a Directory.Build.props adds. Asked again next time.
-                return (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct)), false, frameworks);
+                return (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct)), false, frameworks, roll);
             }
             error = r.StandardError + r.StandardOutput;
         }
@@ -743,7 +766,7 @@ public static partial class TestProjectFinder
         var text = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : "";
         if (frameworks.Count == 0 && FrameworksElement().Match(text) is { Success: true } m && !m.Groups[1].Value.Contains('$'))
             frameworks = Split(m.Groups[1].Value);
-        return (IsTestProjectText(text), false, frameworks);
+        return (IsTestProjectText(text), false, frameworks, true); // what it says about roll-forward is not known
     }
 
     /// <summary>What <c>dotnet</c> said when it could not read a project, in one line.</summary>
@@ -761,16 +784,17 @@ public static partial class TestProjectFinder
         frameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     /// <summary>The target frameworks in MSBuild's <c>-getProperty</c> answer; empty when it names none.</summary>
-    public static List<string> Frameworks(string json)
+    public static List<string> Frameworks(string json) =>
+        Split(Property(json, "TargetFrameworks") is { Length: > 0 } several ? several : Property(json, "TargetFramework"));
+
+    private static string Property(string json, string name)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
-            var props = doc.RootElement.GetProperty("Properties");
-            string Value(string name) => props.TryGetProperty(name, out var v) ? v.GetString() ?? "" : "";
-            return Split(Value("TargetFrameworks") is { Length: > 0 } several ? several : Value("TargetFramework"));
+            return doc.RootElement.GetProperty("Properties").TryGetProperty(name, out var v) ? v.GetString() ?? "" : "";
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return []; }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return ""; }
     }
 
     /// <summary>Whether MSBuild's <c>-getItem:PackageReference</c> answer names a test SDK or framework.</summary>
@@ -836,6 +860,10 @@ public static class PlanCommand
                           (p.Shards.All(x => x.EstimatedSeconds is null) ? "" : $", about {p.Shards.Sum(x => x.EstimatedSeconds ?? 0):0} s of shard time"));
             foreach (var n in auto.Notes)
                 log.WriteLine($"  {n}");
+            // The other machines answer for themselves in a run.
+            if (ModeSelection.OnlyThisMachine(hostsFile, fleetFile) && await MissingRuntime.InstalledAsync(new Remote(Hosts.ImplicitLocal()), ct) is { } installed)
+                foreach (var missing in p.Shards.Select(s => installed.Lacks(s.Runtime)).OfType<string>().Distinct())
+                    log.WriteLine($"  {missing}");
             var json = PlanParser.Serialize(p);
             if (outPath is null)
                 await stdout.WriteAsync(json);

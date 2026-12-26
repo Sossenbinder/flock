@@ -18,7 +18,13 @@ public sealed record TestRunOptions(
     RunMode Mode = RunMode.Auto,
     string? FleetFile = null,
     int AgentWaitSeconds = 120,
-    IReadOnlyList<string>? Frameworks = null);
+    IReadOnlyList<string>? Frameworks = null,
+    bool NoRetry = false)
+{
+    /// <summary>How the run's shards are attempted; the repository's <c>"retry": false</c> counts like <see cref="NoRetry"/>.</summary>
+    public SchedulerOptions Scheduling(RepoSettings settings) =>
+        NoRetry || settings.Retry == false ? new SchedulerOptions { MaxAttempts = 1 } : new SchedulerOptions();
+}
 
 /// <summary>Everything a host needs to know about the current run.</summary>
 public sealed record RunContext(
@@ -155,6 +161,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private async Task BuildTestsAsync(CancellationToken ct)
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
+        await LeaveOutWithoutRuntimeAsync(targets, ct);
         var projects = targets.Select(t => t.Project).ToList();
         if (targets.Count > 1 && await BuildTogetherAsync(targets, ct))
         {
@@ -196,7 +203,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 // One project that does not build here fails its own shards; a host where nothing builds is no use to the run.
                 // The same error three times and nothing built: something they share is broken, the rest would only repeat it.
                 errors.Add((reason ?? FirstError(error)).Split(" [")[0]);
-                if (_notBuilt.Count == targets.Count || (i == 2 && errors.Count == 3 && errors.Distinct().Count() == 1))
+                if (errors.Count == targets.Count || (i == 2 && errors.Count == 3 && errors.Distinct().Count() == 1))
                     throw new InvalidOperationException(_notBuilt[targets[0]]);
                 log($"[{Name}] could not build {label}, its shards fail here: {reason ?? FirstError(error)}");
                 continue;
@@ -208,6 +215,29 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             });
         }
         _testApps = await TestAppsAsync(targets.Where(t => !_notBuilt.ContainsKey(t)).Select(t => t.Project).Distinct(StringComparer.Ordinal).ToList(), ct);
+    }
+
+    /// <summary>
+    /// Takes out what this machine has no runtime for: it would build it and then fail to start it. Throws when nothing is left.
+    /// </summary>
+    private async Task LeaveOutWithoutRuntimeAsync(List<(string Project, string? Framework)> targets, CancellationToken ct)
+    {
+        var needs = run.Plan.Shards.Where(s => s.Runtime is not null).DistinctBy(s => (s.Project, s.Framework))
+            .ToDictionary(s => (s.Project, s.Framework), s => s.Runtime);
+        if (needs.Count == 0 || await MissingRuntime.InstalledAsync(remote, ct) is not { } installed)
+            return;
+        foreach (var target in targets)
+            if (installed.Lacks(needs.GetValueOrDefault(target)) is { } reason)
+                _notBuilt[target] = reason;
+        foreach (var g in _notBuilt.GroupBy(x => x.Value))
+        {
+            var label = string.Join(", ", g.Select(t => AutoPlan.StemOf(t.Key.Project)).Distinct(StringComparer.Ordinal));
+            log($"[{Name}] {label}: {g.Key}");
+            events?.Append(new RunEvent { Type = EventTypes.BuildFailed, Host = Name, Project = label, DurationSeconds = 0, Error = g.Key });
+        }
+        if (_notBuilt.Count == targets.Count)
+            throw new InvalidOperationException(string.Join('\n', _notBuilt.Values.Distinct()));
+        targets.RemoveAll(_notBuilt.ContainsKey);
     }
 
     /// <summary>
@@ -648,9 +678,11 @@ public static class TestCommand
             await File.WriteAllTextAsync(selfIgnore, "*\n", ct);
 
         SnapshotResult snapshot;
+        SchedulerOptions scheduling;
         string? baseRunsettings = null;
         try
         {
+            scheduling = o.Scheduling(RepoSettingsFile.Load(repoRoot));
             snapshot = await Snapshot.CreateAsync(repoRoot, ct);
             Log($"snapshot {snapshot.Commit[..12]} (run {runId})");
             if (plan is null)
@@ -777,7 +809,7 @@ public static class TestCommand
             if (fleet is not null)
             {
                 await Fleet.FleetUpdate.BeforeRunAsync(fleet, fleetTls!, o.FleetFile, Log, ct);
-                var r = await Fleet.FleetRun.ExecuteAsync(run, File.ReadAllText(planPath), events, fleet, fleetTls!, o, Log, ct);
+                var r = await Fleet.FleetRun.ExecuteAsync(run, File.ReadAllText(planPath), events, fleet, fleetTls!, o, scheduling, Log, ct);
                 if (r.Schedule is null)
                     return r.ErrorExit ?? ExitCodes.Failed;
                 return await SummarizeAsync(r.Schedule, r.Hosts);
@@ -823,7 +855,7 @@ public static class TestCommand
             ScheduleResult schedule;
             try
             {
-                var scheduler = new Scheduler(executors, new SchedulerOptions(), Log, new RunRecorder(events));
+                var scheduler = new Scheduler(executors, scheduling, Log, new RunRecorder(events));
                 schedule = await scheduler.RunAsync(plan.Shards, ct);
             }
             finally

@@ -167,7 +167,8 @@ export function totals(m) {
     t.flaky += a.flaky?.length || 0;
     for (const name of a.flaky || []) t.flakyTests.push({ name, shard: a.shard, host: a.host });
     if (a.retried) continue; // its retry is queued; not decided yet
-    if (a.state === "passed") { if (a.flaky?.length) t.shardsFlaky++; else t.shardsPassed++; } else t.shardsFailed++;
+    if (a.state === "passed") { if (a.flaky?.length) t.shardsFlaky++; else t.shardsPassed++; }
+    else if (a.state !== "cancelled") t.shardsFailed++; // stopped with the run, not failed
   }
   return t;
 }

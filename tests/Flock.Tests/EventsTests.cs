@@ -97,6 +97,23 @@ public sealed class EventsTests : IDisposable
     }
 
     [Fact]
+    public void A_shard_stopped_with_its_run_did_not_fail()
+    {
+        using (var log = RunEventLog.Create(_state.Path, "stopped", "/r", "R"))
+        {
+            log.Append(Started("stopped"));
+            log.Append(new RunEvent { Type = EventTypes.ShardFinished, Shard = "A", Attempt = 1, Host = "local", Slot = 0, Outcome = "failed" });
+            log.Append(new RunEvent { Type = EventTypes.ShardFinished, Shard = "B", Attempt = 1, Host = "local", Slot = 0, Outcome = "cancelled" });
+            log.Finish(RunStates.Cancelled);
+        }
+        var store = new RunStore(_state.Path);
+        Assert.Equal((0, 1, 0), store.List().Recent.Where(r => r.RunId == "stopped").Select(r => (r.ShardsPassed, r.ShardsFailed, r.ShardsRunning)).Single());
+        var digest = new RunHistory(store).Runs().Single(r => r.RunId == "stopped");
+        Assert.Equal(1, digest.ShardsFailed);
+        Assert.Equal(["A"], digest.FailedShards);
+    }
+
+    [Fact]
     public void Store_lists_active_runs_and_recent_ones_and_marks_dead_runs_interrupted()
     {
         var now = DateTimeOffset.Now;

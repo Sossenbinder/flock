@@ -30,9 +30,10 @@ var agentWaitOption = new Option<int>("--agent-wait")
     Description = "Fleet: give up when no agent has been in the run for this many seconds",
     DefaultValueFactory = _ => 120,
 };
+var noRetryOption = new Option<bool>("--no-retry") { Description = "Do not run failed tests a second time: one failure makes the run red (\"retry\": false in .flock.json)" };
 var test = new Command("test", "Run the repository's tests across the fleet, the SSH hosts or this machine")
 {
-    planOption, frameworkOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption,
+    planOption, frameworkOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, noRetryOption, agentWaitOption,
 };
 test.Validators.Add(r =>
 {
@@ -56,7 +57,8 @@ test.SetAction((parse, ct) =>
             : RunMode.Auto,
         FleetFile: parse.GetValue(fleetFileOption),
         AgentWaitSeconds: parse.GetValue(agentWaitOption),
-        Frameworks: parse.GetValue(frameworkOption));
+        Frameworks: parse.GetValue(frameworkOption),
+        NoRetry: parse.GetValue(noRetryOption));
     return TestCommand.RunAsync(options, Console.Out, Console.Error, ct);
 });
 

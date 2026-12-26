@@ -73,6 +73,42 @@ public sealed class SnapshotTests
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_file_in_git_lfs_is_read_again_only_when_it_changed_or_git_dropped_its_content()
+    {
+        using var repo = await NewRepoAsync();
+        await Git(repo.Path, "config", "filter.lfs.clean", "sed 's/.*/pointer/'");
+        await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "*.png filter=lfs -text\n", Ct);
+        Directory.CreateDirectory(repo.Combine("d ü"));
+        foreach (var (name, minutes) in new[] { ("a.png", 2), ("d ü/b.png", 1) })
+        {
+            await File.WriteAllTextAsync(repo.Combine(name), "one", Ct);
+            File.SetLastWriteTimeUtc(repo.Combine(name), DateTime.UtcNow.AddMinutes(-minutes));
+        }
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        var first = await Snapshot.CreateAsync(repo.Path, Ct);
+        Assert.Equal("one", await Git(repo.Path, "show", $"{first.Commit}:d ü/b.png"));
+
+        // Same size, same time: nobody looks into the file.
+        var time = File.GetLastWriteTimeUtc(repo.Combine("a.png"));
+        await File.WriteAllTextAsync(repo.Combine("a.png"), "two", Ct);
+        File.SetLastWriteTimeUtc(repo.Combine("a.png"), time);
+        Assert.Equal(first.Tree, (await Snapshot.CreateAsync(repo.Path, Ct)).Tree);
+
+        // Just changed: read now, and again next time, for its time may not move with the next change.
+        await File.WriteAllTextAsync(repo.Combine("a.png"), "two", Ct);
+        Assert.Equal("two", await Git(repo.Path, "show", $"{(await Snapshot.CreateAsync(repo.Path, Ct)).Commit}:a.png"));
+        await File.WriteAllTextAsync(repo.Combine("a.png"), "six", Ct);
+        Assert.Equal("six", await Git(repo.Path, "show", $"{(await Snapshot.CreateAsync(repo.Path, Ct)).Commit}:a.png"));
+
+        // git gc threw the unreferenced content away.
+        await Git(repo.Path, "prune", "--expire=now");
+        var after = await Snapshot.CreateAsync(repo.Path, Ct);
+        Assert.Equal("one", await Git(repo.Path, "show", $"{after.Commit}:d ü/b.png"));
+        Assert.Equal("six", await Git(repo.Path, "show", $"{after.Commit}:a.png"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Submodules_go_along_as_files_with_their_changes_and_an_unknown_nested_repository_does_not()
     {
         using var shared = await NewRepoAsync();

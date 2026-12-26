@@ -20,10 +20,62 @@ public static partial class MissingRuntime
         var found = Found().Matches(output).Select(m => m.Groups[1].Value).Distinct(StringComparer.Ordinal).ToList();
         var parts = version.Split('.');
         var moniker = parts.Length >= 2 ? $"net{parts[0]}.{parts[1]}" : version;
-        return $"{moniker} needs the {(name == "Microsoft.AspNetCore.App" ? "ASP.NET Core" : ".NET")} {(parts.Length >= 2 ? $"{parts[0]}.{parts[1]}" : version)} runtime ({name}), " +
-               $"which this machine does not have{(found.Count == 0 ? "" : $" (it has {string.Join(", ", found)})")}. " +
-               "Install it, or choose the frameworks to test: flock test -f <framework>, or \"frameworks\" in .flock.json";
+        return Text(moniker, name, parts.Length >= 2 ? $"{parts[0]}.{parts[1]}" : version, found,
+            "Install it, or choose the frameworks to test: flock test -f <framework>, or \"frameworks\" in .flock.json");
     }
+
+    private static string Text(string moniker, string name, string version, IReadOnlyCollection<string> found, string wayOut) =>
+        $"{moniker} needs the {(name == "Microsoft.AspNetCore.App" ? "ASP.NET Core" : ".NET")} {version} runtime ({name}), " +
+        $"which this machine does not have{(found.Count == 0 ? "" : $" (it has {string.Join(", ", found)})")}. {wayOut}";
+
+    /// <summary>The runtimes of one machine's dotnet.</summary>
+    /// <param name="Root">Where that dotnet is, and another runtime has to go.</param>
+    /// <param name="Writable">Whether the user can write there.</param>
+    public sealed record Installed(IReadOnlyList<Version> Versions, string Root, bool Writable)
+    {
+        /// <summary>
+        /// What to do when the machine has no runtime for <paramref name="framework"/>, or null when it has one or that is not known.
+        /// The host takes a later minor version by itself, never another major one.
+        /// </summary>
+        public string? Lacks(string? framework)
+        {
+            if (framework is null || Moniker().Match(framework) is not { Success: true } m)
+                return null;
+            var (major, minor) = (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value));
+            if (Versions.Any(v => v.Major == major && v.Minor >= minor))
+                return null;
+            var install = $"curl -fsSL https://dot.net/v1/dotnet-install.sh | {(Writable ? "" : "sudo ")}bash -s -- --runtime dotnet --channel {major}.{minor} --install-dir {UiActions.ShellQuote(Root)}";
+            return Text($"net{(major < 5 ? "coreapp" : "")}{major}.{minor}", "Microsoft.NETCore.App", $"{major}.{minor}", [.. Versions.Select(v => v.ToString())],
+                $"Install it: {install}\nor test other frameworks only: flock test -f <framework>, or \"frameworks\" in .flock.json");
+        }
+    }
+
+    /// <summary>Asks the machine; null when it cannot say, or runs every project on whatever runtime there is (<c>DOTNET_ROLL_FORWARD</c>).</summary>
+    public static async Task<Installed?> InstalledAsync(Remote remote, CancellationToken ct)
+    {
+        var r = await remote.RunScriptAsync(remote.NewScript().Line("""
+            case "${DOTNET_ROLL_FORWARD:-}" in *[Mm]ajor*) exit 0 ;; esac
+            dotnet --list-runtimes < /dev/null
+            root="$(dirname -- "$(readlink -f -- "$(command -v dotnet)")")"
+            echo "root $root"; [ ! -w "$root" ] || echo writable
+            """), ct);
+        return r.Ok ? Parse(r.StdOut) : null;
+    }
+
+    public static Installed? Parse(string output)
+    {
+        var versions = Runtime().Matches(output).Select(m => new Version(m.Groups[1].Value)).Distinct().Order().ToList();
+        var lines = output.Split('\n');
+        return versions.Count > 0 && lines.FirstOrDefault(l => l.StartsWith("root /", StringComparison.Ordinal)) is { } root
+            ? new Installed(versions, root["root ".Length..], lines.Contains("writable"))
+            : null;
+    }
+
+    [GeneratedRegex(@"^Microsoft\.NETCore\.App (\d+\.\d+\.\d+)", RegexOptions.Multiline)]
+    private static partial Regex Runtime();
+
+    [GeneratedRegex(@"^net(?:coreapp)?(\d+)\.(\d+)")]
+    private static partial Regex Moniker();
 
     [GeneratedRegex(@"Framework:\s+'([^']+)',\s+version\s+'([^']+)'")]
     private static partial Regex Needed();

@@ -37,6 +37,7 @@ tests. Example: [`samples/plan.json`](../samples/plan.json).
 | `project` | string | yes | Repo-relative path of the test `.csproj`, forward slashes, no `..`. Each distinct project is built once per host (`dotnet build -c Release`, with the snapshot commit kept out of the build so later runs build incrementally). Its file name without extension keys `class-timings.json`. |
 | `filter` | string or null | no | VSTest filter expression. With VSTest it is passed on unchanged. On Microsoft.Testing.Platform it is passed on or translated, see below. Null or missing runs the whole project. |
 | `framework` | string or null | no | The target framework to build and test (`net10.0`), for a project with several. Null or missing: the project as it is. |
+| `runtime` | string or null | no | The target framework whose runtime the tests need (`net8.0`). A machine without that runtime says so before it builds and leaves the shard to others. flock fills it in, except for projects that set `RollForward`. |
 | `estimatedSeconds` | number or null | no | Expected duration, `>= 0`. Shards run longest first; null sorts after every known estimate, keeping plan order among themselves. |
 | `requires` | array of strings | no | Tools this shard needs, in addition to the plan's `requires` (same syntax). |
 
