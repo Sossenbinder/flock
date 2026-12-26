@@ -29,6 +29,23 @@ public sealed class WorktreeTests : IDisposable
 
     private string Read(string path) => File.ReadAllText(Path.Combine(Wt, path));
 
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task The_worktree_is_a_git_repository_with_a_commit_for_tests_and_version_tools_that_look_for_one()
+    {
+        await Apply(Entry("src/a.cs", "A"));
+        var head = await GitAsync("rev-parse", "HEAD");
+        Assert.Equal(40, head.Length);
+        Assert.Equal(Path.GetFileName(Wt), Path.GetFileName(await GitAsync("rev-parse", "--show-toplevel")));
+
+        // The next run keeps it: a new commit id would end up in assemblies and rebuild everything.
+        await Apply(Entry("src/a.cs", "B"));
+        Assert.Equal(head, await GitAsync("rev-parse", "HEAD"));
+        Assert.Equal("B", Read("src/a.cs"));
+
+        async Task<string> GitAsync(params string[] args) =>
+            (await CliWrap.Buffered.BufferedCommandExtensions.ExecuteBufferedAsync(CliWrap.Cli.Wrap("git").WithWorkingDirectory(Wt).WithArguments(args))).StandardOutput.Trim();
+    }
+
     private static readonly DateTime Old = new(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     [Fact(Timeout = TestTimeout.Ms)]

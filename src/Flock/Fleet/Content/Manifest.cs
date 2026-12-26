@@ -73,8 +73,8 @@ public sealed class Manifest
     }
 
     /// <summary>
-    /// The blobs of <paramref name="treeish"/> (a snapshot commit): <c>git ls-tree -r -l -z --full-tree</c>. Submodules
-    /// (gitlinks) are left out, as <c>git worktree add</c> leaves them empty.
+    /// The blobs of <paramref name="treeish"/> (a snapshot commit): <c>git ls-tree -r -l -z --full-tree</c>. Gitlinks
+    /// are left out: a snapshot has the files of checked-out submodules instead (<see cref="Snapshot"/>).
     /// </summary>
     public static async Task<Manifest> FromGitAsync(string repoRoot, string treeish, CancellationToken ct)
     {

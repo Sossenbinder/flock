@@ -29,6 +29,8 @@ public sealed record SnapshotResult(string Commit, string Tree, string? Parent);
 /// Turns the working tree (tracked changes plus untracked, non-ignored files) into a commit without touching the
 /// user's index, HEAD, refs or stash: <c>git add -A</c> runs against a temporary copy of the index
 /// (<c>GIT_INDEX_FILE</c>), then <c>write-tree</c> and <c>commit-tree -p HEAD</c>. The commit is unreferenced.
+/// It holds what a build here would see: files in Git LFS with their content instead of the pointer, and the files of
+/// checked-out submodules as ordinary files. The other machines have neither the LFS server nor the submodules' remotes.
 /// </summary>
 public static class Snapshot
 {
@@ -53,6 +55,8 @@ public static class Snapshot
             };
 
             await Git.RunAsync(repoRoot, ["add", "-A", "--", ":/"], ct, env);
+            await AddLfsContentAsync(repoRoot, env, ct);
+            await AddSubmodulesAsync(repoRoot, env, ct);
             var tree = await Git.RunAsync(repoRoot, ["write-tree"], ct, env);
 
             string? parent = null;
@@ -70,6 +74,62 @@ public static class Snapshot
             TryDelete(tempIndex);
             TryDelete(tempIndex + ".lock");
         }
+    }
+
+    /// <summary>Stages files with <c>filter=lfs</c> again, without the filter that would turn them into pointers.</summary>
+    private static async Task AddLfsContentAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
+    {
+        var files = await Git.RunAsync(repoRoot, ["ls-files", "-z", "--", ":(top,attr:filter=lfs)"], ct, env);
+        if (files.Length == 0)
+            return;
+        // The files by name: `git add` knows the attr pathspec only since git 2.43.
+        await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithEnvironmentVariables(env)
+            .WithArguments(["--literal-pathspecs", "-c", "filter.lfs.clean=cat", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+                "add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"])
+            .WithStandardInputPipe(PipeSource.FromString(files)).ExecuteBufferedAsync(ct);
+    }
+
+    /// <summary>
+    /// Replaces each submodule that is checked out by the files of its own snapshot (its uncommitted changes included, nested
+    /// ones too). An embedded repository that <c>.gitmodules</c> does not know stays out, as before.
+    /// </summary>
+    private static async Task AddSubmodulesAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
+    {
+        if (!File.Exists(Path.Combine(repoRoot, ".gitmodules")))
+            return;
+        var known = (await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
+                .WithArguments(["config", "-z", "--file", ".gitmodules", "--get-regexp", @"^submodule\..*\.path$"]).ExecuteBufferedAsync(ct))
+            .StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(r => r[(r.IndexOf('\n') + 1)..]).ToHashSet(StringComparer.Ordinal);
+        foreach (var entry in (await Git.RunAsync(repoRoot, ["ls-files", "-s", "-z"], ct, env)).Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var path = entry[(entry.IndexOf('\t') + 1)..];
+            var sub = Path.Combine(repoRoot, path);
+            if (!entry.StartsWith("160000 ", StringComparison.Ordinal) || !known.Contains(path) || !Path.Exists(Path.Combine(sub, ".git")))
+                continue;
+            var tree = (await CreateAsync(sub, ct)).Tree;
+            await CopyObjectsAsync(sub, repoRoot, tree, ct);
+            await Git.RunAsync(repoRoot, ["update-index", "--force-remove", "--", path], ct, env);
+            await Git.RunAsync(repoRoot, ["read-tree", $"--prefix={path}/", tree], ct, env);
+        }
+    }
+
+    /// <summary>Copies the tree and everything below it into another repository's object store, as far as it lacks them.</summary>
+    private static async Task CopyObjectsAsync(string from, string to, string tree, CancellationToken ct)
+    {
+        // Lines of `<mode> <type> <id>\t<path>`; a gitlink's commit is not here.
+        var ids = (await Git.RunAsync(from, ["ls-tree", "-r", "-t", tree], ct)).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Split('\t')[0].Split(' ')).Where(f => f[1] != "commit").Select(f => f[2])
+            .Append(tree).Distinct();
+        var known = await (Cli.Wrap("git").WithWorkingDirectory(to).WithArguments(["cat-file", "--batch-check"])
+            .WithStandardInputPipe(PipeSource.FromString(string.Join('\n', ids) + "\n"))).ExecuteBufferedAsync(ct);
+        var missing = known.StandardOutput.Split('\n').Where(l => l.EndsWith(" missing", StringComparison.Ordinal)).Select(l => l[..^" missing".Length]).ToList();
+        if (missing.Count == 0)
+            return;
+        var pack = Cli.Wrap("git").WithWorkingDirectory(from).WithArguments(["pack-objects", "-q", "--stdout"])
+            .WithStandardInputPipe(PipeSource.FromString(string.Join('\n', missing) + "\n"));
+        // A few objects loose, as git itself does (fetch.unpackLimit); many as one pack.
+        string[] receive = missing.Count < 100 ? ["unpack-objects", "-q"] : ["index-pack", "--stdin"];
+        await (pack | Cli.Wrap("git").WithWorkingDirectory(to).WithArguments(receive)).ExecuteBufferedAsync(ct);
     }
 
     private static void TryDelete(string path)

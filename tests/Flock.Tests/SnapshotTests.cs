@@ -49,6 +49,69 @@ public sealed class SnapshotTests
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Files_in_git_lfs_go_along_with_their_content_and_not_as_pointers()
+    {
+        using var repo = await NewRepoAsync();
+        // As git-lfs sets it up, with a stand-in that makes a pointer of everything.
+        await Git(repo.Path, "config", "filter.lfs.clean", "echo pointer");
+        await Git(repo.Path, "config", "filter.lfs.required", "true");
+        await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "*.png filter=lfs diff=lfs merge=lfs -text\n", Ct);
+        await File.WriteAllTextAsync(repo.Combine("a.png"), "picture", Ct);
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        Assert.Equal("pointer", await Git(repo.Path, "show", "HEAD:a.png"));
+        await File.WriteAllTextAsync(repo.Combine("new.png"), "new picture", Ct);
+
+        var snapshot = await Snapshot.CreateAsync(repo.Path, Ct);
+
+        Assert.Equal("picture", await Git(repo.Path, "show", $"{snapshot.Commit}:a.png"));
+        Assert.Equal("new picture", await Git(repo.Path, "show", $"{snapshot.Commit}:new.png"));
+        Assert.Equal("?? new.png", await Git(repo.Path, "status", "--short"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Submodules_go_along_as_files_with_their_changes_and_an_unknown_nested_repository_does_not()
+    {
+        using var shared = await NewRepoAsync();
+        await File.WriteAllTextAsync(shared.Combine("Shared.props"), "v1", Ct);
+        for (var i = 0; i < 120; i++) // enough for a pack
+            await File.WriteAllTextAsync(shared.Combine($"f{i}.txt"), $"file {i}", Ct);
+        await Git(shared.Path, "add", "-A");
+        await Git(shared.Path, "commit", "-q", "-m", "init");
+        using var middle = await NewRepoAsync();
+        await File.WriteAllTextAsync(middle.Combine("m.txt"), "m", Ct);
+        await Git(middle.Path, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", shared.Path, "inner");
+        await Git(middle.Path, "add", "-A");
+        await Git(middle.Path, "commit", "-q", "-m", "init");
+        using var repo = await NewRepoAsync();
+        await File.WriteAllTextAsync(repo.Combine("a.cs"), "a", Ct);
+        await Git(repo.Path, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", middle.Path, "ext/with space");
+        await Git(repo.Path, "-c", "protocol.file.allow=always", "submodule", "--quiet", "update", "--init", "--recursive");
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        await File.WriteAllTextAsync(repo.Combine("ext", "with space", "inner", "Shared.props"), "v2, not committed", Ct);
+        Directory.CreateDirectory(repo.Combine("other"));
+        await Git(repo.Combine("other"), "init", "-q");
+        await File.WriteAllTextAsync(repo.Combine("other", "o.txt"), "o", Ct);
+        await Git(repo.Combine("other"), "add", "-A");
+        await Git(repo.Combine("other"), "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "o");
+        var before = await Git(repo.Path, "status", "--porcelain=v2");
+
+        var snapshot = await Snapshot.CreateAsync(repo.Path, Ct);
+
+        var files = (await Git(repo.Path, "ls-tree", "-r", "--name-only", snapshot.Commit)).Split('\n');
+        Assert.Contains("ext/with space/m.txt", files);
+        Assert.Contains("ext/with space/inner/f119.txt", files);
+        Assert.DoesNotContain("other/o.txt", files);
+        Assert.Equal("v2, not committed", await Git(repo.Path, "show", $"{snapshot.Commit}:ext/with space/inner/Shared.props"));
+        Assert.Equal(before, await Git(repo.Path, "status", "--porcelain=v2"));
+        // Nothing new to copy the second time, and one changed file the third.
+        Assert.Equal(snapshot.Tree, (await Snapshot.CreateAsync(repo.Path, Ct)).Tree);
+        await File.WriteAllTextAsync(repo.Combine("ext", "with space", "m.txt"), "m2", Ct);
+        Assert.Equal("m2", await Git(repo.Path, "show", $"{(await Snapshot.CreateAsync(repo.Path, Ct)).Commit}:ext/with space/m.txt"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Snapshot_does_not_touch_the_users_index_head_refs_or_stash()
     {
         using var repo = await NewRepoAsync();

@@ -28,7 +28,36 @@ public static class Worktree
         Directory.CreateDirectory(worktree);
         var old = await LoadOrMigrateAsync(worktree, ct);
         var (leftovers, leftoverBytes) = DeleteLeftovers(Path.GetFullPath(worktree), old);
-        return Materialize(store, manifest, worktree, old) with { Leftovers = leftovers, LeftoverBytes = leftoverBytes };
+        var result = Materialize(store, manifest, worktree, old) with { Leftovers = leftovers, LeftoverBytes = leftoverBytes };
+        await EnsureRepositoryAsync(worktree, ct);
+        return result;
+    }
+
+    /// <summary>
+    /// Makes the worktree a git repository with one empty commit. Tests find the repository's root by its <c>.git</c>, and
+    /// version tools (Nerdbank.GitVersioning, GitVersion) fail the build without a commit. There is no history to offer: the
+    /// files came through the content store. Without git on this machine the worktree stays a plain directory.
+    /// </summary>
+    private static async Task EnsureRepositoryAsync(string worktree, CancellationToken ct)
+    {
+        var git = Path.Combine(worktree, ".git");
+        if (File.Exists(git) || File.Exists(Path.Combine(git, "refs", "heads", "main")))
+            return;
+        // Nothing of the user's own git configuration: no templates, hooks or signing.
+        string[][] steps =
+        [
+            ["init", "-q", "--template=", "-b", "main"],
+            ["-c", "user.name=flock", "-c", "user.email=flock@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                "commit", "-q", "--allow-empty", "-m", "flock: a run's files, without their history"],
+        ];
+        try
+        {
+            foreach (var args in steps)
+                await Cli.Wrap("git").WithWorkingDirectory(worktree).WithArguments(args)
+                    .WithEnvironmentVariables(e => e.Set("GIT_DIR", null).Set("GIT_WORK_TREE", null).Set("GIT_INDEX_FILE", null))
+                    .ExecuteBufferedAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { /* no git, or one too old for -b */ }
     }
 
     // ------------------------------------------------------------------ what tests leave behind
