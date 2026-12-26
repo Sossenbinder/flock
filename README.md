@@ -38,6 +38,9 @@ flock test
 With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository, and it is no
 faster than `dotnet test`; for that you add a second machine.
 
+A project that targets several frameworks is tested on each, as with `dotnet test`, so the machine needs those runtimes.
+`flock test -f net10.0` picks one.
+
 > **`flock: bad file descriptor: 'test'`?** That is a different program: util-linux, on nearly every Linux, has a `flock` too.
 > Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. In scripts, always use the path.
 
@@ -88,12 +91,13 @@ commit.
 
 ## What to expect
 
-Two repositories, measured with everything built, on virtual machines with 4 CPUs each:
+Three repositories on virtual machines with 4 CPUs each, everything built, and flock's timings there from an earlier run:
 
-| | `dotnet test` | `flock test` on two machines |
+| | `dotnet test` on one | `flock test` on two |
 | --- | --- | --- |
-| [Akka.NET](https://github.com/akkadotnet/akka.net), the project Akka.Streams.Tests: 2,008 tests, one at a time | 10 min 23 s | 5 min 15 s |
-| [Polly](https://github.com/App-vNext/Polly): 6,218 tests in five projects, two frameworks | 1 min 4 s | 1 min 8 s |
+| [Akka.NET](https://github.com/akkadotnet/akka.net), only Akka.Streams.Tests: 2,008 tests | 10 min 23 s | 5 min 11 s |
+| [FSharp.Control.TaskSeq](https://github.com/fsprojects/FSharp.Control.TaskSeq): 5,463 tests | 1 min 43 s | 1 min 2 s |
+| [Polly](https://github.com/App-vNext/Polly): 6,218 tests | 1 min 4 s | 1 min 8 s |
 
 - **Each machine builds for itself.** Only changed files travel, and builds are incremental, but the first run on a new
   machine restores and compiles everything. NuGet packages, Playwright browsers and Docker images are copied from a machine
@@ -106,7 +110,7 @@ Two repositories, measured with everything built, on virtual machines with 4 CPU
 - **Tests run as Release builds**, where `dotnet test` takes Debug unless told otherwise. Code under `#if DEBUG` and
   `Debug.Assert` is not in them.
 - **Tried on**, unchanged and green on one machine that has the .NET SDKs and runtimes each repository asks for: AngleSharp,
-  Castle Core, CsvHelper, FluentValidation, markdig, MediatR and Polly.
+  Castle Core, CsvHelper, FluentValidation, FSharp.Control.TaskSeq, Giraffe, markdig, MediatR and Polly.
 
 ## Documentation
 
