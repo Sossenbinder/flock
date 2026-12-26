@@ -64,7 +64,7 @@ A repository can check in `.flock.json` with its defaults (every field optional)
 | | One machine | Fleet | |
 | --- | --- | --- | --- |
 | Linux, x64 | yes | yes | tried on Ubuntu 24.04, Debian 13, Fedora 45 (SELinux and firewalld on) and Arch, also mixed in one fleet |
-| Linux, arm64 | yes | yes | tried on Ubuntu 24.04. x64 and arm64 machines in one fleet are untried |
+| Linux, arm64 | yes | yes | tried on Ubuntu 24.04, a fleet of two there in containers. x64 and arm64 machines in one fleet are untried |
 | macOS, both processors | yes | no, it says so | no warm environments. A Mac as the one that sends work to [SSH hosts](ssh-hosts.md) is untried |
 | Windows | no, it says so | no | inside WSL 2 it is a Linux |
 

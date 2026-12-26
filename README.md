@@ -5,7 +5,7 @@ that is online, builds and tests there, and brings back one result.
 
 [![CI](https://github.com/Sossenbinder/Flock/actions/workflows/ci.yml/badge.svg)](https://github.com/Sossenbinder/Flock/actions/workflows/ci.yml)
 
-![The web view of a run on two machines](docs/ui/run-live-dark.png)
+![flock test in a terminal: two machines build, share nine shards and retry a flaky test](docs/ui/run.svg)
 
 - **Your working tree, not a commit.** Uncommitted and new files go along. Your index, HEAD and stash stay as they are.
 - **Nothing to change in the repository.** No package, no attributes. xUnit, NUnit, MSTest and TUnit, on VSTest or
@@ -68,6 +68,8 @@ on the other machines, a [list of SSH hosts](docs/ssh-hosts.md) works too.
 
 `flock ui` prints a link to a web page with the run as it happens, the machines, and earlier runs: failures with their output
 and a command to rerun each, the slowest classes, the flakiest tests. [More](docs/ui.md).
+
+![The web view of a run on two machines: what runs where, and what comes next](docs/ui/run-live-dark.png)
 
 ## Is it for you?
 

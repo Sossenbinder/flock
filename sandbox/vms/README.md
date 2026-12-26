@@ -9,6 +9,7 @@ sandbox/vms/vms.sh up            # about a minute, plus 250 MB of download the f
 sandbox/vms/e2e.sh               # every step below, about seven minutes; exit 1 at the first thing that is wrong
 sandbox/vms/vms.sh ssh laptop    # look around: ~/frameworks is the repository, `flock test` runs it
 sandbox/vms/vms.sh down
+sandbox/vms/vms.sh up debian fedora arch     # three more, with other distributions, to add to the fleet by hand
 ```
 
 It needs `/dev/kvm`, `qemu-system-x86_64`, `qemu-img`, `cloud-localds` (package `cloud-image-utils`), Python 3 and about 11 GB
@@ -24,6 +25,9 @@ of free memory; no root. State goes to `sandbox/.out/vms`, or where `FLOCK_VMS` 
 | `cutoff` | the desktop's network cable is pulled while it runs a shard: the shard moves, the run passes, the desktop joins the same run again once the cable is back |
 | `power` | the desktop loses its power during a run: the run passes, and the desktop is back after it starts again |
 | `update` | after `install.sh` with a changed source, `flock test` brings both agents to the new build first |
+
+`sandbox/vms/demo.sh` takes the pictures of the README and of docs/ui.md from a real run on these machines, and the recording of
+the terminal (`cast.py`). It needs the steps `install server desktop` done, and Node with playwright.
 
 Single steps: `sandbox/vms/e2e.sh cutoff power`. The logs of each step are in `results/` in the state directory.
 CI runs all of it on every push (`machines` in `.github/workflows/ci.yml`).
