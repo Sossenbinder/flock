@@ -51,6 +51,23 @@ public sealed class MissingRuntimeTests
         Assert.DoesNotContain("sudo", MissingRuntime.Parse("Microsoft.NETCore.App 10.0.1 [/x]\nroot /home/a b/.dotnet\nwritable\n")!.Lacks("net8.0")!);
     }
 
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_runtime_goes_where_dotnet_has_its_own_and_not_next_to_a_shim()
+    {
+        using var home = new TempDir();
+        using var tools = new TempDir();
+        var dotnet = tools.Combine("dotnet");
+        async Task<string?> LacksAsync(string where)
+        {
+            await File.WriteAllTextAsync(dotnet, $"#!/bin/bash\necho 'Microsoft.NETCore.App 10.0.1 [{where}]'\n", Ct);
+            File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return (await MissingRuntime.InstalledAsync(new Remote(new HostConfig("local", null, 1, dotnet), home.Path), Ct))?.Lacks("net8.0");
+        }
+        Assert.EndsWith($" | bash -s -- --runtime dotnet --channel 8.0 --install-dir {home.Path}", await LacksAsync($"{home.Path}/shared/Microsoft.NETCore.App"));
+        Assert.EndsWith(" | sudo bash -s -- --runtime dotnet --channel 8.0 --install-dir '/no such/dotnet'", await LacksAsync("/no such/dotnet/shared/Microsoft.NETCore.App"));
+        Assert.EndsWith(tools.Path, (await LacksAsync("?"))!.Replace(" /private/var/", " /var/")); // macOS: a link
+    }
+
     [Fact]
     public void One_msbuild_project_restores_and_builds_all_test_projects_each_for_its_frameworks()
     {

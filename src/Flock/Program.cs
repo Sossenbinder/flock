@@ -223,7 +223,8 @@ planCommand.SetAction((parse, ct) => PlanCommand.RunAsync(parse.GetValue(planOut
 var shellArg = new Argument<string>("shell") { Description = "bash, zsh or fish" };
 shellArg.AcceptOnlyFromAmong("bash", "zsh", "fish");
 var completion = new Command("completion", "Print the line that completes flock's commands and options in your shell") { shellArg };
-completion.SetAction(parse => Console.Out.WriteLine(CommandLineText.Completion(parse.GetValue(shellArg)!, Environment.ProcessPath ?? "flock")));
+completion.SetAction(parse => Console.Out.WriteLine(CommandLineText.Completion(parse.GetValue(shellArg)!, 
+    Environment.ProcessPath is { } self && Path.GetFileNameWithoutExtension(self) != "dotnet" ? self : "flock")));
 
 var root = new RootCommand("Run a .NET repository's tests on all your machines. Documentation: https://github.com/Sossenbinder/Flock")
 {

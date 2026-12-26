@@ -20,7 +20,7 @@ public static class ModeSelection
             return new(o.Mode);
         var hostsFile = o.HostsConfigPath ?? Hosts.DefaultPath;
         var configured = File.Exists(o.FleetFile ?? FleetConfig.DefaultPath) ? "fleet" : File.Exists(hostsFile) ? "ssh" : TimingStore.Local;
-        if (configured != TimingStore.Local && timings?.QuickerHere(configured) is var (here, there))
+        if (configured != TimingStore.Local && timings?.QuickerHere(configured, Configured(configured, hostsFile, o.FleetFile)) is var (here, there))
         {
             log($"mode: this machine only: this suite takes {here:0} s here and {there:0} s on the {(configured == "ssh" ? "SSH hosts" : "fleet")} (--{configured} runs it there)");
             return new(RunMode.Local);
@@ -97,6 +97,24 @@ public static class ModeSelection
         }
         catch (HostsConfigException) { /* flock test says what is wrong with it */ }
         return Hosts.ImplicitLocal().Slots;
+    }
+
+    /// <summary>The machines set up for a mode, with their slots, as one text to compare: a run on other ones says little about these.</summary>
+    public static string Configured(string mode, string? hostsFile, string? fleetFile)
+    {
+        try
+        {
+            return mode switch
+            {
+                "fleet" => Text(MachineRegistry.Load(fleetFile ?? FleetConfig.DefaultPath).Select(m => (m.Name, m.Slots ?? 1))),
+                "ssh" => Text(Hosts.Load(hostsFile ?? Hosts.DefaultPath).Select(h => (h.Name, h.Slots))),
+                _ => "",
+            };
+        }
+        catch (Exception ex) when (ex is FleetConfigException or HostsConfigException) { return ""; }
+
+        static string Text(IEnumerable<(string Name, int Slots)> machines) =>
+            string.Join(' ', machines.OrderBy(m => m.Name, StringComparer.Ordinal).Select(m => $"{m.Name}:{m.Slots}"));
     }
 
     /// <summary>How many shards the fleet runs at once, as far as this machine knows: for the size of the shards.</summary>

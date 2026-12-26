@@ -141,5 +141,5 @@ case "${1:-}" in
   start) start "$2"; wait_for "$2" ;;
   cable) monitor "$2" "set_link lancard $3" ;;
   down) for vm in "${!number[@]}"; do stop "$vm"; rm -rf "${state:?}/$vm"; done ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
 esac

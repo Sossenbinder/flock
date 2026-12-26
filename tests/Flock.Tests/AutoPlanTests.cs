@@ -236,6 +236,11 @@ public sealed class AutoPlanTests
         Assert.Equal(both, (await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct)).Keys.Order(StringComparer.Ordinal));
         Assert.Single(logged);
 
+        // What says which runtime a project may use counts as one.
+        File.WriteAllText(repo.Combine("A.Tests", "runtimeconfig.template.json"), """{ "rollForward": "Major" }""");
+        snap = await Snapshot.CreateAsync(repo.Path, Ct);
+        Assert.Equal(["A.Tests/A.Tests.csproj"], (await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct)).RollForward);
+
         // Not valid for MSBuild: the file is read, and that answer is not kept (a restore can change it).
         File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), """<Project><ItemGroup><PackageReference Include="NUnit" Version="4" /></ItemGroup>""");
         snap = await Snapshot.CreateAsync(repo.Path, Ct);
@@ -306,6 +311,22 @@ public sealed class AutoPlanTests
         using var dir = new TempDir();
         store.Save(dir.Path);
         Assert.Equal((73, 107), TimingStore.Load(dir.Path).QuickerHere("fleet"));
+
+        // Runs of another size of the suite (a branch, say) or on other machines than those set up now do not count.
+        TimingStore Known(int here, int there, string machines)
+        {
+            var s = new TimingStore();
+            foreach (var _ in new[] { 1, 2 })
+                s.RecordRun("fleet", 100, 14, ["a"], there, machines);
+            s.RecordRun(TimingStore.Local, 60, 8, ["local"], here);
+            return s;
+        }
+        Assert.Equal((60, 100), Known(1000, 1050, "a:1").QuickerHere("fleet", "a:1"));
+        Assert.Null(Known(3000, 1000, "a:1").QuickerHere("fleet", "a:1"));
+        Assert.Null(Known(1000, 1000, "a:1").QuickerHere("fleet", "a:1 b:2"));
+        var grown = Known(1000, 1000, "a:1");
+        grown.RecordRun("fleet", 40, 30, ["a", "b"], 1000, "a:1 b:2");
+        Assert.Null(grown.QuickerHere("fleet", "a:1 b:2")); // its first run there has builds in it
 
         var log = new List<string>();
         await File.WriteAllTextAsync(dir.Combine("fleet.json"), "{}", Ct);

@@ -152,12 +152,13 @@ public static partial class Snapshot
                 .Where(l => l.Item1[0] is "100644" or "100755").Select(l => (l.Item1[0], l.Item1[1], l.Item2)).ToList();
     }
 
-    /// <summary>The content ids of the LFS files earlier snapshots read, by path, for as long as size and modification time stay the same.</summary>
+    /// <summary>The content ids of the LFS files earlier snapshots read, by path, for as long as size, modification time and inode stay the same.</summary>
     private sealed class LfsCache(string file, Dictionary<string, LfsCache.Entry> entries)
     {
         public const string FileName = "lfs.json";
 
-        public sealed record Stamp(long Size, long Written);
+        /// <param name="File">Inode and change time where there are such: a tool can set the modification time back, not these.</param>
+        public sealed record Stamp(long Size, long Written, string File);
         public sealed record Entry(Stamp Stamp, string Id);
 
         private bool _changed;
@@ -172,8 +173,25 @@ public static partial class Snapshot
         public static Stamp? StampOf(string path)
         {
             var f = new FileInfo(path);
-            return f.Exists && f.LinkTarget is null && DateTime.UtcNow - f.LastWriteTimeUtc > TimeSpan.FromSeconds(3) ? new Stamp(f.Length, f.LastWriteTimeUtc.Ticks) : null;
+            return f.Exists && f.LinkTarget is null && DateTime.UtcNow - f.LastWriteTimeUtc > TimeSpan.FromSeconds(3) ? new Stamp(f.Length, f.LastWriteTimeUtc.Ticks, Identity(path) ?? $"{f.CreationTimeUtc.Ticks}") : null;
         }
+
+        /// <summary>Inode and change time from Linux's <c>statx</c>, whose layout is the same on every processor; null elsewhere.</summary>
+        private static string? Identity(string path)
+        {
+            const int currentDirectory = -100, noFollow = 0x100, changeTimeAndInode = 0x180;
+            var s = new byte[256];
+            try
+            {
+                return OperatingSystem.IsLinux() && Statx(currentDirectory, path, noFollow, changeTimeAndInode, s) == 0
+                    ? $"{BitConverter.ToUInt64(s, 32)}:{BitConverter.ToInt64(s, 96)}.{BitConverter.ToUInt32(s, 104)}"
+                    : null;
+            }
+            catch (EntryPointNotFoundException) { return null; }
+        }
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx")]
+        private static extern int Statx(int directory, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, byte[] result);
 
         public string? IdOf(string path) =>
             entries.TryGetValue(path, out var e) && StampOf(path) == e.Stamp ? e.Id : null;

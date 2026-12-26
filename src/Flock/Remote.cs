@@ -200,10 +200,10 @@ public sealed class Remote
 
         ct.ThrowIfCancellationRequested();
         if (hostLost)
-            return new JobResult(SshErrorExit, $"lost the connection to {Name} (ssh exit 255) before the job reported\n{result!.StdErr.Trim()}".Trim(), HostLost: true);
+            return new JobResult(SshErrorExit, $"lost the connection to {Name} (ssh exit 255) before the job reported\n{PrivateFeed.Redact(result!.StdErr.Trim())}".Trim(), HostLost: true);
         if (reported is null)
             return new JobResult(result!.ExitCode is 0 ? -1 : result.ExitCode,
-                $"job supervisor on {Name} exited with {result.ExitCode} without reporting the job's exit code; the job was killed\n{result.StdErr.Trim()}".Trim());
+                $"job supervisor on {Name} exited with {result.ExitCode} without reporting the job's exit code; the job was killed\n{PrivateFeed.Redact(result.StdErr.Trim())}".Trim());
         return new JobResult(reported.Value, PrivateFeed.Redact(result!.StdErr.Trim()));
     }
 

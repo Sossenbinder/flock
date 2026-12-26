@@ -52,9 +52,11 @@ public static partial class MissingRuntime
     }
 
     private const string WhereDotnetIs = """
+        # Asked of dotnet itself first: on the PATH may be a wrapper or a version manager's shim, with the runtimes elsewhere.
+        root="$(dotnet --list-runtimes 2> /dev/null < /dev/null | sed -n 's|^Microsoft\.NETCore\.App [^ ]* \[\(/.*\)/shared/Microsoft\.NETCore\.App\]$|\1|p' | tail -n 1)"
         dotnet="$(command -v dotnet)"
         while [ -L "$dotnet" ]; do link="$(readlink "$dotnet")"; case "$link" in /*) dotnet="$link" ;; *) dotnet="$(dirname "$dotnet")/$link" ;; esac; done
-        root="$(cd "$(dirname "$dotnet")" && pwd -P)"
+        [ -n "$root" ] || root="$(cd "$(dirname "$dotnet")" && pwd -P)"
         echo "root $root"; [ ! -w "$root" ] || echo writable
         """;
 

@@ -200,27 +200,34 @@ public sealed class TimingStore
     /// <param name="Mode"><c>fleet</c>, <c>ssh</c> or <c>local</c>.</param>
     /// <param name="PrepareSeconds">Until the first shard started: transfer and build.</param>
     /// <param name="Warm">Every machine had built this repository before.</param>
-    public sealed record SuiteRun(string Mode, double Seconds, double PrepareSeconds, IReadOnlyList<string> Machines, bool Warm);
+    /// <param name="Tests">How many it ran: runs of a suite that has grown or shrunk since say nothing about it now.</param>
+    /// <param name="Configured">The machines set up at the time (<see cref="ModeSelection.Configured"/>), whether or not they took part.</param>
+    public sealed record SuiteRun(string Mode, double Seconds, double PrepareSeconds, IReadOnlyList<string> Machines, bool Warm, int Tests = 0, string Configured = "")
+    {
+        public bool SameSuite(SuiteRun other) => Math.Abs(Tests - other.Tests) <= 0.1 * Math.Max(Tests, other.Tests);
+    }
 
     private const int KeptRuns = 5;
 
     /// <summary>Preparing a machine that has built the repository before, when no such run is known yet.</summary>
     private const double UsualPrepareSeconds = 10;
 
-    public void RecordRun(string mode, double seconds, double prepareSeconds, IReadOnlyList<string> machines)
+    public void RecordRun(string mode, double seconds, double prepareSeconds, IReadOnlyList<string> machines, int tests = 0, string configured = "")
     {
         var known = Runs.Where(r => r.Mode == mode).SelectMany(r => r.Machines).ToHashSet(StringComparer.Ordinal);
-        Runs.Insert(0, new SuiteRun(mode, Math.Round(seconds, 1), Math.Round(prepareSeconds, 1), machines, machines.All(known.Contains)));
+        Runs.Insert(0, new SuiteRun(mode, Math.Round(seconds, 1), Math.Round(prepareSeconds, 1), machines, machines.All(known.Contains), tests, configured));
         Runs = Runs.GroupBy(r => r.Mode).SelectMany(g => g.Take(KeptRuns)).ToList();
     }
 
     /// <summary>
     /// What the suite takes in a mode, by the last three runs (the middle one); null when they do not say. The first run on this
     /// machine alone counts without its build; the first one on several does not count, for their builds overlap with the tests.
+    /// Only runs like the newest one count: about as many tests, on the same set of machines.
     /// </summary>
     public double? SecondsIn(string mode)
     {
         var runs = Runs.Where(r => r.Mode == mode).Take(3).ToList();
+        runs = runs.Where(r => r.SameSuite(runs[0]) && r.Configured == runs[0].Configured).ToList();
         var warm = runs.Where(r => r.Warm).Select(r => r.Seconds).Order().ToList();
         if (warm.Count > 0)
             return warm[(warm.Count - 1) / 2];
@@ -229,8 +236,13 @@ public sealed class TimingStore
 
     public const string Local = "local";
 
-    /// <summary>Both are known, and this machine alone is as quick as the others together (or within a twentieth).</summary>
-    public (double Here, double There)? QuickerHere(string mode) =>
+    /// <summary>
+    /// Both are known, and this machine alone is as quick as the others together (or within a twentieth). Null, too, when the
+    /// newest runs do not compare: the suite is another size by now, or other machines are set up than there were then.
+    /// </summary>
+    public (double Here, double There)? QuickerHere(string mode, string configured = "") =>
+        Runs.FirstOrDefault(r => r.Mode == Local) is { } local && Runs.FirstOrDefault(r => r.Mode == mode) is { } others &&
+        local.SameSuite(others) && others.Configured == configured &&
         SecondsIn(Local) is { } here && SecondsIn(mode) is { } there && here <= 1.05 * there ? (here, there) : null;
 
     /// <summary>What this machine alone would take, from the shard samples of a plan's projects; null when one has none.</summary>
@@ -702,6 +714,9 @@ public static partial class TestProjectFinder
         public IReadOnlySet<string> RollForward => rollForward;
     }
 
+    /// <summary>Next to a project, what it says goes into the built runtimeconfig.json, <c>rollForward</c> among it.</summary>
+    private const string RuntimeConfigTemplate = "runtimeconfig.template.json";
+
     [GeneratedRegex("""Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|Sdk\s*=\s*"MSTest\.Sdk|Include\s*=\s*"(xunit|xunit\.v3(\.mtp-v\d+)?|NUnit|MSTest|MSTest\.TestFramework|TUnit)"\s""", RegexOptions.IgnoreCase)]
     private static partial Regex TestMarker();
 
@@ -719,7 +734,8 @@ public static partial class TestProjectFinder
             .Where(p => p.Length == 2 && (IsProjectFile(p[1]) ||
                                           p[1].EndsWith(".props", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith(".targets", StringComparison.OrdinalIgnoreCase) ||
-                                          p[1].EndsWith("global.json", StringComparison.Ordinal)))
+                                          p[1].EndsWith("global.json", StringComparison.Ordinal) ||
+                                          p[1].EndsWith(RuntimeConfigTemplate, StringComparison.Ordinal)))
             .ToList();
         var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward").Concat(named ?? [])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
@@ -780,8 +796,7 @@ public static partial class TestProjectFinder
     {
         var full = Path.Combine(repoRoot, project);
         List<string> frameworks = [];
-        // Next to the project, its settings go into the built runtimeconfig.json.
-        var roll = File.Exists(Path.Combine(Path.GetDirectoryName(full)!, "runtimeconfig.template.json"));
+        var roll = File.Exists(Path.Combine(Path.GetDirectoryName(full)!, RuntimeConfigTemplate));
         var error = "";
         try
         {

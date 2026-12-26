@@ -66,7 +66,7 @@ public static class CommandLineText
             "zsh" => $$"""
                 _flock() { local -a found=("${(@f)$({{path}} "[suggest:$CURSOR]" "$BUFFER" 2>/dev/null)}"); compadd -a found }; compdef _flock flock  # flock completion zsh >> ~/.zshrc, after compinit
                 """,
-            _ => $"complete -e -c flock; complete -c flock -f -a '({path.Replace("'", "\\'")} \"[suggest:\"(commandline -C)\"]\" (commandline -p) 2>/dev/null)'  # flock completion fish > ~/.config/fish/completions/flock.fish",
+            _ => $"complete -e -c flock; complete -c flock -f -a '({path.Replace("\\", "\\\\").Replace("'", "\\'")} \"[suggest:\"(commandline -C)\"]\" (commandline -p) 2>/dev/null)'  # flock completion fish > ~/.config/fish/completions/flock.fish",
         };
     }
 }

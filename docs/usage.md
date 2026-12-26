@@ -91,7 +91,8 @@ with this command, and the others do its work.
   it does not belong in that fleet.
 - A login written into the repository's own `nuget.config` goes along with the code to every machine, even when it is not
   committed. Only `.gitignore` keeps a file back.
-- A login in a feed's URL (`https://<user>:<token>@...`) is blanked in what flock shows and records.
+- A login in a feed's URL (`https://<user>:<token>@...`) is blanked in the messages, results and web pages of a
+  run. The raw output of a build stays on the machine that built, in its `~/.flock/runs`, as NuGet wrote it.
 
 ## Commands
 

@@ -913,7 +913,8 @@ public static class TestCommand
                 if (wholeSuite && summary.Success && firstShard is { } prepared)
                 {
                     var name = mode switch { RunMode.Fleet => "fleet", RunMode.Ssh => "ssh", _ => TimingStore.Local };
-                    store.RecordRun(name, summary.DurationSeconds, prepared.TotalSeconds, [.. schedule.Attempts.Select(a => a.Host).Distinct(StringComparer.Ordinal)]);
+                    store.RecordRun(name, summary.DurationSeconds, prepared.TotalSeconds, [.. schedule.Attempts.Select(a => a.Host).Distinct(StringComparer.Ordinal)],
+                        summary.Shards.Sum(s => s.Passed + s.Failed + s.Skipped), ModeSelection.Configured(name, o.HostsConfigPath, o.FleetFile));
                     if (o.Mode == RunMode.Auto && store.SecondsIn(TimingStore.Local) is null && store.SecondsIn(name) is { } there &&
                         store.EstimateHere(plan.Shards, Hosts.ImplicitLocal().Slots) is { } here && here <= 1.05 * there)
                         hint = $"hint: this machine alone may be as quick, about {here:0} s. flock test --local tries it; once it has, flock test picks the quicker one by itself";

@@ -46,4 +46,8 @@ public class CommandLineTextTests
         Assert.Contains("a b/flock", line);
         Assert.DoesNotContain('\n', line);
     }
+
+    [Fact]
+    public void Completion_in_fish_survives_a_quote_in_the_path() =>
+        Assert.Contains("""-a '(\'/it\'\\\'\'s/flock\' "[suggest:""", CommandLineText.Completion("fish", "/it's/flock"));
 }

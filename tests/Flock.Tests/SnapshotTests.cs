@@ -89,11 +89,25 @@ public sealed class SnapshotTests
         var first = await Snapshot.CreateAsync(repo.Path, Ct);
         Assert.Equal("one", await Git(repo.Path, "show", $"{first.Commit}:d ü/b.png"));
 
-        // Same size, same time: nobody looks into the file.
-        var time = File.GetLastWriteTimeUtc(repo.Combine("a.png"));
-        await File.WriteAllTextAsync(repo.Combine("a.png"), "two", Ct);
-        File.SetLastWriteTimeUtc(repo.Combine("a.png"), time);
-        Assert.Equal(first.Tree, (await Snapshot.CreateAsync(repo.Path, Ct)).Tree);
+        // Nothing changed: what is known goes, and nobody looks into the file.
+        var known = Assert.Single(Directory.GetFiles(repo.Path, "lfs.json", SearchOption.AllDirectories));
+        var one = await Git(repo.Path, "hash-object", "--no-filters", "a.png");
+        await File.WriteAllTextAsync(repo.Combine("other"), "other", Ct);
+        var other = await Git(repo.Path, "hash-object", "-w", "other");
+        File.Delete(repo.Combine("other"));
+        var kept = await File.ReadAllTextAsync(known, Ct);
+        await File.WriteAllTextAsync(known, kept.Replace(one, other), Ct);
+        Assert.Equal("other", await Git(repo.Path, "show", $"{(await Snapshot.CreateAsync(repo.Path, Ct)).Commit}:a.png"));
+        await File.WriteAllTextAsync(known, kept, Ct);
+
+        // Changed, and then its size and time set back, as some tools do.
+        if (OperatingSystem.IsLinux())
+        {
+            var time = File.GetLastWriteTimeUtc(repo.Combine("a.png"));
+            await File.WriteAllTextAsync(repo.Combine("a.png"), "own", Ct);
+            File.SetLastWriteTimeUtc(repo.Combine("a.png"), time);
+            Assert.Equal("own", await Git(repo.Path, "show", $"{(await Snapshot.CreateAsync(repo.Path, Ct)).Commit}:a.png"));
+        }
 
         // Just changed: read now, and again next time, for its time may not move with the next change.
         await File.WriteAllTextAsync(repo.Combine("a.png"), "two", Ct);
