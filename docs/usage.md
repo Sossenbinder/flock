@@ -78,7 +78,7 @@ only read packages. A machine without a login that the feed accepts says so, wit
   it does not belong in that fleet.
 - A login written into the repository's own `nuget.config` goes along with the code to every machine, even when it is not
   committed. Only `.gitignore` keeps a file back.
-- A login in a feed's URL (`https://me:token@...`) is blanked in what flock shows and records.
+- A login in a feed's URL (`https://<user>:<token>@...`) is blanked in what flock shows and records.
 
 ## Commands
 

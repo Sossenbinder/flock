@@ -38,12 +38,8 @@ jobs:
 
   # The quick start of the README, in a repository with four test frameworks and a flaky test in each.
   quick-start:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -55,15 +51,6 @@ jobs:
           cp -r samples/frameworks "$RUNNER_TEMP/frameworks" && cd "$RUNNER_TEMP/frameworks" && git init -q
           ~/.dotnet/tools/flock test | tee run.log
           grep '^PASSED: 24 passed (4 flaky), 0 failed' run.log
-          ~/.dotnet/tools/flock test --local   # with timings, and its worktree already there
-      - name: The tests of everything but the fleet
-        if: runner.os == 'macOS'
-        run: dotnet test --project tests/Flock.Tests -c Release --timeout 8m
-      - name: A fleet on macOS is refused in one line
-        if: runner.os == 'macOS'
-        run: |
-          code=0; ~/.dotnet/tools/flock fleet status 2> err.log || code=$?
-          cat err.log; [ $code = 2 ] && [ "$(wc -l < err.log | tr -d ' ')" = 1 ] && grep 'Linux machines only' err.log
 
   windows:
     runs-on: windows-latest

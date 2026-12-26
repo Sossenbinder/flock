@@ -2,6 +2,8 @@ namespace Flock.Tests;
 
 public class PrivateFeedTests
 {
+    private const string Login = "me:t0ken";
+
     private static string Output(string url, string second) =>
         $"a.csproj : error NU1301: Unable to load the service index for source {url}.\na.csproj : error NU1301:   {second}\n";
 
@@ -25,8 +27,8 @@ public class PrivateFeedTests
     [Fact]
     public void A_login_in_a_url_is_never_repeated()
     {
-        Assert.DoesNotContain("t0ken", PrivateFeed.Describe(Output("https://me:t0ken@f/index.json", "401 (Unauthorized)")));
-        Assert.Equal("source https://***@f/x and git@host:repo, a@b.c", PrivateFeed.Redact("source https://me:t0ken@f/x and git@host:repo, a@b.c"));
+        Assert.DoesNotContain("t0ken", PrivateFeed.Describe(Output($"https://{Login}@f/index.json", "401 (Unauthorized)")));
+        Assert.Equal("source https://***@f/x and git@host:repo, a@b.c", PrivateFeed.Redact($"source https://{Login}@f/x and git@host:repo, a@b.c"));
         Assert.Equal("ssh://dev@h see http://h:80/a@b", PrivateFeed.Redact("ssh://dev@h see http://h:80/a@b"));
     }
 }

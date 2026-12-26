@@ -18,7 +18,7 @@ public static partial class PrivateFeed
                $"    cd ~ && dotnet nuget add source {url} --name <its name in nuget.config> --username <user> --password <token> --store-password-in-clear-text";
     }
 
-    /// <summary><paramref name="text"/> without the logins of URLs like <c>https://user:token@host/</c>.</summary>
+    /// <summary><paramref name="text"/> without the logins of URLs like <c>https://&lt;user&gt;:&lt;token&gt;@host/</c>.</summary>
     public static string Redact(string text) => Login().Replace(text, "$1***@");
 
     [GeneratedRegex(@"\b40[13] \((?:Unauthorized|Forbidden)\)")]
