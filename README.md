@@ -107,8 +107,9 @@ flock's timings there from earlier runs. The middle of two to six runs:
 
 **Half of Akka's gain needs no second machine.** Its settings make xUnit run one test at a time, and those tests mostly wait.
 flock runs two pieces of the project at once on each of these machines, in processes of their own: that halves the time, and
-the second machine nearly halves it again. Suites that already use the whole machine, like the other two, gain nothing from
-flock on one.
+the second machine nearly halves it again. The other two gain nothing from flock on
+one: `dotnet test` already runs Polly's projects side by side, and NUnit takes longer for Math.NET's test project in pieces than
+in one.
 
 A suite of many minutes gains; one of about a minute does not, or gets slower. All virtual machines shared one laptop, and when
 that was busy with other work, Polly was slower on two as well. Once a suite has run both ways, with `--local` and on the
