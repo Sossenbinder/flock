@@ -427,14 +427,14 @@ export function renderRunPage() {
   renderRail();
   const m = S.model;
   if (!m) {
-    setHtml($("run-head"), `<div class="placeholder">No runs yet. Start one with <span class="mono">flock test</span> in a repository${S.config.actions ? `, or with <b>Start run</b> above` : ""}.</div>`);
+    setHtml($("run-head"), `<div class="placeholder"><p>No runs yet. Start one in a repository${S.config.actions ? `, here or with <b>Start run</b> above` : ""}, and this page follows it.</p>${copyBox("flock test")}</div>`);
     for (const id of ["run-failures", "run-timeline", "run-network", "run-flaky"]) setHtml($(id), "");
     document.title = "flock";
     return;
   }
   if (!m.info) {
     setHtml($("run-head"), m.missing
-      ? `<div class="placeholder">No run <span class="mono">${esc(m.id)}</span> in this machine's state directory.</div>`
+      ? `<div class="placeholder">This machine has no run <span class="mono">${esc(m.id)}</span>. A run is kept on the machine that started it.</div>`
       : `<div class="placeholder">Loading run <span class="mono">${esc(m.id)}</span>…</div>`);
     for (const id of ["run-failures", "run-timeline", "run-network", "run-flaky"]) setHtml($(id), "");
     return;
@@ -477,8 +477,8 @@ function renderHead(m, st, live, elapsed, t, fc) {
   const canStop = live && S.config.actions && S.runs.active.some((r) => r.runId === m.id);
   const etaValue = !live ? fmtClock(elapsed)
     : fc ? `${fc.guessed || fc.scale !== 1 ? "~" : ""}${fmtDur(fc.left)}` : "–";
-  const etaHint = !live ? `wall time${m.finished ? "" : " (until the last event)"}`
-    : fc ? `done about ${fmtHm(fc.end)}${fc.scale !== 1 ? ` · estimates ×${fc.scale.toFixed(2)}` : ""}` : "no estimates for this plan";
+  const etaHint = !live ? m.finished ? "&nbsp;" : "until its last sign of life"
+    : fc ? `<span title="${fc.scale !== 1 ? `the shards take ${fc.scale.toFixed(2)} times their estimates so far` : "by the estimates of earlier runs"}">done about ${esc(fmtHm(fc.end))}</span>` : "no estimates for this plan";
   return `<section class="card run-head">
       <div class="run-title">
         <h1>${esc(m.info.repoName)}</h1>
@@ -503,9 +503,9 @@ function renderHead(m, st, live, elapsed, t, fc) {
           <div class="progress" role="img" aria-label="${done} of ${total} shards done">
             <i class="p" style="width:${w(t.shardsPassed)}%"></i><i class="k" style="width:${w(t.shardsFlaky)}%"></i><i class="f" style="width:${w(t.shardsFailed)}%"></i><i class="r" style="width:${w(t.shardsRunning)}%"></i></div>
         </div>
-        <div class="stat"><div class="label">${live ? "Time left" : "Wall time"}</div><div class="value">${esc(etaValue)}</div><div class="hint">${esc(etaHint)}</div></div>
+        <div class="stat"><div class="label">${live ? "Time left" : "Wall time"}</div><div class="value">${esc(etaValue)}</div><div class="hint">${etaHint}</div></div>
         <div class="stat"><div class="label">${live ? "Elapsed" : "Retries"}</div><div class="value">${live ? esc(fmtClock(elapsed)) : t.retries}</div><div class="hint">${live ? (t.retries ? plural(t.retries, "retry") : "&nbsp;") : t.retries ? "attempts run again" : "none needed"}</div></div>
-        <div class="stat"><div class="label">Passed</div><div class="value pass">${t.passed}</div><div class="hint">${t.flaky ? `<span class="flag">${t.flaky} flaky</span>` : "&nbsp;"}${t.skipped ? ` · ${t.skipped} skipped` : ""}</div></div>
+        <div class="stat"><div class="label">Passed</div><div class="value pass">${t.passed}</div><div class="hint">${[t.flaky && `<span class="flag">${t.flaky} flaky</span>`, t.skipped && `${t.skipped} skipped`].filter(Boolean).join(" · ") || "&nbsp;"}</div></div>
         <div class="stat"><div class="label">Failed</div><div class="value ${t.failed || t.shardsFailed ? "fail" : ""}">${t.failed}</div><div class="hint">${t.shardsFailed ? plural(t.shardsFailed, "shard") + " failed" : "&nbsp;"}</div></div>
       </div>
     </section>`;
@@ -603,11 +603,14 @@ function renderQueue(m, fc) {
   const queued = [...m.queue.values()];
   if (!queued.length) return "";
   const when = new Map((fc?.planned || []).map((p) => [key(p.shard, p.attempt), p]));
+  // Retries first; of a long queue the rest is a number, for the timeline already shows where each goes.
+  queued.sort((p, q) => (q.attempt > 1) - (p.attempt > 1));
+  const shown = queued.slice(0, queued.length > 16 ? 12 : 16);
   return `<div class="section-title">Queued <span class="count">${queued.length}</span></div>
-    <div class="queue">${queued.map((q) => {
+    <div class="queue">${shown.map((q) => {
       const p = when.get(key(q.shard, q.attempt));
       return `<span class="chip ${q.attempt > 1 ? "retry" : ""}" title="${esc(`${q.shard}${p ? `\nforecast: ${p.host}, about ${fmtHm(p.start)}` : ""}`)}">${esc(q.shard)}${q.attempt > 1 ? ` · attempt ${q.attempt}${q.retriedTests ? ` · ${plural(q.retriedTests.length, "test")}` : ""}` : ""}</span>`;
-    }).join("")}</div>`;
+    }).join("")}${queued.length > shown.length ? `<span class="chip">and ${queued.length - shown.length} more</span>` : ""}</div>`;
 }
 
 function lastActivity(m) {
@@ -692,7 +695,7 @@ function renderTimeline(m, span, now, live, fc) {
   const lanes = [...m.hosts.values()].map((h) => {
     const spark = h.samples.length > 1
       ? `<div class="spark-row" title="CPU over the run">${sparkline(h.samples.map((s) => s.cpu), { w: 120, h: 18 })}</div>` : "";
-    const head = `<div class="lane-head"><div class="name"><span class="dot ${h.status === "joined" ? "passed" : h.status === "pending" ? "" : "failed"}"></span>${esc(h.name)}${envBadge(m, h)}</div>
+    const head = `<div class="lane-head"><div class="name"><span class="dot ${h.status === "joined" ? "passed" : h.status === "pending" ? "" : "failed"}"></span><span class="n">${esc(h.name)}</span>${envBadge(m, h)}</div>
       <div class="detail" title="${esc(h.reason || "")}">${esc(hostDetail(h))}</div>${spark}</div>`;
     if (h.status === "skipped" || (h.status === "pending" && !h.builds.length)) {
       return `<div class="lane off">${head}<div class="lane-body">${gridHtml}<div class="lane-note">${esc(h.status === "skipped" ? `not used: ${(h.reason || "").split("\n")[0]}` : "waiting…")}</div></div></div>`;
@@ -808,13 +811,18 @@ export async function openShard(shard, attempt) {
   $("drawer-body").innerHTML = html;
 }
 
+let opener = null;
+
 export function openDrawer() {
+  if ($("drawer").hidden) opener = document.activeElement;
   $("drawer").hidden = false;
   $("scrim").hidden = false;
   $("drawer-close").focus();
 }
 
 export function closeDrawer() {
+  if (!$("drawer").hidden && opener?.isConnected) opener.focus();
+  opener = null;
   $("drawer").hidden = true;
   $("scrim").hidden = !document.body.classList.contains("show-runs");
 }

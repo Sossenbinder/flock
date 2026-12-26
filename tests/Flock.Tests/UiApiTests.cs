@@ -444,6 +444,9 @@ public sealed class UiApiTests : IAsyncLifetime
 
         var snapshot = await source.ReadAsync(Ct);
         Assert.NotNull(snapshot.Problem);
+        Assert.False(snapshot.None);
+        await using (var nowhere = new OrleansFleetSource(_repo.Combine("no-fleet.json")))
+            Assert.True((await nowhere.ReadAsync(Ct)).None); // no fleet at all is not a problem: the page says how to make one
         var server = Assert.Single(snapshot.Machines);
         Assert.True(server.Registered);
         Assert.Equal("02:00:00:00:00:05", snapshot.Wake!["server"].Mac);

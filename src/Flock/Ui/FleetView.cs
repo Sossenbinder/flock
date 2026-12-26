@@ -39,7 +39,7 @@ public sealed record FleetRunRow(string RunId, string RepoName, DateTimeOffset S
 /// <param name="Wake">Machines with a MAC address in machines.json, by name.</param>
 /// <param name="WakeOnRun">fleet.json <c>wakeOnRun</c>: flock test wakes offline registered machines.</param>
 public sealed record FleetSnapshot(string? Cluster, string? Store, string? Problem, IReadOnlyList<FleetMachineRow> Machines, IReadOnlyList<FleetRunRow> Runs,
-    IReadOnlyDictionary<string, WakeInfo>? Wake = null, bool WakeOnRun = false)
+    IReadOnlyDictionary<string, WakeInfo>? Wake = null, bool WakeOnRun = false, bool None = false)
 {
     public static FleetSnapshot Unavailable(string problem, string? cluster = null, string? store = null) => new(cluster, store, problem, [], []);
 }
@@ -77,7 +77,7 @@ public sealed class OrleansFleetSource(string? fleetFile) : IFleetSource
     {
         var path = fleetFile ?? FleetConfig.DefaultPath;
         if (!File.Exists(path))
-            return FleetSnapshot.Unavailable($"this machine is not in a fleet ({path} does not exist; see docs/fleet.md)");
+            return FleetSnapshot.Unavailable($"this machine is not in a fleet ({path} does not exist; see docs/fleet.md)") with { None = true };
         // machines.json also when the fleet cannot be reached: waking the machine that holds the store may be the fix.
         var snapshot = await ReadFleetAsync(ct);
         return WithRegistry(snapshot, Registry(), _wakeOnRun);

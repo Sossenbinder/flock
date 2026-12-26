@@ -45,7 +45,14 @@ export function renderFleet() {
   const busy = machines.reduce((n, x) => n + (x.machine.state === "offline" ? 0 : x.machine.busySlots), 0);
   const slots = machines.reduce((n, x) => n + (x.machine.state === "offline" ? 0 : x.machine.slots), 0);
   const doctor = S.doctor;
-  const html = `
+  const html = f.none ? `
+    <div class="page-head"><h1>Fleet</h1></div>
+    <div class="placeholder">
+      <p>This machine is in no fleet, so <span class="mono">flock test</span> uses it alone, or the SSH hosts you listed. Add a machine that you reach over SSH
+        with a key, from inside a repository. The first one also keeps the fleet's state: take one that is always on and has Docker.</p>
+      ${copyBox("flock fleet add-machine server --ssh me@server --store --repo .")}
+      <p><a href="https://github.com/Sossenbinder/Flock/blob/main/docs/fleet.md" target="_blank" rel="noreferrer">How a fleet works, step by step</a></p>
+    </div>` : `
     <div class="page-head">
       <h1>Fleet</h1>
       ${f.cluster ? `<span class="mono muted">${esc(f.cluster)} · store ${esc(f.store)}</span>` : ""}

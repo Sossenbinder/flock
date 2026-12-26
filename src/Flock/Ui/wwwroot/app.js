@@ -238,6 +238,7 @@ window.addEventListener("popstate", () => show(location.pathname));
   $("start-run").hidden = !S.config.actions;
   $("locked").hidden = !S.config.locked;
   if (S.route === "fleet") renderFleet();
+  else if (S.route === "runs") renderRunPage();
 })();
 
 show(location.pathname);

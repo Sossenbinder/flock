@@ -54,7 +54,7 @@ export function renderHistory() {
       </div>
     </div>
     ${h.error ? `<div class="banner error">${esc(h.error)}</div>` : ""}
-    ${!runs.length ? `<div class="placeholder">No runs in the state directory yet.</div>` : `
+    ${!runs.length ? `<div class="placeholder">No runs yet. Each run started on this machine is kept here.</div>` : `
     <div class="summary-row">
       <div class="stat"><div class="label">Runs</div><div class="value">${runs.length}</div><div class="hint">${esc(runs.length ? `since ${fmtDay(runs[runs.length - 1].startedAt)}` : "")}</div></div>
       <div class="stat"><div class="label">Passed</div><div class="value ${passed === done.length ? "pass" : ""}">${done.length ? Math.round((100 * passed) / done.length) : 0}%</div><div class="hint">${passed} of ${done.length} finished</div></div>
@@ -133,8 +133,8 @@ function table(runs) {
   return `<table class="runs">
       <thead><tr><th>Started</th><th>Repository</th><th>State</th><th class="num">Wall time</th><th class="num hide-phone">Tests</th><th class="num hide-phone">Retries</th><th class="hide-phone">Mode</th><th class="hide-phone">Machines</th></tr></thead>
       <tbody>${runs.map((r) => `<tr data-run="${esc(r.runId)}">
-        <td>${esc(fmtDay(r.startedAt))}</td>
-        <td><b>${esc(r.repoName)}</b> <span class="mono faint">${esc((r.commit || "").slice(0, 7))}</span></td>
+        <td><a href="/runs/${encodeURIComponent(r.runId)}">${esc(fmtDay(r.startedAt))}</a></td>
+        <td><b>${esc(r.repoName)}</b> <span class="mono faint hide-phone">${esc((r.commit || "").slice(0, 7))}</span></td>
         <td><span class="badge ${esc(r.state)}">${esc(r.state)}</span>${r.flakyTests.length ? ` <span class="badge flaky" title="${esc(r.flakyTests.join("\n"))}">${r.flakyTests.length} flaky</span>` : ""}</td>
         <td class="num">${esc(r.durationSeconds != null ? fmtDur(r.durationSeconds) : "–")}</td>
         <td class="num hide-phone">${r.passed}${r.failed ? ` <span class="flag bad">${r.failed}✗</span>` : ""}${r.skipped ? ` <span class="faint">${r.skipped} skipped</span>` : ""}</td>

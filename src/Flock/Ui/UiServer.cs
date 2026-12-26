@@ -317,6 +317,7 @@ public static class UiServer
             snapshot.Store,
             snapshot.Problem,
             snapshot.WakeOnRun,
+            snapshot.None,
             Machines = machines.Select(m => new
             {
                 Machine = m,
