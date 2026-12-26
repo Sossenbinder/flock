@@ -145,6 +145,23 @@ public sealed class RetrySelectionTests : IDisposable
         Assert.Equal(["Ns.A.X"], merged.Flaky.Select(t => t.Name));
         Assert.Equal("boom again", Assert.Single(merged.Failures).Message);
     }
+
+    [Fact]
+    public void Merge_keeps_every_case_of_a_test_whose_cases_print_the_same_name()
+    {
+        static TestCaseResult Case(string outcome, string? message = null) => new("Adds(...)", "Ns.A", outcome, TimeSpan.FromSeconds(1), message);
+
+        var once = ShardResults.Merge([new TrxReport([Case("Passed"), Case("Failed", "boom"), Case("Passed")])]);
+        Assert.Equal((2, 1, 0), (once.Passed, once.Failed, once.Flaky.Count()));
+        Assert.Equal("boom", Assert.Single(once.Failures).Message);
+
+        // Attempt 1 broke off after one case; attempt 2 ran all three; in attempt 3 the failed one passed.
+        var broken = new TrxReport([Case("Passed")], Aborted: true);
+        var failed = new TrxReport([Case("Passed"), Case("Failed"), Case("Passed")]);
+        Assert.Equal((2, 1), (ShardResults.Merge([broken, failed]).Passed, ShardResults.Merge([broken, failed]).Failed));
+        var retried = ShardResults.Merge([broken, failed, new TrxReport([Case("Passed"), Case("Passed"), Case("Passed")])]);
+        Assert.Equal((3, 0, 1), (retried.Passed, retried.Failed, retried.Flaky.Count()));
+    }
 }
 
 /// <summary>Partial retries through the scheduler with a fake executor that writes TRX files.</summary>

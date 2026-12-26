@@ -97,31 +97,35 @@ public sealed record ShardResults(IReadOnlyList<MergedTest> Tests)
     public IEnumerable<TestCaseResult> Failures => Tests.Where(t => TrxReport.IsFailure(t.Final.Outcome)).Select(t => t.Final);
     public IEnumerable<TestCaseResult> Flaky => Tests.Where(t => t.Flaky).Select(t => t.Final);
 
-    /// <summary>Merges the TRX reports of one shard's attempts, oldest first. A test counts as passed if any attempt passed it.</summary>
+    /// <summary>
+    /// Merges the TRX reports of one shard's attempts, oldest first. A test counts as passed if any attempt passed it.
+    /// Several results of one name in a report (NUnit cases whose arguments print the same) are different tests that cannot be
+    /// told apart: they are taken together, from the attempt that ran the most of them with the fewest failures, so none is
+    /// lost from the count and a failed one is not mistaken for a retry of its neighbour.
+    /// </summary>
     public static ShardResults Merge(IEnumerable<TrxReport> attemptsOldestFirst)
     {
         var order = new List<string>();
-        var latest = new Dictionary<string, TestCaseResult>(StringComparer.Ordinal);
-        var passed = new Dictionary<string, TestCaseResult>(StringComparer.Ordinal);
-        var failedOnce = new HashSet<string>(StringComparer.Ordinal);
+        var attempts = new Dictionary<string, List<List<TestCaseResult>>>(StringComparer.Ordinal);
         foreach (var report in attemptsOldestFirst)
-        {
-            foreach (var t in report.Tests)
+            foreach (var g in report.Tests.GroupBy(t => t.Key, StringComparer.Ordinal))
             {
-                if (!latest.ContainsKey(t.Key))
-                    order.Add(t.Key);
-                latest[t.Key] = t;
-                if (t.Outcome == "Passed")
-                    passed[t.Key] = t;
-                else if (TrxReport.IsFailure(t.Outcome))
-                    failedOnce.Add(t.Key);
+                if (!attempts.TryGetValue(g.Key, out var of))
+                {
+                    attempts[g.Key] = of = [];
+                    order.Add(g.Key);
+                }
+                of.Add([.. g]);
             }
-        }
 
-        return new ShardResults(order.Select(k =>
+        static int Failures(List<TestCaseResult> results) => results.Count(t => TrxReport.IsFailure(t.Outcome));
+        static int Passes(List<TestCaseResult> results) => results.Count(t => t.Outcome == "Passed");
+        return new ShardResults(order.SelectMany(k =>
         {
-            var hasPass = passed.TryGetValue(k, out var p);
-            return new MergedTest(hasPass ? p! : latest[k], hasPass && failedOnce.Contains(k));
+            var best = attempts[k].AsEnumerable().Reverse().OrderByDescending(a => a.Count).ThenBy(Failures).ThenByDescending(Passes).First();
+            // How many of them failed at first and not in the end: that many are flaky.
+            var recovered = attempts[k].Max(Failures) - Failures(best);
+            return best.Select(t => new MergedTest(t, t.Outcome == "Passed" && recovered-- > 0));
         }).ToList());
     }
 }
