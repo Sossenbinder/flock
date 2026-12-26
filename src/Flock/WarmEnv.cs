@@ -374,7 +374,7 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
                 // A changed AppHost: its old containers would otherwise live on with stale settings (Aspire keeps
                 // an existing persistent container even when its arguments change).
                 log($"[{hostName}] replaced environment {string.Join(", ", cleanup.PreviousEnvKeys.DefaultIfEmpty("(none left)"))}: "
-                    + $"removed {Plural(cleanup.Containers.Count, "container")} and {Plural(cleanup.Volumes.Count, "volume")}"
+                    + $"removed {Scheduler.Plural(cleanup.Containers.Count, "container")} and {Scheduler.Plural(cleanup.Volumes.Count, "volume")}"
                     + (cleanup.Containers.Count > 0 ? $" ({string.Join(", ", cleanup.Containers)})" : ""));
                 events?.Append(new RunEvent
                 {
@@ -429,8 +429,6 @@ public sealed class WarmEnvironment(IEnvHost host, string hostName, string envKe
     };
 
     private static string FirstLine(string s) => s.Split('\n')[0];
-
-    private static string Plural(int n, string word) => $"{n} {word}{(n == 1 ? "" : "s")}";
 
     private static string Tail(string s, int max) => s.Length <= max ? s : "…" + s[^max..];
 
