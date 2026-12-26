@@ -26,6 +26,8 @@ submodules with their files.
   alone may be as quick; `flock test --local` finds out.
 - **NUnit with many thousands of tests in one project** gains little from splitting: NUnit then compares every selected name
   with every test, and that alone takes longer than small tests do. The timings show it, and flock makes fewer shards.
+- **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
+  own build and CI still say it.
 - **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that
   passes then counts as passed and is listed as flaky.
 
@@ -56,6 +58,27 @@ A repository can check in `.flock.json` with its defaults (every field optional)
 ```
 
 `--plan <file>` still runs a plan made elsewhere ([plan-schema.md](plan-schema.md)).
+
+## Private NuGet feeds
+
+Every machine restores by itself, so every machine needs its own login for a feed that asks for one. flock copies none: the
+login in your `~/.nuget/NuGet/NuGet.Config` stays on your machine. Keep the feed's address in the repository's `nuget.config`,
+without the login, and run this once on each machine, with the feed's name from there (NuGet joins the two by name):
+
+```sh
+cd ~ && dotnet nuget add source https://nuget.corp.example/v3/index.json --name corp \
+  --username me --password "$TOKEN" --store-password-in-clear-text
+```
+
+NuGet can encrypt a password on Windows only, hence the last option; the file is readable by you alone. Take a token that may
+only read packages. A machine without a login that the feed accepts says so, with this command, and the others do its work.
+
+- On a fleet, a machine first copies the packages it lacks from one that has built the repository, private ones too. So a
+  machine without a login may still build, as long as no new package is needed. If a machine must not have those packages,
+  it does not belong in that fleet.
+- A login written into the repository's own `nuget.config` goes along with the code to every machine, even when it is not
+  committed. Only `.gitignore` keeps a file back.
+- A login in a feed's URL (`https://me:token@...`) is blanked in what flock shows and records.
 
 ## Commands
 

@@ -200,7 +200,7 @@ public sealed class Remote
         if (reported is null)
             return new JobResult(result!.ExitCode is 0 ? -1 : result.ExitCode,
                 $"job supervisor on {Name} exited with {result.ExitCode} without reporting the job's exit code; the job was killed\n{result.StdErr.Trim()}".Trim());
-        return new JobResult(reported.Value, result!.StdErr.Trim());
+        return new JobResult(reported.Value, PrivateFeed.Redact(result!.StdErr.Trim()));
     }
 
     private const int SshErrorExit = 255;

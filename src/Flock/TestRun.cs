@@ -132,11 +132,14 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// (<c>InformationalVersion</c> "1.0.0+&lt;sha&gt;") and its SourceLink data. Every flock run snapshots a new commit,
     /// even when nothing changed, so every project of the graph recompiled on every run: one large project took 61 s
     /// after checking out an identical tree, 2 s with these properties (docs/architecture.md).
+    /// Code analyzers do not run either: they change nothing about the tests and took two thirds of the compiler's time in a
+    /// repository with a few of them. Source generators still run.
     /// </summary>
     public static readonly IReadOnlyList<string> BuildProperties =
     [
         "-p:IncludeSourceRevisionInInformationalVersion=false",
         "-p:EnableSourceControlManagerQueries=false",
+        "-p:RunAnalyzers=false",
     ];
 
     private Task<IReadOnlyDictionary<string, string>?> PrepareEnvironmentAsync(CancellationToken ct)
@@ -169,10 +172,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
         if (await MissingRuntime.SdkAsync(remote, WorkDir, ct) is { } noSdk)
-        {
-            events?.Append(new RunEvent { Type = EventTypes.BuildFailed, Host = Name, DurationSeconds = 0, Error = noSdk });
             throw new InvalidOperationException(noSdk);
-        }
         await LeaveOutWithoutRuntimeAsync(targets, ct);
         var projects = targets.Select(t => t.Project).ToList();
         if (targets.Count > 1 && await BuildTogetherAsync(targets, ct))
@@ -204,8 +204,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             }
             if (build.ExitCode != 0)
             {
-                var reason = MissingRuntime.Describe(build.OutputTail);
-                var error = (reason is null ? BuildErrors(build.OutputTail, WorkDir) : null) ?? Tail(build.OutputTail, 25);
+                var reason = MissingRuntime.Describe(build.OutputTail) ?? PrivateFeed.Describe(build.OutputTail);
+                var error = reason ?? BuildErrors(build.OutputTail, WorkDir) ?? Tail(build.OutputTail, 25);
                 events?.Append(new RunEvent
                 {
                     Type = EventTypes.BuildFailed, Host = Name, Project = projects[i],
@@ -475,6 +475,10 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             return null;
         return string.Join('\n', errors.Take(10)) + (errors.Count > 10 ? $"\n… and {errors.Count - 10} more errors" : "");
     }
+
+    /// <summary>A failed build in a line or two, from the <see cref="RunEvent.Error"/> of its event.</summary>
+    internal static string Summary(string error) =>
+        MissingRuntime.Describe(error) ?? (error.Contains(": error ", StringComparison.Ordinal) || error.Count(c => c == '\n') > 2 ? FirstError(error) : error);
 
     /// <summary>The first compiler or MSBuild error of a build's output, else its last line.</summary>
     internal static string FirstError(string output)

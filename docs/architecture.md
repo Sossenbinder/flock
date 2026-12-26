@@ -139,7 +139,8 @@ as dead. Each lane of a transfer therefore asks for as much as a quarter of a se
 **Builds.** Every run snapshots a new commit, and the SDK stamps the commit into every assembly, so the whole graph would
 recompile although no file changed. flock builds with `IncludeSourceRevisionInInformationalVersion=false` and
 `EnableSourceControlManagerQueries=false` (`RemoteHostExecutor.BuildProperties`): one large project took 61 s to build after
-an identical checkout, and 2 s with them. A project that does not build fails its own shards only; another machine may still
+an identical checkout, and 2 s with them. Code analyzers are off (`RunAnalyzers=false`; source generators run): with them,
+compiling Polly's core tests from nothing took 95 to 112 s of CPU time, without them 34 to 36 s. A project that does not build fails its own shards only; another machine may still
 run them.
 
 **Which shard where.** A slot asks for work only when at least half of its share of the CPU and 768 MB of memory are free. A

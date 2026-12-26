@@ -24,6 +24,21 @@ public sealed class IncrementalBuildTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Source_generators_run_and_analyzers_do_not()
+    {
+        File.WriteAllText(_dir.Combine("Lib.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        File.WriteAllText(_dir.Combine("Class1.cs"), "public static partial class Class1 { [System.Text.RegularExpressions.GeneratedRegex(\"a\")] public static partial System.Text.RegularExpressions.Regex A(); }");
+        File.WriteAllText(_dir.Combine(".editorconfig"), "root = true\n[*.cs]\ndotnet_diagnostic.CA1050.severity = error\n"); // types belong in namespaces
+        File.WriteAllText(_dir.Combine("global.json"), "{}");
+        File.WriteAllText(_dir.Combine("Directory.Build.props"), "<Project />");
+        string[] build = ["build", "Lib.csproj", "-c", "Release"];
+        var with = await Cli.Wrap("dotnet").WithArguments(build).WithWorkingDirectory(_dir.Path).WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(TestContext.Current.CancellationToken);
+        Assert.Contains("error CA1050", with.StandardOutput);
+        await Run("dotnet", [.. build, .. RemoteHostExecutor.BuildProperties]);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_new_commit_of_the_same_tree_builds_without_recompiling()
     {
         File.WriteAllText(_dir.Combine("Lib.csproj"),
