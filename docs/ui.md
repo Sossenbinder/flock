@@ -47,7 +47,7 @@ Three tabs (a bottom tab bar on a phone), and a theme switch (auto, dark, light;
   the run's totals once it has ended. The header sums what left this machine and what moved between machines.
 - **Flaky:** the tests that failed, then passed on retry.
 
-![A finished run with its network table: desktop copied its code and 59.4 MiB of NuGet packages from server](ui/run-network-dark.png)
+![A finished run with its network table: desktop copied its code and 70.8 MiB of NuGet packages from server](ui/run-network-dark.png)
 
 <img src="ui/run-failed-phone-light.png" alt="A failed run on a phone" width="300">
 

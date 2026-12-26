@@ -5,7 +5,7 @@ that is online, builds and tests there, and brings back one result.
 
 [![CI](https://github.com/Sossenbinder/Flock/actions/workflows/ci.yml/badge.svg)](https://github.com/Sossenbinder/Flock/actions/workflows/ci.yml)
 
-![flock test in a terminal: two machines build, share nine shards and retry a flaky test](docs/ui/run.svg)
+![flock test in a terminal: two machines build, share eight shards and retry a flaky test](docs/ui/run.svg)
 
 - **Your working tree, not a commit.** Uncommitted and new files go along. Your index, HEAD and stash stay as they are.
 - **Nothing to change in the repository.** No package, no attributes. xUnit, NUnit, MSTest and TUnit, on VSTest or

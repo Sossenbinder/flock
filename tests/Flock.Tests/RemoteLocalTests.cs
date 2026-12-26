@@ -301,8 +301,8 @@ public sealed class RemoteLocalTests : IDisposable
         var load = await _remote.ProbeAsync(Ct);
 
         Assert.NotNull(load);
-        // Not Environment.ProcessorCount: that also counts a container's CPU quota, nproc does not.
-        Assert.Equal(int.Parse((await Bash("getconf _NPROCESSORS_ONLN")).StdOut), load.Cpus);
+        // Not Environment.ProcessorCount: that also counts a container's CPU quota, nproc does not. macOS has no nproc.
+        Assert.Equal(int.Parse((await Bash("nproc 2> /dev/null || getconf _NPROCESSORS_ONLN")).StdOut), load.Cpus);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
