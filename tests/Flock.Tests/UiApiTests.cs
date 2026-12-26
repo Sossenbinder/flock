@@ -361,7 +361,7 @@ public sealed class UiApiTests : IAsyncLifetime
         log.Append(new RunEvent { Type = EventTypes.NetworkStats, Host = "m1", SentBytes = 700, ReceivedBytes = 14_000, Messages = 42 });
         log.Finish(RunStates.Passed);
         log.Dispose();
-        _fleet.Registry = [new Fleet.RegisteredMachine("m1", "dev@m1", Mac: "02:00:00:00:00:01", Broadcast: "192.168.1.255"),
+        _fleet.Registry = [new Fleet.RegisteredMachine("m1", "dev@m1", Mac: "02:00:00:00:00:01", Broadcast: "192.0.2.255"),
             new Fleet.RegisteredMachine("desktop", "dev@desktop", Mac: "02:00:00:00:00:02")];
         _fleet.Machines = [Row("m1", 0.5, DateTimeOffset.UtcNow) with { Traffic = new Fleet.Traffic(1000, 2000, 10, 20) }];
 
@@ -378,7 +378,7 @@ public sealed class UiApiTests : IAsyncLifetime
         Assert.Equal(["m2", "m3"], m1.GetProperty("lastBrowsers").GetProperty("sources").EnumerateArray().Select(x => x.GetProperty("from").GetString()));
         Assert.Equal(["postgres:18.3"], m1.GetProperty("lastImages").GetProperty("sources").EnumerateArray().Select(x => x.GetProperty("what").GetString()));
         Assert.Equal(14_000, m1.GetProperty("lastTraffic").GetProperty("received").GetInt64());
-        Assert.Equal("192.168.1.255", m1.GetProperty("wake").GetProperty("broadcast").GetString());
+        Assert.Equal("192.0.2.255", m1.GetProperty("wake").GetProperty("broadcast").GetString());
         var desktop = machines[1].GetProperty("machine");
         Assert.True(desktop.GetProperty("registered").GetBoolean());
         Assert.Equal("offline", desktop.GetProperty("state").GetString());

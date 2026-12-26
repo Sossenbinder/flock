@@ -679,7 +679,7 @@ public static partial class TestProjectFinder
         var globalJson = Path.Combine(repoRoot, "global.json");
         var testingPlatform = File.Exists(globalJson) && TestingPlatform.Selected(await File.ReadAllTextAsync(globalJson, ct));
         var guessed = new System.Collections.Concurrent.ConcurrentBag<string>();
-        var unread = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var unread = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(ask, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
         {
             var (isTest, evaluated, frameworks) = await IsTestProjectAsync(repoRoot, p, testingPlatform, unread, token);
@@ -689,8 +689,13 @@ public static partial class TestProjectFinder
                 guessed.Add(p);
         });
         var projects = new SortedDictionary<string, List<string>>(found, StringComparer.Ordinal);
+        // Not one could be read: the SDK is missing, not a project broken. The text alone misses every project that gets its
+        // test packages from a Directory.Build.props, and a run without them would still end green.
+        if (named is null && csprojs.Count > 0 && unread.Count == csprojs.Count)
+            throw new PlanException(NoSdk(unread.OrderBy(p => p.Key, StringComparer.Ordinal).First().Value)
+                                    + $"; install it, or name the test projects in {RepoSettings.FileName} (\"testProjects\")");
         if (!unread.IsEmpty && named is null)
-            log($"dotnet msbuild could not read {Scheduler.Plural(unread.Count, "project file")} ({string.Join(", ", unread.Order(StringComparer.Ordinal).Take(3))}" +
+            log($"dotnet msbuild could not read {Scheduler.Plural(unread.Count, "project file")} ({string.Join(", ", unread.Keys.Order(StringComparer.Ordinal).Take(3))}" +
                 $"{(unread.Count > 3 ? ", …" : "")}); flock went by the text");
         FlockDir.Ensure(flockDir);
         AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, guessed.Order(StringComparer.Ordinal).ToList()), Results.Json));
@@ -701,10 +706,11 @@ public static partial class TestProjectFinder
     }
 
     private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks)> IsTestProjectAsync(string repoRoot, string project, bool testingPlatform,
-        System.Collections.Concurrent.ConcurrentBag<string> unread, CancellationToken ct)
+        System.Collections.Concurrent.ConcurrentDictionary<string, string> unread, CancellationToken ct)
     {
         var full = Path.Combine(repoRoot, project);
         List<string> frameworks = [];
+        var error = "";
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -712,7 +718,7 @@ public static partial class TestProjectFinder
             var r = await Cli.Wrap("dotnet")
                 .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject", "-getProperty:IsTestingPlatformApplication", "-getItem:PackageReference", "-getProperty:ProjectAssetsFile", "-getProperty:TargetFramework", "-getProperty:TargetFrameworks"])
                 .WithWorkingDirectory(repoRoot)
-                .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1"))
+                .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1").Set("DOTNET_CLI_UI_LANGUAGE", "en"))
                 .WithValidation(CommandResultValidation.None)
                 .ExecuteBufferedAsync(timeout.Token);
             if (r.ExitCode == 0)
@@ -723,17 +729,27 @@ public static partial class TestProjectFinder
                 // Not restored yet: the packages say it, also those a Directory.Build.props adds. Asked again next time.
                 return (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct)), false, frameworks);
             }
+            error = r.StandardError + r.StandardOutput;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // dotnet missing or the evaluation failed: read the file.
+            error = ex is OperationCanceledException ? "dotnet msbuild took longer than 60 s" : "dotnet was not found";
         }
-        unread.Add(project);
+        unread[project] = error;
         var text = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : "";
         if (frameworks.Count == 0 && FrameworksElement().Match(text) is { Success: true } m && !m.Groups[1].Value.Contains('$'))
             frameworks = Split(m.Groups[1].Value);
         return (IsTestProjectText(text), false, frameworks);
     }
+
+    /// <summary>What <c>dotnet</c> said when it could not read a project, in one line.</summary>
+    public static string NoSdk(string error) => RequestedSdk().Match(error) is { Success: true } m
+        ? $"this repository asks for the .NET SDK {m.Groups[1].Value} (global.json), which is not installed here"
+        : "the .NET SDK here cannot read this repository's projects: " + (error.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "no message");
+
+    [GeneratedRegex(@"Requested SDK version: (\S+)")]
+    private static partial Regex RequestedSdk();
 
     [GeneratedRegex("<TargetFrameworks?>([^<]+)</TargetFrameworks?>")]
     private static partial Regex FrameworksElement();

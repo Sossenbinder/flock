@@ -248,6 +248,20 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public async Task Without_the_sdk_the_repository_asks_for_there_is_no_plan_rather_than_half_of_one()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        File.WriteAllText(repo.Combine("global.json"), """{ "sdk": { "version": "99.0.100", "rollForward": "disable" } }""");
+        File.WriteAllText(repo.Combine("A.Tests.csproj"), """<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="xunit" Version="2" /></ItemGroup></Project>""");
+        File.WriteAllText(repo.Combine("B.Tests.csproj"), """<Project Sdk="Microsoft.NET.Sdk" />"""); // its packages come from a props file
+        var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+        var error = await Assert.ThrowsAsync<PlanException>(() => TestProjectFinder.FindAsync(repo.Path, commit, repo.Combine(".flock"), _ => { }, Ct));
+        Assert.Equal("this repository asks for the .NET SDK 99.0.100 (global.json), which is not installed here; install it, or name the test projects in .flock.json (\"testProjects\")", error.Message);
+        Assert.Equal(["B.Tests.csproj"], (await TestProjectFinder.FindAsync(repo.Path, commit, repo.Combine(".flock"), _ => { }, Ct, ["B.Tests.csproj"])).Keys);
+    }
+
+    [Fact]
     public async Task Docker_is_asked_for_only_where_the_tests_look_like_they_need_it()
     {
         using var repo = new TempDir();

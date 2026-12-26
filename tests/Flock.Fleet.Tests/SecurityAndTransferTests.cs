@@ -33,7 +33,7 @@ public sealed class CertificateTests : IDisposable
     {
         FleetCerts.CreateCa(_dir.Combine("ca"), "home");
         FleetCerts.CreateCa(_dir.Combine("other"), "evil");
-        FleetCerts.Issue(_dir.Combine("ca"), _dir.Combine("m1"), "m1", ["192.168.1.10", "m1.local"]);
+        FleetCerts.Issue(_dir.Combine("ca"), _dir.Combine("m1"), "m1", ["192.0.2.10", "m1.local"]);
         FleetCerts.Issue(_dir.Combine("other"), _dir.Combine("x"), "x", []);
 
         using var tls = FleetTls.Load(_dir.Combine("m1"));
@@ -45,7 +45,7 @@ public sealed class CertificateTests : IDisposable
         Assert.NotNull(error);
 
         var san = tls.Node.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single();
-        Assert.Contains(IPAddress.Parse("192.168.1.10"), san.EnumerateIPAddresses());
+        Assert.Contains(IPAddress.Parse("192.0.2.10"), san.EnumerateIPAddresses());
         Assert.Contains("m1.local", san.EnumerateDnsNames());
         Assert.Contains(IPAddress.Loopback, san.EnumerateIPAddresses());
     }
