@@ -268,7 +268,7 @@ public static class AutoPlan
         return targets;
     }
 
-    private static bool RunsHere(string framework) => Regex.IsMatch(framework, @"^net(coreapp)?\d+\.\d+(-linux.*)?$", RegexOptions.IgnoreCase);
+    public static bool RunsHere(string framework) => Regex.IsMatch(framework, @"^net(coreapp)?\d+\.\d+(-linux.*)?$", RegexOptions.IgnoreCase);
 
     private static string Combine(string? baseFilter, string part) => baseFilter is null ? part : $"({baseFilter})&({part})";
 

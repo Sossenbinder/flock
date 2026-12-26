@@ -274,6 +274,41 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public async Task A_restored_project_of_several_frameworks_is_asked_for_each_and_an_unrestored_one_not_again()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        await File.WriteAllTextAsync(repo.Combine(".gitignore"), "obj/\n", Ct);
+        // As with Microsoft.NET.Test.Sdk 18 after a restore: only the build for one framework says that it is a test project.
+        foreach (var (name, test) in new[] { ("A.Tests", "true"), ("Lib", "") })
+        {
+            Directory.CreateDirectory(repo.Combine(name, "obj"));
+            await File.WriteAllTextAsync(repo.Combine(name, "obj", "project.assets.json"), "{}", Ct);
+            await File.WriteAllTextAsync(repo.Combine(name, $"{name}.csproj"), $"""
+                <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net48;net10.0</TargetFrameworks><ProjectAssetsFile>$(MSBuildProjectDirectory)/obj/project.assets.json</ProjectAssetsFile>
+                <IsTestProject Condition="'$(TargetFramework)' == 'net10.0'">{test}</IsTestProject></PropertyGroup></Project>
+                """, Ct);
+        }
+        Directory.CreateDirectory(repo.Combine("New.Tests"));
+        await File.WriteAllTextAsync(repo.Combine("New.Tests", "New.Tests.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="xunit" Version="2.9.3" /></ItemGroup></Project>""", Ct);
+        var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+        var log = new List<string>();
+        async Task<string[]> FindAsync() => [.. (await TestProjectFinder.FindAsync(repo.Path, commit, repo.Combine(".flock"), log.Add, Ct)).Keys.Order(StringComparer.Ordinal)];
+        Assert.Equal(["A.Tests/A.Tests.csproj", "New.Tests/New.Tests.csproj"], await FindAsync());
+
+        // Not restored: known by its package, and asked again once it is.
+        var cache = repo.Combine(".flock", "test-projects.json");
+        var written = File.GetLastWriteTimeUtc(cache);
+        Assert.Equal(["A.Tests/A.Tests.csproj", "New.Tests/New.Tests.csproj"], await FindAsync());
+        Assert.Equal(written, File.GetLastWriteTimeUtc(cache)); // nobody asked
+        Directory.CreateDirectory(repo.Combine("New.Tests", "obj"));
+        await File.WriteAllTextAsync(repo.Combine("New.Tests", "obj", "project.assets.json"), "{}", Ct);
+        await FindAsync();
+        Assert.NotEqual(written, File.GetLastWriteTimeUtc(cache));
+    }
+
+    [Fact]
     public async Task Test_projects_in_FSharp_and_Visual_Basic_count_too()
     {
         using var repo = new TempDir();
