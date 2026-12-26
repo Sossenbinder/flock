@@ -10,7 +10,15 @@ public sealed class FakeDocker
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, FakeDocker> Machines = new(StringComparer.Ordinal);
 
-    public string Dir { get; } = Path.Combine(Path.GetTempPath(), "flock-fake-docker-" + Guid.NewGuid().ToString("N")[..10]);
+    private static readonly string Root = Path.Combine(Path.GetTempPath(), "flock-fake-docker-" + Guid.NewGuid().ToString("N")[..10]);
+
+    /// <summary>The cluster's machines use theirs until the last test is over, so all of them go when the process ends.</summary>
+    static FakeDocker() => AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+    {
+        try { Directory.Delete(Root, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    };
+
+    public string Dir { get; } = Path.Combine(Root, Guid.NewGuid().ToString("N")[..10]);
     public ImageShare Share { get; }
 
     public FakeDocker(TimeSpan? queuePing = null)
