@@ -48,7 +48,7 @@ public static class EventTypes
 
 public sealed record RunHostInfo(string Name, string? Ssh, int Slots);
 
-public sealed record RunShardInfo(string Id, string Project, double? EstimatedSeconds);
+public sealed record RunShardInfo(string Id, string Project, double? EstimatedSeconds, string? Framework = null);
 
 /// <summary>
 /// Where a machine got something during a run (<c>codeTransferred</c>, <c>toolsInstalled</c>): <see cref="From"/> is

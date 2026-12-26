@@ -26,7 +26,7 @@ public sealed class WakeOnLanTests : IDisposable
     }
 
     [Theory]
-    [InlineData("192.168.178.71/24", "192.168.178.255")]
+    [InlineData("192.0.2.71/24", "192.0.2.255")]
     [InlineData("10.1.2.3/8", "10.255.255.255")]
     [InlineData("172.16.5.4/20", "172.16.15.255")]
     [InlineData("10.0.0.1/32", "10.0.0.1")]
@@ -39,14 +39,14 @@ public sealed class WakeOnLanTests : IDisposable
     [Fact]
     public void Add_machine_records_the_mac_and_network_and_a_later_entry_without_them_keeps_them()
     {
-        var probe = MachineProbe.Parse("user=dev\nmac=AA:BB:CC:01:02:03\nnet4=192.168.178.71/24\n");
-        Assert.Equal(("aa:bb:cc:01:02:03", "192.168.178.71/24"), (probe.Mac, probe.Net4));
+        var probe = MachineProbe.Parse("user=dev\nmac=AA:BB:CC:01:02:03\nnet4=192.0.2.71/24\n");
+        Assert.Equal(("aa:bb:cc:01:02:03", "192.0.2.71/24"), (probe.Mac, probe.Net4));
         Assert.Null(MachineProbe.Parse("user=dev\nmac=nonsense\n").Mac);
         var fleetFile = _dir.Combine("fleet.json");
         MachineRegistry.Upsert(fleetFile, new RegisteredMachine("desktop", "u@d", Mac: probe.Mac, Broadcast: WakeOnLan.Broadcast(probe.Net4)));
         MachineRegistry.Upsert(fleetFile, new RegisteredMachine("desktop", "u@d"));
         var m = Assert.Single(MachineRegistry.Load(fleetFile));
-        Assert.Equal(("aa:bb:cc:01:02:03", "192.168.178.255"), (m.Mac, m.Broadcast));
+        Assert.Equal(("aa:bb:cc:01:02:03", "192.0.2.255"), (m.Mac, m.Broadcast));
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

@@ -3,7 +3,7 @@ namespace Flock.Fleet;
 /// <summary>
 /// How much each lane of a bulk transfer asks for, or sends, at once. Orleans has one connection between two machines, and
 /// whatever queues there holds up everything behind it, membership probes included: on Wi-Fi, a few megabytes in flight
-/// delayed them long enough for a healthy machine to be declared dead (docs/fleet-design.md, "Networking"). So a piece shrinks
+/// delayed them long enough for a healthy machine to be declared dead (docs/architecture.md, "Networking"). So a piece shrinks
 /// when its round trip takes longer than <see cref="Slow"/>, and doubles while that would still be quick.
 /// </summary>
 public sealed class Pace(int max)

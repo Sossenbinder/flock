@@ -2,7 +2,7 @@ using Flock.Fleet;
 
 namespace Flock.Fleet.Tests;
 
-public sealed class ReviewFixRound8Tests : IDisposable
+public sealed class ToolRequirementTests : IDisposable
 {
     private readonly TempDir _dir = new();
 

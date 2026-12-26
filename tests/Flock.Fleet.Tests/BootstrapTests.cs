@@ -27,13 +27,13 @@ public sealed class BootstrapTests : IDisposable
               "clusterId": "work",
               "redis": "store.lan:6390",
               "tlsDir": "{{tlsDir}}",
-              "advertise": "192.168.178.91",
+              "advertise": "192.0.2.91",
               "name": "desktop",
               "slots": 3,
               "gatewayPort": 30312,
             }
             """);
-        var (code, stdout, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.168.178.91", FleetFile: fleetFile));
+        var (code, stdout, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.0.2.91", FleetFile: fleetFile));
         Assert.True(code == ExitCodes.Passed, stderr);
         var cfg = FleetConfig.Load(fleetFile);
         Assert.Equal(("work", "desktop", tlsDir, 3, 30312, "store.lan:6390"), (cfg.ClusterId, cfg.Name, cfg.TlsDir, cfg.Slots, cfg.GatewayPort, cfg.Redis));
@@ -42,7 +42,7 @@ public sealed class BootstrapTests : IDisposable
 
         // A third time: the certificate is kept and the file left as it is.
         var written = File.ReadAllText(fleetFile);
-        (code, stdout, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.168.178.91", FleetFile: fleetFile));
+        (code, stdout, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.0.2.91", FleetFile: fleetFile));
         Assert.True(code == ExitCodes.Passed, stderr);
         Assert.Contains("existing, kept", stdout);
         Assert.Contains("unchanged", stdout);
@@ -54,7 +54,7 @@ public sealed class BootstrapTests : IDisposable
     {
         var fleetFile = _dir.Combine("fleet.json");
         File.WriteAllText(fleetFile, """{ "clusterId": "work", "redis": "r:6390" }""");
-        var (code, _, stderr) = await Init(new InitOptions(_dir.Combine("ca"), "home", "192.168.178.91", FleetFile: fleetFile));
+        var (code, _, stderr) = await Init(new InitOptions(_dir.Combine("ca"), "home", "192.0.2.91", FleetFile: fleetFile));
         Assert.Equal(ExitCodes.Usage, code);
         Assert.Contains("for fleet 'work'", stderr);
         Assert.False(Directory.Exists(_dir.Combine("ca")));
@@ -65,7 +65,7 @@ public sealed class BootstrapTests : IDisposable
     {
         var fleetFile = _dir.Combine("fleet.json");
         File.WriteAllText(fleetFile, "{ \"clusterId\": ");
-        var (code, _, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.168.178.91", FleetFile: fleetFile));
+        var (code, _, stderr) = await Init(new InitOptions(_dir.Combine("ca"), null, "192.0.2.91", FleetFile: fleetFile));
         Assert.Equal(ExitCodes.Usage, code);
         Assert.Contains("not valid JSON", stderr);
         Assert.False(Directory.Exists(_dir.Combine("ca")));
@@ -116,7 +116,7 @@ public sealed class BootstrapTests : IDisposable
     }
 
     [Theory]
-    [InlineData("192.168.178.10", 6390, "192.168.178.10:6390")]
+    [InlineData("192.0.2.10", 6390, "192.0.2.10:6390")]
     [InlineData("store.lan", 6390, "store.lan:6390")]
     [InlineData("fd00::10", 6390, "[fd00::10]:6390")]
     public void The_store_address_brackets_ipv6(string host, int port, string expected) =>

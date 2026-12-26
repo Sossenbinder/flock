@@ -47,6 +47,9 @@ public interface ISchedulerObserver
 public sealed record ShardExecution(int ExitCode, string? TrxPath, string? Output)
 {
     public bool Succeeded => ExitCode == 0;
+
+    /// <summary>This host cannot run the shard (its project does not build here, a runtime is missing): only another host is worth a retry.</summary>
+    public bool CannotRunHere { get; init; }
 }
 
 public enum AttemptOutcome
@@ -77,7 +80,11 @@ public sealed record ShardAttempt(
     int? ExitCode,
     string? TrxPath,
     string? Output,
-    IReadOnlyList<string>? RetriedTests = null);
+    IReadOnlyList<string>? RetriedTests = null)
+{
+    /// <summary>See <see cref="ShardExecution.CannotRunHere"/>.</summary>
+    public bool CannotRunHere { get; init; }
+}
 
 /// <summary>A queued retry: its attempt number and, for a partial retry, the tests it runs (null: the whole shard).</summary>
 public sealed record RetryPlan(int Attempt, IReadOnlyList<string>? Tests);
@@ -249,6 +256,9 @@ public sealed class Scheduler(
             var hostLost = attempt.Outcome == AttemptOutcome.HostLost;
             var failed = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut;
             var retry = !ct.IsCancellationRequested && (hostLost || (failed && item.Failures + 1 < _options.MaxAttempts));
+            if (attempt.CannotRunHere)
+                lock (run.Gate)
+                    retry = retry && run.Alive.Any(h => h != host.Name);
             // A lost attempt says nothing about the tests, so it is repeated as it was; a failed one narrows to its
             // failed tests when the TRX allows it.
             var nextTests = hostLost ? item.Tests
@@ -317,7 +327,10 @@ public sealed class Scheduler(
             // A filter that matched nothing exits 0 too; a partial retry passes only if every retried test ran.
             if (outcome == AttemptOutcome.Passed && tests is not null && Retry.CheckCoverage(r.TrxPath, tests) is { } gap)
                 (outcome, output) = (AttemptOutcome.Failed, gap);
-            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, r.ExitCode, r.TrxPath, output, tests);
+            return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, r.ExitCode, r.TrxPath, output, tests)
+            {
+                CannotRunHere = r.CannotRunHere,
+            };
         }
         catch (HostLostException ex) when (!ct.IsCancellationRequested)
         {

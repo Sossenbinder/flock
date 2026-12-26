@@ -16,7 +16,7 @@ namespace Flock.Fleet;
 public sealed record ImageOffer(string Ref, string Id, long Size, string Platform, DateTimeOffset Used = default, string? Digest = null);
 
 /// <summary>
-/// Docker images from a peer instead of the registry (docs/fleet-design.md, "Networking"). While an agent works on a run it
+/// Docker images from a peer instead of the registry (docs/architecture.md, "Networking"). While an agent works on a run it
 /// notes the images of the containers the repository's tests and warm environment create (Testcontainers' and Aspire's
 /// labels tell them from anything else on that Docker daemon). A machine that lacks one of them gets it from a peer: that
 /// peer's <c>docker save</c> streamed over the cluster into its own <c>docker load</c>, nothing on disk in between. Best

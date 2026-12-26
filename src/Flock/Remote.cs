@@ -143,8 +143,11 @@ public sealed class Remote
                 cd "$FLOCK_HOME/$WORKDIR" || __flock_exit 97
                 CMD=( "${CMD[@]//"$RUN_DIR_TOKEN"/"$RUN_DIR"}" )
                 CMD=( "${CMD[@]//"$FLOCK_HOME_TOKEN"/"$FLOCK_HOME"}" )
-                setsid -w bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
-                  "$PIDFILE" "$CANCEL" "${CMD[@]}" > "$LOG" 2>&1 < /dev/null &
+                # A shell starts background commands with SIGINT and SIGQUIT ignored, and everything below them inherits that:
+                # tests that interrupt a child process would fail here and pass under a plain dotnet test.
+                ( trap - INT QUIT
+                  exec setsid -w bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
+                    "$PIDFILE" "$CANCEL" "${CMD[@]}" ) > "$LOG" 2>&1 < /dev/null &
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
                 rm -f "$PIDFILE"
@@ -285,6 +288,8 @@ public sealed class Remote
             BASE="$FLOCK_HOME/$REPO"
             mkdir -p "$BASE" || exit 1
             [ -d "$BASE/mirror.git" ] || git init -q --bare "$BASE/mirror.git"
+            # A push from a shallow clone (git clone --depth 1) is refused without this.
+            [ "$(git -C "$BASE/mirror.git" config receive.shallowUpdate)" = true ] || git -C "$BASE/mirror.git" config receive.shallowUpdate true
             """);
         return await RunScriptAsync(script, ct);
     }

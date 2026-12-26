@@ -31,7 +31,7 @@ public static class Housekeeping
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
     }
 
-    /// <summary>How long the client keeps TRX files (12 MB per NEXT run); summaries, timings and the UI's history stay.</summary>
+    /// <summary>How long the client keeps TRX files (12 MB per run for about 5,900 tests); summaries, timings and the UI's history stay.</summary>
     public static readonly TimeSpan KeepTrx = TimeSpan.FromDays(30);
 
     /// <summary>Deletes the TRX files of runs older than <see cref="KeepTrx"/> under a repository's <c>.flock/runs</c>. Returns how many.</summary>

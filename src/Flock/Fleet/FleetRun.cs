@@ -465,7 +465,7 @@ public static class FleetRun
                 else if (raw.Type is EventTypes.BuildFinished)
                     log($"[{raw.Host}] built {raw.Project} ({raw.DurationSeconds:0} s)");
                 else if (raw.Type is EventTypes.BuildFailed)
-                    log($"[{raw.Host}] build of {raw.Project} failed");
+                    log($"[{raw.Host}] build of {raw.Project} failed" + (raw.Error is null ? "" : $": {MissingRuntime.Describe(raw.Error) ?? RemoteHostExecutor.FirstError(raw.Error)}"));
                 else if (raw.Type is EventTypes.EnvReused or EventTypes.EnvReady or EventTypes.EnvFailed or EventTypes.EnvStarting)
                     log($"[{raw.Host}] environment {raw.EnvKey}: {raw.Type switch { EventTypes.EnvReused => $"warm, reused (AppHost up {WarmEnvironment.FormatUptime(raw.UptimeSeconds)})", EventTypes.EnvReady => $"started ({raw.DurationSeconds:0} s)", EventTypes.EnvStarting => "starting", _ => $"failed: {raw.Error?.Split('\n')[0]}" }}");
                 else if (raw.Type == EventTypes.RunCancelled)

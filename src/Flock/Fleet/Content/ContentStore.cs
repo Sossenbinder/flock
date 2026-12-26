@@ -63,7 +63,7 @@ public sealed record ContentRead(string Id, long Offset, int Max = 0);
 public sealed record PutResult(string[] Completed, string[] Restart);
 
 /// <summary>
-/// A machine's content-addressed store (docs/fleet-design.md, "Code and results"): <c>&lt;flock home&gt;/store/objects/ab/cdef…</c>,
+/// A machine's content-addressed store (docs/architecture.md, "Code and results"): <c>&lt;flock home&gt;/store/objects/ab/cdef…</c>,
 /// one file per blob, named by its <see cref="ContentId"/>. Shared by every repository and worktree of the machine.
 /// A blob arrives in order, chunk by chunk, into <c>tmp/&lt;id&gt;.&lt;writer&gt;</c>; it enters the store only once
 /// its id checks out, so whatever is in <c>objects/</c> is complete and correct. Thread-safe.

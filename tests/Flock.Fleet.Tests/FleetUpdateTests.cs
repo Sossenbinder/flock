@@ -44,12 +44,12 @@ public sealed class FleetUpdateTests : IDisposable
     {
         var fleetFile = _dir.Combine("fleet.json");
         Assert.Empty(MachineRegistry.Load(fleetFile));
-        MachineRegistry.Upsert(fleetFile, new RegisteredMachine("desktop", "stefan@10.0.0.2", ["10.0.0.2"], "/repos/next"));
-        MachineRegistry.Upsert(fleetFile, new RegisteredMachine("server", "stefan@server"));
-        MachineRegistry.Upsert(fleetFile, new RegisteredMachine("desktop", "ssh://stefan@10.0.0.2:22"));
+        MachineRegistry.Upsert(fleetFile, new RegisteredMachine("desktop", "dev@10.0.0.2", ["10.0.0.2"], "/repos/shop"));
+        MachineRegistry.Upsert(fleetFile, new RegisteredMachine("server", "dev@server"));
+        MachineRegistry.Upsert(fleetFile, new RegisteredMachine("desktop", "ssh://dev@10.0.0.2:22"));
         var all = MachineRegistry.Load(fleetFile);
         Assert.Equal(["desktop", "server"], all.Select(m => m.Name));
-        Assert.Equal(("ssh://stefan@10.0.0.2:22", "/repos/next", "10.0.0.2"), (all[0].Ssh, all[0].Repo, all[0].Sans!.Single()));
+        Assert.Equal(("ssh://dev@10.0.0.2:22", "/repos/shop", "10.0.0.2"), (all[0].Ssh, all[0].Repo, all[0].Sans!.Single()));
         Assert.Equal(_dir.Combine("machines.json"), MachineRegistry.PathFor(fleetFile));
     }
 

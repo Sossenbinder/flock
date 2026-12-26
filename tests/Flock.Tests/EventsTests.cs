@@ -13,8 +13,8 @@ public sealed class EventsTests : IDisposable
     {
         Type = EventTypes.RunStarted,
         RunId = runId,
-        Repo = "/home/u/NEXT",
-        RepoName = "NEXT",
+        Repo = "/home/u/Shop",
+        RepoName = "Shop",
         Commit = "0ba1ddbf4390aa",
         PlanFile = "/home/u/plan.json",
         Hosts = [new RunHostInfo("desktop", "u@10.0.0.2", 2), new RunHostInfo("local", null, 1)],
@@ -38,7 +38,7 @@ public sealed class EventsTests : IDisposable
             new() { Type = EventTypes.RunFinished, Outcome = "failed", ExitCode = 1, DurationSeconds = 12 },
         ];
 
-        using (var log = RunEventLog.Create(_state.Path, "r1", "/home/u/NEXT", "NEXT"))
+        using (var log = RunEventLog.Create(_state.Path, "r1", "/home/u/Shop", "Shop"))
         {
             foreach (var e in written)
                 log.Append(e);
@@ -59,7 +59,7 @@ public sealed class EventsTests : IDisposable
         Assert.DoesNotContain("\"slot\"", firstLine);
 
         var meta = new RunStore(_state.Path).ReadMeta("r1")!;
-        Assert.Equal(("r1", "NEXT", "0ba1ddbf4390aa", RunStates.Failed, Environment.ProcessId), (meta.RunId, meta.RepoName, meta.Commit, meta.State, meta.Pid));
+        Assert.Equal(("r1", "Shop", "0ba1ddbf4390aa", RunStates.Failed, Environment.ProcessId), (meta.RunId, meta.RepoName, meta.Commit, meta.State, meta.Pid));
         Assert.NotNull(meta.FinishedAt);
     }
 

@@ -22,7 +22,8 @@ public sealed record TestCaseResult(string Name, string? ClassName, string Outco
 /// The test run did not finish: the test host crashed or the run was aborted, so tests may be missing from
 /// <see cref="Tests"/>.
 /// </param>
-public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests, bool Aborted = false)
+/// <param name="Adapter">What ran the tests, as the TRX names it (<c>executor://…/xunit.v3/3.2.2</c>).</param>
+public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests, bool Aborted = false, string? Adapter = null)
 {
     public int Passed => Tests.Count(t => t.Outcome == "Passed");
     public int Failed => Tests.Count(t => IsFailure(t.Outcome));
@@ -90,7 +91,14 @@ public static partial class Trx
             || (int?)summary?.Element(ns + "Counters")?.Attribute("aborted") > 0
             || summary?.Descendants(ns + "RunInfo").Any(i => AbortedMarker().IsMatch(i.Value)) == true
             || summary?.Element(ns + "Output")?.Element(ns + "StdOut")?.Value is { } stdout && AbortedMarker().IsMatch(stdout);
-        return new TrxReport(tests, aborted);
+        return new TrxReport(tests, aborted, root.Descendants(ns + "TestMethod").Select(m => (string?)m.Attribute("adapterTypeName")).FirstOrDefault());
+    }
+
+    /// <summary>Written by TUnit, as its TRX names the adapter.</summary>
+    public static bool IsTUnit(string path)
+    {
+        try { return File.ReadAllText(path).Contains("executor://TUnit", StringComparison.Ordinal); }
+        catch (IOException) { return false; }
     }
 
     // Some adapters write "Namespace.Class, Assembly, Version=..."; keep the type name only.
@@ -299,11 +307,12 @@ public static class Results
                 w.WriteLine($"  {t.Name}  [{t.Shard}]");
         }
 
-        foreach (var x in s.Shards.Where(x => x.Error is not null))
+        // Shards that failed for one reason (a project that does not build, a missing runtime) say it once.
+        foreach (var g in s.Shards.Where(x => x.Error is not null).GroupBy(x => (x.Host, x.Error)))
         {
             w.WriteLine();
-            w.WriteLine($"{x.Id} on {x.Host}:");
-            foreach (var line in x.Error!.Split('\n').TakeLast(30))
+            w.WriteLine($"{string.Join(", ", g.Select(x => x.Id))} on {g.Key.Host}:");
+            foreach (var line in g.Key.Error!.Split('\n').TakeLast(30))
                 w.WriteLine($"  {line.TrimEnd()}");
         }
 

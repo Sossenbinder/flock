@@ -59,12 +59,12 @@ public sealed class AutoPlanTests
     [Fact]
     public void Start_up_never_outweighs_the_work_of_a_shard()
     {
-        // NEXT's Cloud.Tests as measured: 49 s start-up, 0.276 s of wall per class second, 4,096 class seconds.
+        // A large project as measured: 49 s start-up, 0.276 s of wall per class second, 4,096 class seconds.
         var classes = Enumerable.Range(1, 100).ToDictionary(i => $"Ns.C{i:000}", _ => 40.96);
-        var timings = Timings("Cloud.Tests", classes, (334.7, 1018.646), (240.5, 725.397), (357, 1061.899), (393, 1289.95));
-        Assert.Equal(6, AutoPlan.Build("Demo", new RepoSettings(), ["Cloud.Tests.csproj"], timings).Plan.Shards.Count);
+        var timings = Timings("Shop.Tests", classes, (334.7, 1018.646), (240.5, 725.397), (357, 1061.899), (393, 1289.95));
+        Assert.Equal(6, AutoPlan.Build("Demo", new RepoSettings(), ["Shop.Tests.csproj"], timings).Plan.Shards.Count);
         // A 60 s target with 49 s of start-up: shards still get 49 s of work each, not 11 s.
-        Assert.Equal(24, AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 60), ["Cloud.Tests.csproj"], timings).Plan.Shards.Count);
+        Assert.Equal(24, AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 60), ["Shop.Tests.csproj"], timings).Plan.Shards.Count);
     }
 
     [Fact]
@@ -122,6 +122,24 @@ public sealed class AutoPlanTests
         Assert.False(TestProjectFinder.Evaluated(Json("", assets)));
         Assert.Null(TestProjectFinder.Evaluated("not json"));
     }
+
+    [Fact]
+    public void A_testing_platform_application_counts_only_where_dotnet_test_runs_the_platform()
+    {
+        const string xunitV3 = """{ "Properties": { "IsTestProject": "", "IsTestingPlatformApplication": "true", "ProjectAssetsFile": "/dev/null" } }""";
+        Assert.True(TestProjectFinder.Evaluated(xunitV3, testingPlatform: true));
+        Assert.False(TestProjectFinder.Evaluated(xunitV3));
+        Assert.False(TestProjectFinder.Evaluated("""{ "Properties": { "IsTestProject": "false", "IsTestingPlatformApplication": "true" } }""", testingPlatform: true));
+    }
+
+    [Theory]
+    [InlineData("Microsoft.NET.Test.Sdk", true)]
+    [InlineData("xunit.v3.mtp-v2", true)]
+    [InlineData("TUnit", true)]
+    [InlineData("xunit.v3.assert", false)]
+    [InlineData("NUnit.Analyzers", false)]
+    public void Before_a_restore_the_package_references_say_whether_it_is_a_test_project(string package, bool expected) =>
+        Assert.Equal(expected, TestProjectFinder.ReferencesTestPackage($$"""{ "Properties": {}, "Items": { "PackageReference": [ { "Identity": "X" }, { "Identity": "{{package}}" } ] } }"""));
 
     [Fact]
     public void Class_names_that_differ_only_in_case_stay_together_too() =>
@@ -183,16 +201,16 @@ public sealed class AutoPlanTests
         using var tmp = new TempDir();
         var run = tmp.Combine("runs", "20261216-055501-46b38c");
         Directory.CreateDirectory(Path.Combine(run, "desktop"));
-        File.WriteAllText(Path.Combine(run, "class-timings.json"), """{ "version": 1, "projects": { "Cloud.Tests": { "Cloud.Tests.Media.UploadTests": 1.75 } } }""");
-        File.Copy(TestPaths.TestData("sample.trx"), Path.Combine(run, "desktop", "Cloud.Tests-shard-1.trx"));
-        File.Copy(TestPaths.TestData("sample.trx"), Path.Combine(run, "desktop", "Cloud.Tests-shard-1.attempt2.trx"));
-        var sample = Assert.Single(TimingStore.Load(tmp.Path).Projects["Cloud.Tests"].Shards);
+        File.WriteAllText(Path.Combine(run, "class-timings.json"), """{ "version": 1, "projects": { "Shop.Tests": { "Shop.Tests.Media.UploadTests": 1.75 } } }""");
+        File.Copy(TestPaths.TestData("sample.trx"), Path.Combine(run, "desktop", "Shop.Tests-shard-1.trx"));
+        File.Copy(TestPaths.TestData("sample.trx"), Path.Combine(run, "desktop", "Shop.Tests-shard-1.attempt2.trx"));
+        var sample = Assert.Single(TimingStore.Load(tmp.Path).Projects["Shop.Tests"].Shards);
         Assert.Equal(9, sample.WallSeconds);
         Assert.True(sample.ClassSeconds > 0);
 
         // A run that covered only a sliver of the project (a filtered plan) gives no samples: its rate would be absurd.
-        File.WriteAllText(Path.Combine(run, "class-timings.json"), """{ "version": 1, "projects": { "Cloud.Tests": { "Cloud.Tests.Media.UploadTests": 1000 } } }""");
-        Assert.Empty(TimingStore.Load(tmp.Path).Projects["Cloud.Tests"].Shards);
+        File.WriteAllText(Path.Combine(run, "class-timings.json"), """{ "version": 1, "projects": { "Shop.Tests": { "Shop.Tests.Media.UploadTests": 1000 } } }""");
+        Assert.Empty(TimingStore.Load(tmp.Path).Projects["Shop.Tests"].Shards);
     }
 
     [Fact]
@@ -212,16 +230,17 @@ public sealed class AutoPlanTests
         var logged = new List<string>();
         var flockDir = repo.Combine(".flock");
         string[] both = ["A.Tests/A.Tests.csproj", "tësts/Ü.Tests.csproj"];
-        Assert.Equal(both, await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Equal(both, (await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct)).Keys.Order(StringComparer.Ordinal));
         Assert.Single(logged);
         Assert.Equal("*\n", File.ReadAllText(Path.Combine(flockDir, ".gitignore")));
-        Assert.Equal(both, await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Equal(both, (await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct)).Keys.Order(StringComparer.Ordinal));
         Assert.Single(logged);
 
         // Not valid for MSBuild: the file is read, and that answer is not kept (a restore can change it).
         File.WriteAllText(repo.Combine("Lib", "Lib.csproj"), """<Project><ItemGroup><PackageReference Include="NUnit" Version="4" /></ItemGroup>""");
         snap = await Snapshot.CreateAsync(repo.Path, Ct);
-        Assert.Equal(["A.Tests/A.Tests.csproj", "Lib/Lib.csproj", "tësts/Ü.Tests.csproj"], await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct));
+        Assert.Equal(["A.Tests/A.Tests.csproj", "Lib/Lib.csproj", "tësts/Ü.Tests.csproj"],
+            (await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct)).Keys.Order(StringComparer.Ordinal));
         Assert.Contains(logged, l => l.StartsWith("1 project file read rather than evaluated", StringComparison.Ordinal));
         var count = logged.Count;
         await TestProjectFinder.FindAsync(repo.Path, snap.Commit, flockDir, logged.Add, Ct);
@@ -231,9 +250,9 @@ public sealed class AutoPlanTests
     [Fact]
     public void Misspelled_settings_are_named()
     {
-        Assert.Equal(["shardSecond", "environment.apphost", "projects.Cloud.Tests.shard"], RepoSettingsFile.UnknownKeys("""
+        Assert.Equal(["shardSecond", "environment.apphost", "projects.Shop.Tests.shard"], RepoSettingsFile.UnknownKeys("""
             { // comment
-              "$schema": "x", "shardSecond": 100, "filter": "a", "environment": { "apphost": "x" }, "projects": { "Cloud.Tests": { "shard": 2, "requires": [] } },
+              "$schema": "x", "shardSecond": 100, "filter": "a", "environment": { "apphost": "x" }, "projects": { "Shop.Tests": { "shard": 2, "requires": [] } },
             }
             """));
         Assert.Empty(RepoSettingsFile.UnknownKeys("""{ "repoName": "a", "runsettings": "r", "requires": [], "testProjects": [], "exclude": [], "shardSeconds": 60 }"""));
@@ -266,7 +285,7 @@ public sealed class AutoPlanTests
         using var tmp = new TempDir();
         var trx = tmp.Combine("s1.trx");
         File.Copy(TestPaths.TestData("sample.trx"), trx);
-        var s1 = new Shard("s1", "src/Cloud.Tests/Cloud.Tests.csproj", "A=1", 10, ["ffmpeg"]);
+        var s1 = new Shard("s1", "src/Shop.Tests/Shop.Tests.csproj", "A=1", 10, ["ffmpeg"]);
         var crashed = new Shard("s2", "src/Other.Tests/Other.Tests.csproj", "A=2", 5);
         var passed = new Shard("s3", "src/Other.Tests/Other.Tests.csproj", "A=3", 5);
         var notRun = new Shard("s4", "src/Other.Tests/Other.Tests.csproj", "A=4", 5);
@@ -284,26 +303,26 @@ public sealed class AutoPlanTests
         // An attempt that aborted after a failure: the tests after the crash never ran, so the whole shard goes again.
         var aborted = schedule with { Attempts = [schedule.Attempts[0] with { Output = "Test Run Aborted." }, .. schedule.Attempts.Skip(1)] };
         Assert.Equal("s1", Results.RerunPlan(plan, aborted)!.Shards[0].Id);
-        Assert.Equal("FullyQualifiedName=Cloud.Tests.Media.UploadTests.Rejects_empty_file", rerun.Shards[0].Filter);
+        Assert.Equal("FullyQualifiedName=Shop.Tests.Media.UploadTests.Rejects_empty_file", rerun.Shards[0].Filter);
         Assert.Equal(["ffmpeg"], rerun.Shards[0].Requires!);
         Assert.Null(Results.RerunPlan(new TestPlan("Demo", null, [passed]), schedule));
 
-        // Only s1 left timings: Cloud.Tests gets its classes and one wall-time sample; Other.Tests nothing.
+        // Only s1 left timings: Shop.Tests gets its classes and one wall-time sample; Other.Tests nothing.
         var store = new TimingStore();
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
-        Assert.Equal(["src/Cloud.Tests/Cloud.Tests.csproj"], store.Projects.Keys);
-        Assert.Equal(9, Assert.Single(store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Shards).WallSeconds);
+        Assert.Equal(["src/Shop.Tests/Shop.Tests.csproj"], store.Projects.Keys);
+        Assert.Equal(9, Assert.Single(store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Shards).WallSeconds);
 
         // A rerun (or any plan from elsewhere) adds classes but never drops or shrinks them, nor replaces the samples.
-        store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes["Cloud.Tests.Gone"] = 1;
-        store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes["Cloud.Tests.Media.UploadTests"] = 300;
-        store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Shards = [new(100, 50)];
+        store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Classes["Shop.Tests.Gone"] = 1;
+        store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Classes["Shop.Tests.Media.UploadTests"] = 300;
+        store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Shards = [new(100, 50)];
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule), wholeProjects: false);
-        Assert.Contains("Cloud.Tests.Gone", store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes.Keys);
-        Assert.Equal(300, store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes["Cloud.Tests.Media.UploadTests"]);
-        Assert.Equal(100, Assert.Single(store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Shards).WallSeconds);
+        Assert.Contains("Shop.Tests.Gone", store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Classes.Keys);
+        Assert.Equal(300, store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Classes["Shop.Tests.Media.UploadTests"]);
+        Assert.Equal(100, Assert.Single(store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Shards).WallSeconds);
         store.Record(plan.Shards, schedule, Results.ClassTimingsFrom(plan.Shards, schedule));
-        Assert.DoesNotContain("Cloud.Tests.Gone", store.Projects["src/Cloud.Tests/Cloud.Tests.csproj"].Classes.Keys);
+        Assert.DoesNotContain("Shop.Tests.Gone", store.Projects["src/Shop.Tests/Shop.Tests.csproj"].Classes.Keys);
     }
 
     [Fact]
@@ -325,11 +344,39 @@ public sealed class AutoPlanTests
         Assert.StartsWith("progress: 3 of 4 shards done (2 failed), 0 running", p.Line(TimeSpan.Zero));
     }
 
-    [Theory]
-    [InlineData("""{ "test": { "runner": "Microsoft.Testing.Platform" } }""", true)]
-    [InlineData("""{ "test": { "runner": "VSTest" }, /* c */ }""", false)]
-    [InlineData("""{ "sdk": { "version": "10.0.100" } }""", false)]
-    [InlineData("not json", false)]
-    public void A_repository_on_microsoft_testing_platform_is_recognized(string globalJson, bool expected) =>
-        Assert.Equal(expected, AutoPlan.SelectsTestingPlatform(globalJson));
+    [Fact]
+    public void A_project_with_several_frameworks_runs_once_per_framework_that_runs_here()
+    {
+        var frameworks = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["a/Many.Tests.csproj"] = ["net462", "net8.0", "net10.0", "net10.0-windows"], ["b/One.Tests.csproj"] = ["net10.0"],
+            ["c/Win.Tests.csproj"] = ["net48"], ["d/Unknown.Tests.csproj"] = [],
+        };
+        var timings = new TimingStore
+        {
+            Projects = { ["a/Many.Tests.csproj (net8.0)"] = new() { Classes = { ["N.A"] = 100, ["N.B"] = 100 }, Shards = [new(210, 200)] } },
+        };
+        var r = AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 120), [.. frameworks.Keys], timings, frameworks);
+        Assert.Equal(["Many.Tests-net8.0-1", "Many.Tests-net8.0-2", "Many.Tests-net10.0", "One.Tests", "Unknown.Tests"], r.Plan.Shards.Select(s => s.Id));
+        Assert.Equal(["net8.0", "net8.0", "net10.0", null, null], r.Plan.Shards.Select(s => s.Framework));
+        Assert.Contains(r.Notes, n => n.StartsWith("net462 left out", StringComparison.Ordinal));
+        Assert.Contains(r.Notes, n => n == "net48 left out, it does not run on Linux: Win.Tests");
+        // The framework survives the plan file, and reaches dotnet test.
+        var again = PlanParser.Parse(PlanParser.Serialize(r.Plan));
+        Assert.Equal(r.Plan.Shards.Select(s => s.Framework), again.Shards.Select(s => s.Framework));
+        var (cmd, _) = RemoteHostExecutor.ShardCommand(again.Shards[2], "j", "t.trx", null, null);
+        Assert.Contains("-f net10.0", string.Join(' ', cmd));
+
+        var one = AutoPlan.Build("Demo", new RepoSettings(Frameworks: ["net10.0"]), [.. frameworks.Keys], new TimingStore(), frameworks).Plan;
+        Assert.Equal(["Many.Tests-net10.0", "One.Tests", "Unknown.Tests"], one.Shards.Select(s => s.Id));
+        Assert.Contains("net48", Assert.Throws<PlanException>(() => AutoPlan.Build("Demo", new RepoSettings(), ["c/Win.Tests.csproj"], new TimingStore(), frameworks)).Message);
+        Assert.Throws<PlanException>(() => PlanParser.Parse("""{ "repoName": "R", "shards": [ { "id": "a", "project": "A.csproj", "framework": "net10.0; rm" } ] }"""));
+    }
+
+    [Fact]
+    public void A_TUnit_project_is_not_split()
+    {
+        var timings = new TimingStore { Projects = { ["T.csproj"] = new() { Whole = true, Classes = { ["N.A"] = 1000, ["N.B"] = 1000 }, Shards = [new(2000, 2000)] } } };
+        Assert.Equal("T", Assert.Single(AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 60), ["T.csproj"], timings).Plan.Shards).Id);
+    }
 }

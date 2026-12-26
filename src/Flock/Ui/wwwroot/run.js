@@ -53,7 +53,7 @@ export function apply(m, e) {
     case "codeTransferred":
       host(m, e.host).transfer = { bytes: e.bytes, seconds: e.durationSeconds, peerBytes: e.peerBytes, sources: e.sources };
       break;
-    // Fleet networking (docs/fleet-design.md decisions 34 to 42): NuGet from a peer, cluster traffic of the run.
+    // Fleet networking (docs/architecture.md decisions 34 to 42): NuGet from a peer, cluster traffic of the run.
     case "prepareStats":
       host(m, e.host).nuget = {
         downloaded: e.nugetBytes, peerBytes: e.nugetPeerBytes, peer: e.nugetPeer, peerSeconds: e.nugetPeerSeconds,
@@ -769,7 +769,7 @@ function renderList(m, span, now) {
   }).join("")}</div>`;
 }
 
-/** "Leagues.Module.Profiles.Tests-shard-2" becomes "Profiles.Tests-shard-2": the part that tells shards apart. */
+/** "Contoso.Shop.Orders.Tests-shard-2" becomes "Orders.Tests-shard-2": the part that tells shards apart. */
 function blockName(m, id) {
   const stem = projectName(m.shards.get(id)?.project);
   if (!stem || !id.startsWith(stem + "-")) return id;

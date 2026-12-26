@@ -40,7 +40,7 @@ public sealed record AddMachineOptions(
 /// <param name="KeyMatch">node.key belongs to node.crt (null: openssl is not there to tell).</param>
 /// <param name="FleetJson">Its fleet.json as it is now.</param>
 /// <param name="Mac">The MAC address of the interface its default route uses (for Wake-on-LAN).</param>
-/// <param name="Net4">That interface's IPv4 address with prefix length (<c>192.168.178.71/24</c>), for its broadcast address.</param>
+/// <param name="Net4">That interface's IPv4 address with prefix length (<c>192.0.2.71/24</c>), for its broadcast address.</param>
 public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, string? Firewall, string? DotnetPath, string? FlockHash,
     string? NodeCert, bool NodeKey = false, bool? KeyMatch = null, string? FleetJson = null, string? Mac = null, string? Net4 = null)
 {

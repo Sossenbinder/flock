@@ -21,10 +21,16 @@ public sealed record EnvironmentSpec(string AppHost, int ReadyTimeoutSeconds = E
 /// up on <c>PATH</c> (<c>ffmpeg</c>), or a path or glob (<c>~/.cache/ms-playwright/chromium-*</c>). Fleet mode never hands
 /// the shard to a machine that lacks one; SSH mode ignores it.
 /// </param>
-public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds, IReadOnlyList<string>? Requires = null)
+/// <param name="Framework">The target framework to run (<c>dotnet test -f</c>), for a project with several; null: the project's only one.</param>
+public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds, IReadOnlyList<string>? Requires = null, string? Framework = null)
 {
-    /// <summary>The csproj file name without extension; keys class-timings.json.</summary>
-    public string ProjectStem => Path.GetFileNameWithoutExtension(Project.Split('/')[^1]);
+    /// <summary>The csproj file name without extension, and the framework when the shard names one; keys class-timings.json.</summary>
+    public string ProjectStem => Path.GetFileNameWithoutExtension(Project.Split('/')[^1]) + FrameworkSuffix(Framework);
+
+    /// <summary>What <c>.flock/timings.json</c> knows the shard's tests by: a project's frameworks are timed apart.</summary>
+    public string TimingKey => Project + FrameworkSuffix(Framework);
+
+    public static string FrameworkSuffix(string? framework) => framework is null ? "" : $" ({framework})";
 }
 
 public sealed class PlanException(string message) : Exception(message);
@@ -66,6 +72,7 @@ public static partial class PlanParser
         public string? Filter { get; set; }
         public double? EstimatedSeconds { get; set; }
         public List<string?>? Requires { get; set; }
+        public string? Framework { get; set; }
     }
 
     /// <summary>The plan in the format <see cref="Parse"/> reads (docs/plan-schema.md).</summary>
@@ -75,7 +82,7 @@ public static partial class PlanParser
             plan.RepoName,
             plan.Runsettings,
             Environment = plan.Environment is { } e ? new { e.AppHost, e.ReadyTimeoutSeconds } : null,
-            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires }),
+            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Framework, s.Filter, s.EstimatedSeconds, s.Requires }),
         }, WriteOptions) + "\n";
 
     private static readonly JsonSerializerOptions WriteOptions = new()
@@ -136,11 +143,19 @@ public static partial class PlanParser
             var requires = ParseRequires(raw.Requires, "plan.requires").Concat(ParseRequires(s.Requires, $"{where}.requires"))
                 .Distinct(StringComparer.Ordinal).ToList();
             shards.Add(new Shard(s.Id, s.Project, string.IsNullOrEmpty(s.Filter) ? null : s.Filter, estimate,
-                requires.Count == 0 ? null : requires));
+                requires.Count == 0 ? null : requires, ParseFramework(s.Framework, $"{where}.framework")));
         }
 
         return new TestPlan(raw.RepoName, raw.Runsettings, shards, ParseEnvironment(raw.Environment));
     }
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9.-]*$")]
+    private static partial Regex FrameworkName();
+
+    internal static string? ParseFramework(string? framework, string what) =>
+        string.IsNullOrWhiteSpace(framework) ? null
+        : FrameworkName().IsMatch(framework.Trim()) ? framework.Trim()
+        : throw new PlanException($"{what} '{framework}' is not a target framework such as net10.0");
 
     internal static IEnumerable<string> ParseRequires(List<string?>? values, string what)
     {

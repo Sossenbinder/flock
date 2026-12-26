@@ -16,7 +16,8 @@ public sealed record TestRunOptions(
     string? StateDir = null,
     RunMode Mode = RunMode.Auto,
     string? FleetFile = null,
-    int AgentWaitSeconds = 120);
+    int AgentWaitSeconds = 120,
+    IReadOnlyList<string>? Frameworks = null);
 
 /// <summary>Everything a host needs to know about the current run.</summary>
 public sealed record RunContext(
@@ -55,6 +56,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private LockLease? _lease;
     private bool _refPushed;
     private IReadOnlyDictionary<string, string>? _envVariables;
+    /// <summary>By project, when the repository runs its tests on Microsoft.Testing.Platform; null: VSTest.</summary>
+    private IReadOnlyDictionary<string, TestApp>? _testApps;
+    private readonly Dictionary<(string Project, string? Framework), string> _notBuilt = [];
     private readonly Dictionary<string, int> _shardIndex = run.Plan.Shards
         .Select((s, i) => (s.Id, i)).ToDictionary(x => x.Id, x => x.i, StringComparer.Ordinal);
 
@@ -119,8 +123,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// <summary>
     /// Keeps the snapshot's commit out of the build. Since .NET 8 the SDK stamps the git commit into every assembly
     /// (<c>InformationalVersion</c> "1.0.0+&lt;sha&gt;") and its SourceLink data. Every flock run snapshots a new commit,
-    /// even when nothing changed, so every project of the graph recompiled on every run: NEXT's Cloud.Tests took 61 s
-    /// after checking out an identical tree, 2 s with these properties (docs/fleet-design.md).
+    /// even when nothing changed, so every project of the graph recompiled on every run: one large project took 61 s
+    /// after checking out an identical tree, 2 s with these properties (docs/architecture.md).
     /// </summary>
     public static readonly IReadOnlyList<string> BuildProperties =
     [
@@ -149,17 +153,19 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
 
     private async Task BuildTestsAsync(CancellationToken ct)
     {
-        var projects = run.Plan.Shards.Select(s => s.Project).Distinct(StringComparer.Ordinal).ToList();
+        var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
+        var projects = targets.Select(t => t.Project).ToList();
         for (var i = 0; i < projects.Count; i++)
         {
+            var label = projects[i] + Shard.FrameworkSuffix(targets[i].Framework);
             var sw = Stopwatch.StartNew();
-            log($"[{Name}] building {projects[i]}");
+            log($"[{Name}] building {label}");
             events?.Append(new RunEvent { Type = EventTypes.BuildStarted, Host = Name, Project = projects[i] });
             JobResult build;
             try
             {
                 build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", WorkDir,
-                    ["dotnet", "build", projects[i], "-c", "Release", .. BuildProperties], files: null, ct);
+                    ["dotnet", "build", projects[i], "-c", "Release", .. (string[])(targets[i].Framework is { } f ? ["-f", f] : []), .. BuildProperties], files: null, ct);
             }
             catch (Exception ex)
             {
@@ -178,33 +184,108 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                     Type = EventTypes.BuildFailed, Host = Name, Project = projects[i],
                     DurationSeconds = Seconds(sw.Elapsed), ExitCode = build.ExitCode, Error = error,
                 });
-                throw new InvalidOperationException($"build of {projects[i]} failed (exit {build.ExitCode}):\n{error}");
+                var reason = MissingRuntime.Describe(build.OutputTail);
+                _notBuilt[targets[i]] = $"build of {label} failed (exit {build.ExitCode}): {reason ?? "\n" + error}";
+                // One project that does not build here fails its own shards; a host where nothing builds is no use to the run.
+                if (_notBuilt.Count == targets.Count)
+                    throw new InvalidOperationException(_notBuilt[targets[0]]);
+                log($"[{Name}] could not build {label}, its shards fail here: {reason ?? FirstError(error)}");
+                continue;
             }
-            log($"[{Name}] built {projects[i]} ({sw.Elapsed.TotalSeconds:0} s)");
+            log($"[{Name}] built {label} ({sw.Elapsed.TotalSeconds:0} s)");
             events?.Append(new RunEvent
             {
                 Type = EventTypes.BuildFinished, Host = Name, Project = projects[i], DurationSeconds = Seconds(sw.Elapsed),
             });
         }
+        _testApps = await TestAppsAsync(targets.Where(t => !_notBuilt.ContainsKey(t)).Select(t => t.Project).Distinct(StringComparer.Ordinal).ToList(), ct);
+    }
+
+    /// <summary>
+    /// What <c>dotnet test</c> will run the built projects with: null for VSTest, else each project's test framework, from the
+    /// packages its restore resolved.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, TestApp>?> TestAppsAsync(IReadOnlyList<string> projects, CancellationToken ct)
+    {
+        var globalJson = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", WorkDir)
+            .Line("""cd "$FLOCK_HOME/$WORKDIR" && if [ -f global.json ]; then cat global.json; fi"""), ct);
+        if (!globalJson.Ok || !TestingPlatform.Selected(globalJson.StdOut))
+            return null;
+        var apps = new Dictionary<string, TestApp>(StringComparer.Ordinal);
+        foreach (var project in projects)
+        {
+            var script = remote.NewScript().Var("WORKDIR", WorkDir).Var("PROJECT", project).Var("PATTERN", TestingPlatform.PackagePattern).Line("""
+                cd "$FLOCK_HOME/$WORKDIR" || exit 1
+                ASSETS="$(dotnet msbuild "$PROJECT" -nologo -getProperty:ProjectAssetsFile)" || exit 1
+                grep -oE "$PATTERN" "$ASSETS" | sort -u
+                """);
+            var app = TestingPlatform.Describe((await remote.RunScriptAsync(script, ct)).StdOut.Split('\n'));
+            apps[project] = app;
+            if (!app.Trx)
+                log($"[{Name}] {project} cannot write a TRX file, so its results are read from the console output: its tests are not timed or split, and a failed " +
+                    "shard runs again whole. The package Microsoft.Testing.Extensions.TrxReport changes that");
+        }
+        return apps;
     }
 
     public async Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct)
     {
         if (_lease is null)
             throw new InvalidOperationException("host is not prepared");
+        if (_notBuilt.TryGetValue((shard.Project, shard.Framework), out var notBuilt))
+            return new ShardExecution(1, null, notBuilt) { CannotRunHere = true };
 
         var job = $"{Name}.{shard.Id}.a{attempt}";
         var trx = attempt == 1 ? $"{shard.Id}.trx" : $"{shard.Id}.attempt{attempt}.trx";
-        var (command, files) = ShardCommand(shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings);
+        var app = _testApps?.GetValueOrDefault(shard.Project);
+        IReadOnlyList<string> command;
+        IReadOnlyDictionary<string, string>? files;
+        try
+        {
+            (command, files) = app is null
+                ? ShardCommand(shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings)
+                : TestingPlatform.ShardCommand(app, shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings);
+        }
+        catch (PlanException ex)
+        {
+            return new ShardExecution(ExitCodes.Usage, null, ex.Message);
+        }
         var environment = ShardEnvironment(_envVariables, run.RunId, _shardIndex[shard.Id], attempt, extraEnvironment);
+        if (app is { Trx: false }) // its output is read
+            environment = new Dictionary<string, string>(environment, StringComparer.Ordinal) { ["DOTNET_CLI_UI_LANGUAGE"] = "en" };
 
         var result = await remote.RunJobAsync(run.RunId, job, WorkDir, command, files, ct, environment);
         if (result.HostLost)
             throw new HostLostException(result.OutputTail);
 
         var localTrx = Path.Combine(run.LocalRunDir, Name, trx);
-        var fetched = await remote.FetchAsync(run.RunId, trx, localTrx, ct);
+        var fetched = app is { Trx: false }
+            ? await ResultsFromConsoleAsync(job, localTrx, ct)
+            : await remote.FetchAsync(run.RunId, trx, localTrx, ct);
+        if (result.ExitCode != 0 && MissingRuntime.Describe(result.OutputTail) is { } missing && NoResults(fetched ? localTrx : null))
+            return new ShardExecution(result.ExitCode, null, missing) { CannotRunHere = true };
         return new ShardExecution(result.ExitCode, fetched ? localTrx : null, result.ExitCode == 0 ? null : result.OutputTail);
+    }
+
+    private static bool NoResults(string? trx)
+    {
+        if (trx is null)
+            return true;
+        try { return !Trx.Load(trx).Tests.Any(); }
+        catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { return true; }
+    }
+
+    private async Task<bool> ResultsFromConsoleAsync(string job, string localTrx, CancellationToken ct)
+    {
+        var console = localTrx + ".log";
+        if (!await remote.FetchAsync(run.RunId, $"{job}.log", console, ct))
+            return false;
+        var results = TestingPlatform.TrxFromConsole(await File.ReadAllTextAsync(console, ct));
+        File.Delete(console);
+        if (results is null)
+            return false;
+        await File.WriteAllTextAsync(localTrx, results, ct);
+        return true;
     }
 
     /// <summary>
@@ -230,6 +311,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         Shard shard, string job, string trxFileName, string? planRunsettings, string? baseRunsettings)
     {
         List<string> cmd = ["dotnet", "test", shard.Project, "--no-build", "-c", "Release"];
+        if (shard.Framework is not null)
+            cmd.AddRange(["-f", shard.Framework]);
         Dictionary<string, string>? files = null;
         if (shard.Filter is not null)
         {
@@ -267,6 +350,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 _lease = null;
             }
         }
+    }
+
+    /// <summary>The first compiler or MSBuild error of a build's output, else its last line.</summary>
+    internal static string FirstError(string output)
+    {
+        var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        return lines.FirstOrDefault(l => l.Contains(": error ", StringComparison.Ordinal)) ?? lines.LastOrDefault() ?? "no output";
     }
 
     private static string Tail(string text, int lines) => string.Join('\n', text.Split('\n').TakeLast(lines));
@@ -479,7 +569,7 @@ public static class TestCommand
             Log($"snapshot {snapshot.Commit[..12]} (run {runId})");
             if (plan is null)
             {
-                var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, Log, ct);
+                var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, Log, ct, o.Frameworks);
                 plan = auto.Plan;
                 Log($"plan: {Scheduler.Plural(plan.Shards.Count, "shard")} from {Scheduler.Plural(plan.Shards.Select(x => x.Project).Distinct().Count(), "test project")}" +
                     (File.Exists(Path.Combine(repoRoot, RepoSettings.FileName)) ? $" ({RepoSettings.FileName})" : ""));
@@ -542,7 +632,7 @@ public static class TestCommand
             PlanFile = Path.GetFullPath(o.PlanPath ?? planPath),
             ResultsDir = localRunDir,
             Hosts = hosts.Select(h => new RunHostInfo(h.Name, h.Ssh, h.Slots)).ToList(),
-            Shards = plan.Shards.Select(s => new RunShardInfo(s.Id, s.Project, s.EstimatedSeconds)).ToList(),
+            Shards = plan.Shards.Select(s => new RunShardInfo(s.Id, s.Project, s.EstimatedSeconds, s.Framework)).ToList(),
             EnvKey = envKey,
             Mode = fleet is null ? null : "fleet",
         });
@@ -664,7 +754,7 @@ public static class TestCommand
         async Task<int> SummarizeAsync(ScheduleResult schedule, List<HostSummary> hostSummaries)
         {
             if (schedule.Hosts.All(h => !h.Prepared) && !schedule.Cancelled)
-                Log("every host failed to prepare");
+                Log(schedule.Hosts.Count == 1 ? "nothing ran" : "no host could prepare the run, so nothing ran");
 
             summary = Results.Summarize(runId, snapshot.Commit, plan.Shards, schedule, started.Elapsed, localRunDir, hostSummaries);
             var timings = Results.ClassTimingsFrom(plan.Shards, schedule);

@@ -13,6 +13,7 @@ doctor.SetAction((parse, ct) => Doctor.RunAsync(parse.GetValue(hostsOption), Con
 
 var planOption = new Option<string?>("--plan") { Description = "Shard plan JSON (docs/plan-schema.md); default: made from the repository's test projects, .flock.json and earlier runs' timings" };
 var jsonOption = new Option<bool>("--json") { Description = "Print the summary as JSON and write summary.json" };
+var frameworkOption = new Option<string[]>("--framework", "-f") { Description = "Only these target frameworks, e.g. -f net10.0 (default: each one that runs on Linux)" };
 var hostOption = new Option<string?>("--host") { Description = "Only use these hosts (comma-separated names)" };
 var busyOption = new Option<bool>("--include-busy") { Description = "Also use hosts whose load is at or above 0.75 x CPUs" };
 
@@ -29,13 +30,9 @@ var agentWaitOption = new Option<int>("--agent-wait")
     Description = "Fleet: give up when no agent has been in the run for this many seconds",
     DefaultValueFactory = _ => 120,
 };
-// Before fleet protocol 5 these chose how agents got the code; they are accepted, hidden, and say so.
-var clientAdvertiseOption = new Option<string?>("--advertise") { Hidden = true };
-var pushOption = new Option<bool>("--push") { Hidden = true };
-var clientPortOption = new Option<int?>("--client-port") { Hidden = true };
 var test = new Command("test", "Run the repository's tests across the fleet, the SSH hosts or this machine")
 {
-    planOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption, clientAdvertiseOption, clientPortOption, pushOption,
+    planOption, frameworkOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, agentWaitOption,
 };
 test.Validators.Add(r =>
 {
@@ -47,8 +44,6 @@ test.Validators.Add(r =>
 test.SetAction((parse, ct) =>
 {
     var hostNames = HostNames(parse.GetValue(hostOption));
-    if (parse.GetValue(pushOption) || parse.GetValue(clientPortOption) is not null || parse.GetValue(clientAdvertiseOption) is not null)
-        Console.Error.WriteLine("flock: note: --push, --client-port and --advertise no longer do anything: code and results travel over the fleet's own connections");
     var options = new TestRunOptions(
         parse.GetValue(planOption),
         parse.GetValue(jsonOption),
@@ -60,7 +55,8 @@ test.SetAction((parse, ct) =>
             : parse.GetValue(localOption) ? RunMode.Local
             : RunMode.Auto,
         FleetFile: parse.GetValue(fleetFileOption),
-        AgentWaitSeconds: parse.GetValue(agentWaitOption));
+        AgentWaitSeconds: parse.GetValue(agentWaitOption),
+        Frameworks: parse.GetValue(frameworkOption));
     return TestCommand.RunAsync(options, Console.Out, Console.Error, ct);
 });
 

@@ -19,17 +19,17 @@ public sealed class UiServerTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         // The test process plays the flock test process: meta.json carries our pid, so the run counts as active.
-        _log = RunEventLog.Create(_state.Path, RunId, "/home/u/NEXT", "NEXT");
+        _log = RunEventLog.Create(_state.Path, RunId, "/home/u/Shop", "Shop");
         _log.Append(new RunEvent
         {
-            Type = EventTypes.RunStarted, RunId = RunId, Repo = "/home/u/NEXT", RepoName = "NEXT", Commit = "0ba1ddbf4390",
+            Type = EventTypes.RunStarted, RunId = RunId, Repo = "/home/u/Shop", RepoName = "Shop", Commit = "0ba1ddbf4390",
             Hosts = [new RunHostInfo("local", null, 1)],
             Shards = [new RunShardInfo("s1", "src/A/A.csproj", 10), new RunShardInfo("s2", "src/A/A.csproj", 5)],
         });
         _log.Append(new RunEvent { Type = EventTypes.HostJoined, Host = "local", Slots = 1 });
         _log.Append(new RunEvent { Type = EventTypes.ShardQueued, Shard = "s1", Attempt = 1 });
 
-        var finished = RunEventLog.Create(_state.Path, "20261208-200000-aaaaaa", "/home/u/NEXT", "NEXT");
+        var finished = RunEventLog.Create(_state.Path, "20261208-200000-aaaaaa", "/home/u/Shop", "Shop");
         finished.Finish(RunStates.Passed);
         finished.Dispose();
 
@@ -127,7 +127,7 @@ public sealed class UiServerTests : IAsyncLifetime
         using var doc = JsonDocument.Parse(await _http.GetStringAsync($"/api/runs/{RunId}/shards/s2/failures", Ct));
 
         var test = Assert.Single(doc.RootElement.GetProperty("tests").EnumerateArray());
-        Assert.Equal("Cloud.Tests.Media.UploadTests.Rejects_empty_file", test.GetProperty("name").GetString());
+        Assert.Equal("Shop.Tests.Media.UploadTests.Rejects_empty_file", test.GetProperty("name").GetString());
         Assert.StartsWith("Assert.Equal() Failure", test.GetProperty("message").GetString());
         Assert.Contains("UploadTests.cs:line 42", test.GetProperty("stackTrace").GetString());
         Assert.Equal(HttpStatusCode.NotFound, (await _http.GetAsync($"/api/runs/{RunId}/shards/s1/failures", Ct)).StatusCode);
@@ -199,7 +199,7 @@ public sealed class UiServerTests : IAsyncLifetime
         _log.Append(new RunEvent { Type = EventTypes.ShardStarted, Host = "desktop", Shard = "s2", Attempt = 1, Slot = 2 });
         _log.Append(new RunEvent { Type = EventTypes.ShardFinished, Host = "desktop", Shard = "s2", Attempt = 1, Outcome = "passed" });
         var snapshot = new FleetSnapshot("home-p3", "10.0.0.5:6390", null, [Machine("desktop", 1, transient: true), Machine("server", 0)],
-            [new FleetRunRow(RunId, "NEXT", DateTimeOffset.UtcNow), new FleetRunRow("20261208-220000-bbbbbb", "Other", DateTimeOffset.UtcNow)]);
+            [new FleetRunRow(RunId, "Shop", DateTimeOffset.UtcNow), new FleetRunRow("20261208-220000-bbbbbb", "Other", DateTimeOffset.UtcNow)]);
         await using var app = UiServer.Build(new UiOptions(Port: 0, StateDir: _state.Path) { Fleet = new FakeFleet(snapshot) });
         await app.StartAsync(Ct);
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{UiServer.BoundPort(app)}") };

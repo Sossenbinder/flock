@@ -42,7 +42,7 @@ public sealed record FleetConfig(
 {
     /// <summary>
     /// Not Orleans' own defaults (11111, 30000): those are what <c>UseLocalhostClustering()</c> binds, so a repository
-    /// whose tests start an Orleans silo that way (NEXT's Cloud.Tests) would fail on every machine running an agent.
+    /// whose tests start an Orleans silo that way would fail on every machine running an agent.
     /// </summary>
     public const int DefaultSiloPort = 11311;
     public const int DefaultGatewayPort = 30311;
@@ -153,7 +153,7 @@ public sealed record FleetConfig(
             // Orleans 10 holds back a death vote while the connection to the suspect saw a message within
             // probe cycle × missed probes (36 s here). That guards against GC pauses on busy servers; in a home fleet a
             // machine that stops answering is far more likely asleep, and a paused machine would stay "alive" for
-            // that whole window with the run's shards stuck on it (docs/fleet-design.md, decision 7).
+            // that whole window with the run's shards stuck on it (docs/architecture.md, decision 7).
             o.EnableConnectionLivenessCheck = false;
         });
         silo.Services.Configure<GrainCollectionOptions>(o => o.CollectionAge = TimeSpan.FromMinutes(30));

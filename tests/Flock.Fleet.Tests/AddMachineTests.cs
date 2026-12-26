@@ -9,7 +9,7 @@ public sealed class AddMachineTests : IDisposable
     public void Dispose() => _dir.Dispose();
 
     [Theory]
-    [InlineData("stefan@192.168.178.71", "192.168.178.71")]
+    [InlineData("dev@192.0.2.71", "192.0.2.71")]
     [InlineData("desktop", "desktop")]
     [InlineData("ssh://dev@127.0.0.1:2222", "127.0.0.1")]
     [InlineData("ssh://dev@[fe80::1]:2222", "fe80::1")]
@@ -19,8 +19,8 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void The_probe_is_read_from_key_value_lines()
     {
-        var p = MachineProbe.Parse("user=stefan\nusersystemd=yes\nlinger=no\nfirewall=firewalld\nflockhash=abc\nnoise\n");
-        Assert.Equal("stefan", p.User);
+        var p = MachineProbe.Parse("user=dev\nusersystemd=yes\nlinger=no\nfirewall=firewalld\nflockhash=abc\nnoise\n");
+        Assert.Equal("dev", p.User);
         Assert.True(p.UserSystemd);
         Assert.False(p.Linger);
         Assert.Equal("firewalld", p.Firewall);
@@ -32,11 +32,11 @@ public sealed class AddMachineTests : IDisposable
     public void Root_steps_are_printed_for_linger_and_the_firewall_and_nothing_else()
     {
         static IReadOnlyList<RootStep> For(MachineProbe p, bool firewall = true) => AddMachine.RootStepsFor(p, 11111, 30000, firewall);
-        var steps = For(new MachineProbe("stefan", true, false, "firewalld", null, null, null));
-        Assert.Contains(steps, s => s.Command == "sudo loginctl enable-linger stefan");
+        var steps = For(new MachineProbe("dev", true, false, "firewalld", null, null, null));
+        Assert.Contains(steps, s => s.Command == "sudo loginctl enable-linger dev");
         Assert.Contains(steps, s => s.Command.Contains("--add-port=11111/tcp --add-port=30000/tcp"));
-        Assert.Empty(For(new MachineProbe("stefan", true, true, null, null, null, null)));
-        Assert.Empty(For(new MachineProbe("stefan", true, true, "ufw", null, null, null), firewall: false)); // its ports answered
+        Assert.Empty(For(new MachineProbe("dev", true, true, null, null, null, null)));
+        Assert.Empty(For(new MachineProbe("dev", true, true, "ufw", null, null, null), firewall: false)); // its ports answered
         Assert.Contains(For(new MachineProbe("u", true, true, "ufw", null, null, null)),
             s => s.Command == "sudo ufw allow 11111,30000/tcp");
     }
@@ -53,7 +53,7 @@ public sealed class AddMachineTests : IDisposable
     }
 
     [Theory]
-    [InlineData("dev@192.168.178.71", "192.168.178.71")]
+    [InlineData("dev@192.0.2.71", "192.0.2.71")]
     [InlineData("ssh://dev@localhost:2222", "localhost")]
     public async Task An_address_is_taken_as_it_is(string ssh, string address) =>
         Assert.Equal((address, null), await AddMachine.AddressAsync(ssh, CancellationToken.None));
@@ -72,13 +72,13 @@ public sealed class AddMachineTests : IDisposable
     {
         FleetCerts.CreateCa(_dir.Combine("ca"), "t");
         FleetCerts.CreateCa(_dir.Combine("other"), "o");
-        FleetCerts.Issue(_dir.Combine("ca"), _dir.Combine("d"), "desktop", ["192.168.178.71"]);
-        FleetCerts.Issue(_dir.Combine("other"), _dir.Combine("x"), "desktop", ["192.168.178.71"]);
+        FleetCerts.Issue(_dir.Combine("ca"), _dir.Combine("d"), "desktop", ["192.0.2.71"]);
+        FleetCerts.Issue(_dir.Combine("other"), _dir.Combine("x"), "desktop", ["192.0.2.71"]);
         using var ca = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificateFromFile(_dir.Combine("ca", "ca.crt"));
         var pem = File.ReadAllText(_dir.Combine("d", "node.crt"));
-        Assert.True(AddMachine.CertificateFits(pem, ca, "desktop", ["192.168.178.71"]));
-        Assert.False(AddMachine.CertificateFits(pem, ca, "laptop", ["192.168.178.71"]));
-        Assert.False(AddMachine.CertificateFits(pem, ca, "desktop", ["192.168.178.99"]));
+        Assert.True(AddMachine.CertificateFits(pem, ca, "desktop", ["192.0.2.71"]));
+        Assert.False(AddMachine.CertificateFits(pem, ca, "laptop", ["192.0.2.71"]));
+        Assert.False(AddMachine.CertificateFits(pem, ca, "desktop", ["192.0.2.99"]));
         Assert.False(AddMachine.CertificateFits(File.ReadAllText(_dir.Combine("x", "node.crt")), ca, "desktop", []));
         Assert.False(AddMachine.CertificateFits("not a certificate", ca, "desktop", []));
     }
@@ -86,13 +86,13 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void The_machines_fleet_json_takes_cluster_and_store_from_this_one()
     {
-        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
-        var set = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@192.168.178.71", [], Slots: 2, Transient: true), local, null);
+        var local = new FleetConfig("home", "192.0.2.91:6390", "/x", "192.0.2.91");
+        var set = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@192.0.2.71", [], Slots: 2, Transient: true), local, null);
         var json = AddMachine.RemoteFleetJson(local, "desktop", set, "/home/s/.dotnet/dotnet");
         var path = _dir.Combine("fleet.json");
         File.WriteAllText(path, json);
         var cfg = FleetConfig.Load(path);
-        Assert.Equal(("home", "192.168.178.91:6390", "192.168.178.71", "desktop", 2), (cfg.ClusterId, cfg.Redis, cfg.Advertise, cfg.Name, cfg.Slots));
+        Assert.Equal(("home", "192.0.2.91:6390", "192.0.2.71", "desktop", 2), (cfg.ClusterId, cfg.Redis, cfg.Advertise, cfg.Name, cfg.Slots));
         Assert.True(cfg.Transient);
         Assert.Equal("/home/s/.dotnet/dotnet", cfg.Dotnet);
         Assert.EndsWith(Path.Combine(".config", "flock", "fleet"), cfg.TlsDir);
@@ -101,16 +101,16 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void Running_it_again_keeps_what_the_machines_fleet_json_says_unless_an_option_overrides_it()
     {
-        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
+        var local = new FleetConfig("home", "192.0.2.91:6390", "/x", "192.0.2.91");
         var remote = Bootstrap.ReadJsonObject("""
             {
               // tuned by hand
-              "clusterId": "home", "redis": "store.lan:6390", "advertise": "192.168.178.71", "slots": 3,
+              "clusterId": "home", "redis": "store.lan:6390", "advertise": "192.0.2.71", "slots": 3,
               "siloPort": 11200, "gatewayPort": 30200, "transient": true, "flockHome": "/data/flock", "probeTimeoutSeconds": 5,
             }
             """);
         var again = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", []), local, remote);
-        Assert.Equal(new MachineSettings("192.168.178.71", "store.lan:6390", 3, 11200, 30200, true), again);
+        Assert.Equal(new MachineSettings("192.0.2.71", "store.lan:6390", 3, 11200, 30200, true), again);
         var overridden = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", [], Slots: 1, Transient: false, Redis: "10.0.0.1:6390"), local, remote);
         Assert.Equal((1, false, "10.0.0.1:6390", 11200), (overridden.Slots, overridden.Transient, overridden.Redis, overridden.SiloPort));
 
@@ -124,9 +124,9 @@ public sealed class AddMachineTests : IDisposable
     [Fact]
     public void Without_anything_given_or_recorded_the_defaults_and_the_ssh_host_apply()
     {
-        var local = new FleetConfig("home", "192.168.178.91:6390", "/x", "192.168.178.91");
-        // Not 11111/30000: Orleans' UseLocalhostClustering() binds those, and NEXT's tests do.
-        Assert.Equal(new MachineSettings("desktop.lan", "192.168.178.91:6390", 1, 11311, 30311, false),
+        var local = new FleetConfig("home", "192.0.2.91:6390", "/x", "192.0.2.91");
+        // Not 11111/30000: Orleans' UseLocalhostClustering() binds those, and a repository's own tests may do that.
+        Assert.Equal(new MachineSettings("desktop.lan", "192.0.2.91:6390", 1, 11311, 30311, false),
             MachineSettings.Resolve(new AddMachineOptions("desktop", "ssh://s@desktop.lan:2222", []), local, null));
         Assert.Equal("10.0.0.7", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", ["desktop.lan", "10.0.0.7"]), local, null).Advertise);
         Assert.Equal("10.0.0.8", MachineSettings.Resolve(new AddMachineOptions("d", "s@desktop", []), local, null, address: "10.0.0.8").Advertise);

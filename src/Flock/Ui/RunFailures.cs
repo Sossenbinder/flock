@@ -40,8 +40,10 @@ public static class RunFailures
             return null;
         var events = EventFileReader.ReadAll(store.EventsPath(runId));
         var started = events.FirstOrDefault(e => e.Type == EventTypes.RunStarted);
-        var projects = (started?.Shards ?? []).ToDictionary(s => s.Id, s => s.Project, StringComparer.Ordinal);
+        var projects = (started?.Shards ?? []).ToDictionary(s => s.Id, s => s, StringComparer.Ordinal);
         var repo = started?.Repo ?? meta.Repo;
+        var globalJson = Path.Combine(repo, "global.json");
+        var testingPlatform = File.Exists(globalJson) && TestingPlatform.Selected(File.ReadAllText(globalJson));
 
         var last = new Dictionary<string, RunEvent>(StringComparer.Ordinal);
         var retriedTo = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -76,12 +78,13 @@ public static class RunFailures
             {
                 try
                 {
-                    foreach (var t in Trx.Load(e.Trx).Failures)
+                    var report = Trx.Load(e.Trx);
+                    foreach (var t in report.Failures)
                     {
                         found++;
                         tests.Add(new FailedTestView(shard, attempt, e.Host, t.Name, t.ClassName, t.FullyQualifiedName, t.Outcome,
                             Math.Round(t.Duration.TotalSeconds, 3), t.Message, t.StackTrace,
-                            projects.TryGetValue(shard, out var project) && t.FullyQualifiedName is { } fqn ? DotnetTestCommand(repo, project, fqn) : null));
+                            projects.TryGetValue(shard, out var project) && t.FullyQualifiedName is { } fqn ? DotnetTestCommand(repo, project.Project, fqn, project.Framework, testingPlatform ? report.Adapter ?? "" : null) : null));
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or System.Xml.XmlException)
@@ -107,9 +110,15 @@ public static class RunFailures
     /// <c>dotnet test</c> of one test, in its repository. The filter matches the fully qualified name exactly (all cases
     /// of a theory share it); characters the filter syntax treats specially are escaped.
     /// </summary>
-    public static string DotnetTestCommand(string repo, string project, string fullyQualifiedName)
+    /// <param name="testingPlatformAdapter">Set when the repository uses Microsoft.Testing.Platform: the TRX's adapter name, which tells the filter option to use.</param>
+    public static string DotnetTestCommand(string repo, string project, string fullyQualifiedName, string? framework = null, string? testingPlatformAdapter = null)
     {
         var escaped = string.Concat(fullyQualifiedName.Select(c => c is '\\' or '(' or ')' or '&' or '|' or '=' or '!' or '~' ? "\\" + c : c.ToString()));
-        return $"cd {UiActions.ShellQuote(repo)} && dotnet test {UiActions.ShellQuote(project)} --filter {UiActions.ShellQuote("FullyQualifiedName=" + escaped)}";
+        var target = UiActions.ShellQuote(project) + (framework is null ? "" : $" -f {UiActions.ShellQuote(framework)}");
+        var filter = testingPlatformAdapter is null ? $"--filter {UiActions.ShellQuote("FullyQualifiedName=" + escaped)}"
+            : testingPlatformAdapter.Contains("xunit.v3", StringComparison.OrdinalIgnoreCase) ? $"--filter-method {UiActions.ShellQuote(fullyQualifiedName)}"
+            : testingPlatformAdapter.Contains("TUnit", StringComparison.Ordinal) ? $"--treenode-filter {UiActions.ShellQuote(TestingPlatform.TUnitFilter("FullyQualifiedName=" + escaped) ?? "/*/*/*/*")}"
+            : $"--filter {UiActions.ShellQuote("FullyQualifiedName=" + escaped)}";
+        return $"cd {UiActions.ShellQuote(repo)} && dotnet test {(testingPlatformAdapter is null ? "" : "--project ")}{target} {filter}";
     }
 }

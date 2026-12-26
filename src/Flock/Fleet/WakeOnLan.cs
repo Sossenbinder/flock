@@ -35,7 +35,7 @@ public static class WakeOnLan
         return packet;
     }
 
-    /// <summary>The broadcast address of an IPv4 network in CIDR form (<c>192.168.178.71/24</c> → 192.168.178.255), or null.</summary>
+    /// <summary>The broadcast address of an IPv4 network in CIDR form (<c>192.0.2.71/24</c> → 192.0.2.255), or null.</summary>
     public static string? Broadcast(string? cidr)
     {
         var parts = cidr?.Split('/');

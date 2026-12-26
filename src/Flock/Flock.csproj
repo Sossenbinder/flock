@@ -10,6 +10,8 @@
     <NoWarn>$(NoWarn);ORLEANSEXP004</NoWarn>
 
     <PackAsTool>true</PackAsTool>
+    <!-- Runs on a machine that has only a newer .NET than the one it is built for. -->
+    <RollForward>Major</RollForward>
     <ToolCommandName>flock</ToolCommandName>
     <PackageId>Flock.Cli</PackageId>
     <Version>0.1.0</Version>

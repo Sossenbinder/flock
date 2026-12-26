@@ -29,7 +29,7 @@ public sealed class HousekeepingTests : IDisposable
         var recent = Make(3, "a.log", "", "runs", "20261220-120000-abc123");
         var stillWritten = Make(20, "a.log", "", "runs", "20261202-120000-abc123");
         File.SetLastWriteTimeUtc(Path.Combine(stillWritten, "a.log"), Now);
-        var repo = Make(20, "x", "", "NEXT", "wt-0");
+        var repo = Make(20, "x", "", "Shop", "wt-0");
         Assert.Equal((1, 0), Collect());
         Assert.False(Directory.Exists(old) || Directory.Exists(oldResults));
         Assert.True(Directory.Exists(recent) && Directory.Exists(stillWritten) && Directory.Exists(repo));
@@ -38,12 +38,12 @@ public sealed class HousekeepingTests : IDisposable
     [Fact]
     public void Old_environment_builds_go_unless_their_AppHost_runs_or_a_run_holds_the_lock()
     {
-        var old = Make(20, "env.json", "{}", "NEXT", "env", "0123456789abcdef");
-        var alive = Make(20, "apphost.pid", $"{Environment.ProcessId}\n", "NEXT", "env", "1123456789abcdef");
-        var dead = Make(20, "apphost.pid", "2147483000\n", "NEXT", "env", "2123456789abcdef");
-        var recent = Make(3, "env.json", "{}", "NEXT", "env", "3123456789abcdef");
-        File.WriteAllText(_home.Combine("NEXT", "env", ".lock"), "");
-        using (new FileStream(_home.Combine("NEXT", "env", ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        var old = Make(20, "env.json", "{}", "Shop", "env", "0123456789abcdef");
+        var alive = Make(20, "apphost.pid", $"{Environment.ProcessId}\n", "Shop", "env", "1123456789abcdef");
+        var dead = Make(20, "apphost.pid", "2147483000\n", "Shop", "env", "2123456789abcdef");
+        var recent = Make(3, "env.json", "{}", "Shop", "env", "3123456789abcdef");
+        File.WriteAllText(_home.Combine("Shop", "env", ".lock"), "");
+        using (new FileStream(_home.Combine("Shop", "env", ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             Assert.Equal((0, 0), Collect());
         Assert.Equal((0, 2), Collect());
         Assert.False(Directory.Exists(old) || Directory.Exists(dead));

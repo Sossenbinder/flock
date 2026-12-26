@@ -71,6 +71,19 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_job_can_be_interrupted_like_a_process_in_a_terminal()
+    {
+        // Started with SIGINT ignored (a shell's background job), nothing below can get it back.
+        var direct = await Cli.Wrap("sh").WithArguments(["-c", "kill -INT $$; echo survived"]).WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(Ct);
+        Assert.SkipWhen(direct.StandardOutput.Contains("survived"), "this test run ignores SIGINT itself");
+
+        var result = await _remote.RunJobAsync("run1", "sigint", "work", ["sh", "-c", "kill -INT $$; echo survived"], null, Ct);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.DoesNotContain("survived", await File.ReadAllTextAsync(_home.Combine("runs", "run1", "sigint.log"), Ct));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancelling_a_job_kills_its_whole_process_group()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -193,6 +206,26 @@ public sealed class RemoteLocalTests : IDisposable
 
         Assert.True(await CanLockAsync(lockFile));
         await lease.DisposeAsync();
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_shallow_clone_can_be_pushed_and_checked_out()
+    {
+        using var origin = new TempDir();
+        using var parent = new TempDir();
+        await Git.RunAsync(origin.Path, ["init", "-q", "-b", "main"], Ct);
+        foreach (var text in new[] { "one\n", "two\n" })
+        {
+            await File.WriteAllTextAsync(origin.Combine("a.txt"), text, Ct);
+            await Git.RunAsync(origin.Path, ["add", "-A"], Ct);
+            await Git.RunAsync(origin.Path, ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "c"], Ct);
+        }
+        await Git.RunAsync(parent.Path, ["clone", "-q", "--depth", "1", "file://" + origin.Path, "clone"], Ct);
+        var snap = await Snapshot.CreateAsync(parent.Combine("clone"), Ct);
+        Assert.True((await _remote.EnsureMirrorAsync("Shallow", Ct)).Ok);
+        Assert.True((await _remote.PushAsync(parent.Combine("clone"), "Shallow", snap.Commit, "run1", Ct)).Ok);
+        Assert.True((await _remote.CheckoutAsync("Shallow", 0, snap.Commit, Ct)).Ok);
+        Assert.Equal("two\n", await File.ReadAllTextAsync(_home.Combine("Shallow", "wt-0", "a.txt"), Ct));
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

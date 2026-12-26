@@ -68,9 +68,9 @@ public sealed class RetryFilterTests
     {
         var report = Trx.Load(TestPaths.TestData("sample.trx"));
 
-        var cases = report.Tests.Where(t => t.Name.StartsWith("Cloud.Tests.Auth.LoginTests.Logs_in(")).ToList();
+        var cases = report.Tests.Where(t => t.Name.StartsWith("Shop.Tests.Auth.LoginTests.Logs_in(")).ToList();
         Assert.Equal(2, cases.Count);
-        Assert.All(cases, t => Assert.Equal("Cloud.Tests.Auth.LoginTests.Logs_in", t.FullyQualifiedName));
+        Assert.All(cases, t => Assert.Equal("Shop.Tests.Auth.LoginTests.Logs_in", t.FullyQualifiedName));
         Assert.NotEqual(cases[0].Key, cases[1].Key);
         Assert.False(report.Aborted);
     }
@@ -151,7 +151,7 @@ public sealed class RetrySelectionTests : IDisposable
 public sealed class PartialRetrySchedulerTests : IDisposable
 {
     private readonly TempDir _dir = new();
-    private static readonly Shard Cloud = new("cloud", "src/Cloud/Cloud.csproj", "Category!=Slow&(FullyQualifiedName=Ns.A.X|FullyQualifiedName=Ns.A.Y)", 10);
+    private static readonly Shard Shop = new("shop", "src/Shop/Shop.csproj", "Category!=Slow&(FullyQualifiedName=Ns.A.X|FullyQualifiedName=Ns.A.Y)", 10);
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     public void Dispose() => _dir.Dispose();
@@ -192,15 +192,15 @@ public sealed class PartialRetrySchedulerTests : IDisposable
                 TrxFile.Pass("Ns.Outer+Inner", "Case", "x: 2"),
             ]), "Failed!  - Failed: 1"));
 
-        var schedule = await new Scheduler([host]).RunAsync([Cloud], Ct);
+        var schedule = await new Scheduler([host]).RunAsync([Shop], Ct);
 
-        Assert.Equal([(1, Cloud.Filter),
+        Assert.Equal([(1, Shop.Filter),
             (2, "FullyQualifiedName=Ns.A.Broken|FullyQualifiedName=Ns.A.Flaky|FullyQualifiedName=Ns.Outer+Inner.Case")], host.Runs);
         var retry = schedule.Attempts[1];
         Assert.Equal(["Ns.A.Broken", "Ns.A.Flaky", "Ns.Outer+Inner.Case"], retry.RetriedTests);
-        Assert.Equal(Cloud, retry.Shard); // recorded with the planned filter
+        Assert.Equal(Shop, retry.Shard); // recorded with the planned filter
 
-        var summary = Results.Summarize("r", "c", [Cloud], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
+        var summary = Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
         var shard = Assert.Single(summary.Shards);
         Assert.Equal(("failed", 2, 4, 1, 0, 2, 3), (shard.Outcome, shard.Attempts, shard.Passed, shard.Failed, shard.Skipped, shard.Flaky, shard.RetriedTests));
         Assert.Null(shard.Error);
@@ -214,8 +214,8 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.Contains("FAILED: 4 passed (2 flaky), 1 failed", table.ToString());
 
         // Timings: tests the retry did not rerun keep their first duration; retried ones take the passing run's.
-        var timings = Results.ClassTimingsFrom([Cloud], schedule);
-        Assert.Equal(5 + 3 + 1, timings.Projects["Cloud"]["Ns.A"]);
+        var timings = Results.ClassTimingsFrom([Shop], schedule);
+        Assert.Equal(5 + 3 + 1, timings.Projects["Shop"]["Ns.A"]);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
@@ -225,10 +225,10 @@ public sealed class PartialRetrySchedulerTests : IDisposable
             ? new ShardExecution(1, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "Passes"), TrxFile.Fail("Ns.A", "Flaky")]), "x")
             : new ShardExecution(0, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "Flaky")]), null));
 
-        var schedule = await new Scheduler([host]).RunAsync([Cloud], Ct);
+        var schedule = await new Scheduler([host]).RunAsync([Shop], Ct);
 
-        Assert.True(schedule.AllPassed([Cloud]));
-        var summary = Results.Summarize("r", "c", [Cloud], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
+        Assert.True(schedule.AllPassed([Shop]));
+        var summary = Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
         Assert.Equal(("passed", 2, 0, 1, 1), (summary.Shards[0].Outcome, summary.Shards[0].Passed, summary.Shards[0].Failed, summary.Shards[0].Flaky, summary.Shards[0].RetriedTests));
         Assert.True(summary.Success);
     }
@@ -241,11 +241,11 @@ public sealed class PartialRetrySchedulerTests : IDisposable
             ? new ShardExecution(1, TrxFile.Write(_dir.Combine(name), [TrxFile.Fail("Ns.A", "Flaky")]), "x")
             : new ShardExecution(0, TrxFile.Write(_dir.Combine(name), []), null));
 
-        var schedule = await new Scheduler([host]).RunAsync([Cloud], Ct);
+        var schedule = await new Scheduler([host]).RunAsync([Shop], Ct);
 
-        Assert.False(schedule.AllPassed([Cloud]));
+        Assert.False(schedule.AllPassed([Shop]));
         Assert.Equal(AttemptOutcome.Failed, schedule.Attempts[1].Outcome);
-        var summary = Results.Summarize("r", "c", [Cloud], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
+        var summary = Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
         Assert.Contains("did not run 1 of the 1 retried tests: Ns.A.Flaky", summary.Shards[0].Error);
         Assert.Equal(["Ns.A.Flaky"], summary.FailedTests.Select(t => t.Name));
     }
@@ -257,18 +257,18 @@ public sealed class PartialRetrySchedulerTests : IDisposable
             ? new ShardExecution(1, TrxFile.Write(_dir.Combine("crash-" + name), [TrxFile.Fail("Ns.A", "Flaky")],
                 runInfo: "[FATAL ERROR] Xunit.Sdk.TestPipelineException"), "x")
             : new ShardExecution(0, TrxFile.Write(_dir.Combine("crash-" + name), [TrxFile.Pass("Ns.A", "Flaky"), TrxFile.Pass("Ns.A", "Other")]), null));
-        var schedule = await new Scheduler([crashed]).RunAsync([Cloud], Ct);
-        Assert.Equal([(1, Cloud.Filter), (2, Cloud.Filter)], crashed.Runs);
+        var schedule = await new Scheduler([crashed]).RunAsync([Shop], Ct);
+        Assert.Equal([(1, Shop.Filter), (2, Shop.Filter)], crashed.Runs);
         Assert.Null(schedule.Attempts[1].RetriedTests);
-        var summary = Results.Summarize("r", "c", [Cloud], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
+        var summary = Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
         Assert.Equal(("passed", 2, 1, (int?)null), (summary.Shards[0].Outcome, summary.Shards[0].Passed, summary.Shards[0].Flaky, summary.Shards[0].RetriedTests));
         var table = new StringWriter();
         Results.PrintTable(summary, table);
         Assert.Contains("passed (attempt 2: retried the whole shard)", table.ToString());
 
         var timedOut = new TimeoutHost();
-        schedule = await new Scheduler([timedOut], new SchedulerOptions { ShardTimeout = TimeSpan.FromMilliseconds(50) }).RunAsync([Cloud], Ct);
-        Assert.Equal([Cloud.Filter, Cloud.Filter], timedOut.Filters);
+        schedule = await new Scheduler([timedOut], new SchedulerOptions { ShardTimeout = TimeSpan.FromMilliseconds(50) }).RunAsync([Shop], Ct);
+        Assert.Equal([Shop.Filter, Shop.Filter], timedOut.Filters);
         Assert.All(schedule.Attempts, a => Assert.Null(a.RetriedTests));
     }
 
@@ -293,9 +293,9 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         var host = new FakeHost((_, attempt, name) =>
             new ShardExecution(attempt == 1 ? 1 : 0, TrxFile.Write(_dir.Combine(name), [TrxFile.Fail("Ns.A", "Flaky")]), "x"));
 
-        await new Scheduler([host], new SchedulerOptions { RetryFailedTestsOnly = false }).RunAsync([Cloud], Ct);
+        await new Scheduler([host], new SchedulerOptions { RetryFailedTestsOnly = false }).RunAsync([Shop], Ct);
 
-        Assert.Equal([(1, Cloud.Filter), (2, Cloud.Filter)], host.Runs);
+        Assert.Equal([(1, Shop.Filter), (2, Shop.Filter)], host.Runs);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
@@ -308,12 +308,12 @@ public sealed class PartialRetrySchedulerTests : IDisposable
             : new ShardExecution(0, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "Flaky")]), null));
         var b = new FakeHost((_, _, _) => throw new HostLostException("connection lost"));
 
-        var schedule = await new Scheduler([a, new NamedHost("b", b)]).RunAsync([Cloud], Ct);
+        var schedule = await new Scheduler([a, new NamedHost("b", b)]).RunAsync([Shop], Ct);
 
         Assert.Equal([(2, "FullyQualifiedName=Ns.A.Flaky")], b.Runs);
-        Assert.Equal([(1, Cloud.Filter), (3, "FullyQualifiedName=Ns.A.Flaky")], a.Runs);
+        Assert.Equal([(1, Shop.Filter), (3, "FullyQualifiedName=Ns.A.Flaky")], a.Runs);
         Assert.Equal(["Ns.A.Flaky"], schedule.Attempts[^1].RetriedTests);
-        Assert.True(schedule.AllPassed([Cloud]));
+        Assert.True(schedule.AllPassed([Shop]));
     }
 
     private sealed class NamedHost(string name, IHostExecutor inner) : IHostExecutor
@@ -339,9 +339,9 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         using var log = RunEventLog.Create(_dir.Combine("state"), "r1", "/r", "R");
         var recorder = new RunRecorder(log);
 
-        recorder.ShardFinished(new ShardAttempt(Cloud, "local", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(4), 1, first, "x"), 0,
+        recorder.ShardFinished(new ShardAttempt(Shop, "local", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(4), 1, first, "x"), 0,
             new RetryPlan(2, ["Ns.A.Flaky"]));
-        recorder.ShardFinished(new ShardAttempt(Cloud, "local", 2, AttemptOutcome.Passed, TimeSpan.FromSeconds(1), 0, second, null, ["Ns.A.Flaky"]), 0, null);
+        recorder.ShardFinished(new ShardAttempt(Shop, "local", 2, AttemptOutcome.Passed, TimeSpan.FromSeconds(1), 0, second, null, ["Ns.A.Flaky"]), 0, null);
 
         var events = EventFileReader.ReadAll(log.EventsPath);
         Assert.Equal([EventTypes.ShardFinished, EventTypes.ShardRetried, EventTypes.ShardFinished], events.Select(e => e.Type));

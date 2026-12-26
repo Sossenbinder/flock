@@ -9,7 +9,7 @@ public sealed record SyncReport(string Machine, int Files, int AlreadyThere, lon
     IReadOnlyList<string>? PeerErrors = null);
 
 /// <summary>
-/// The client's half of getting a run's snapshot onto the machines in it (docs/fleet-design.md, "Code and results"). For each
+/// The client's half of getting a run's snapshot onto the machines in it (docs/architecture.md, "Code and results"). For each
 /// machine that joins, it asks the machine's <see cref="IContentGrain"/> what it lacks, then, round by round, has it
 /// copy from a peer what a peer already has, waits for what this client is sending another machine right now, and
 /// sends the rest itself. So each blob leaves the client once per run and travels on machine to machine. Every call

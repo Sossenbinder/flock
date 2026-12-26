@@ -118,6 +118,22 @@ public sealed class SchedulerTests
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_shard_its_host_cannot_run_is_retried_only_on_another_host()
+    {
+        var shards = new[] { S("x") };
+        var cannot = Fail with { CannotRunHere = true };
+        var alone = new FakeHost("a") { Run = (_, _, _) => Task.FromResult(cannot) };
+        Assert.Single((await new Scheduler([alone]).RunAsync(shards, Ct)).Attempts);
+
+        var first = new TaskCompletionSource();
+        var a = new FakeHost("a") { Run = (_, _, _) => { first.TrySetResult(); return Task.FromResult(cannot); } };
+        var b = new FakeHost("b") { Prepare = async ct => { await first.Task.WaitAsync(ct); return true; } };
+        var result = await new Scheduler([a, b]).RunAsync(shards, Ct);
+        Assert.Equal(["a", "b"], result.Attempts.Select(x => x.Host));
+        Assert.True(result.AllPassed(shards));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Shard_that_fails_twice_is_not_retried_again()
     {
         var a = new FakeHost("a") { Run = (_, _, _) => Task.FromResult(Fail) };

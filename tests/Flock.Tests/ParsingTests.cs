@@ -10,12 +10,12 @@ public sealed class PlanParserTests
     {
         var plan = PlanParser.Load(Path.Combine(TestPaths.RepoRoot, "samples", "plan.json"));
 
-        Assert.Equal("NEXT", plan.RepoName);
+        Assert.Equal("Shop", plan.RepoName);
         Assert.Equal("src/tests.runsettings", plan.Runsettings);
         Assert.Equal(3, plan.Shards.Count);
         Assert.Null(plan.Shards[0].EstimatedSeconds);
         Assert.Equal(142, plan.Shards[1].EstimatedSeconds);
-        Assert.Equal("Cloud.Tests", plan.Shards[1].ProjectStem);
+        Assert.Equal("Shop.Tests", plan.Shards[1].ProjectStem);
     }
 
     [Fact]
@@ -37,10 +37,10 @@ public sealed class PlanParserTests
     [Fact]
     public void Keeps_the_filter_verbatim_and_allows_missing_optional_fields()
     {
-        const string filter = "Category!=FlakyIntegrationTest&(FullyQualifiedName=Ns.A.One|FullyQualifiedName=Ns.A.Two(x: \"'$`\\\"))";
+        const string filter = "Category!=Flaky&(FullyQualifiedName=Ns.A.One|FullyQualifiedName=Ns.A.Two(x: \"'$`\\\"))";
         var json = JsonSerializer.Serialize(new
         {
-            repoName = "NEXT",
+            repoName = "Shop",
             shards = new object[]
             {
                 new { id = "a", project = "src/A/A.csproj", filter },
@@ -92,8 +92,8 @@ public sealed class HostsTests
         var hosts = Hosts.Load(Path.Combine(TestPaths.RepoRoot, "samples", "hosts.json"));
 
         Assert.Equal(["desktop", "laptop", "local"], hosts.Select(h => h.Name));
-        Assert.Equal(new HostConfig("desktop", "stefan@192.168.178.71", 2), hosts[0]);
-        Assert.Equal("stefan@192.168.178.91", hosts[1].Ssh);
+        Assert.Equal(new HostConfig("desktop", "dev@192.0.2.71", 2), hosts[0]);
+        Assert.Equal("dev@192.0.2.91", hosts[1].Ssh);
         Assert.Equal("~/.dotnet/dotnet", hosts[1].Dotnet);
         Assert.True(hosts[2].IsLocal);
         Assert.False(hosts[0].IsLocal);
@@ -125,7 +125,7 @@ public sealed class HostsTests
 
 public sealed class RunSettingsTests
 {
-    private const string NextRunsettings = """
+    private const string BaseRunsettings = """
         <?xml version="1.0" encoding="utf-8"?>
         <RunSettings>
           <RunConfiguration>
@@ -141,9 +141,9 @@ public sealed class RunSettingsTests
     [Fact]
     public void Injects_the_filter_and_keeps_every_other_setting()
     {
-        const string filter = "Category!=FlakyIntegrationTest&(FullyQualifiedName=Ns.A<T>.One|FullyQualifiedName=Ns.B.Two)";
+        const string filter = "Category!=Flaky&(FullyQualifiedName=Ns.A<T>.One|FullyQualifiedName=Ns.B.Two)";
 
-        var xml = RunSettings.WithFilter(NextRunsettings, filter);
+        var xml = RunSettings.WithFilter(BaseRunsettings, filter);
 
         var doc = XDocument.Parse(xml);
         var config = doc.Root!.Element("RunConfiguration")!;
@@ -183,11 +183,11 @@ public sealed class RunSettingsTests
     [Fact]
     public void Handles_filters_larger_than_the_kernel_argument_limit()
     {
-        var filter = "Category!=FlakyIntegrationTest&(" +
-                     string.Join('|', Enumerable.Range(0, 4000).Select(i => $"FullyQualifiedName=Cloud.Tests.Some.Long.Namespace.Class{i}.Method_{i}")) + ")";
+        var filter = "Category!=Flaky&(" +
+                     string.Join('|', Enumerable.Range(0, 4000).Select(i => $"FullyQualifiedName=Shop.Tests.Some.Long.Namespace.Class{i}.Method_{i}")) + ")";
         Assert.True(filter.Length > 200_000);
 
-        var xml = RunSettings.WithFilter(NextRunsettings, filter);
+        var xml = RunSettings.WithFilter(BaseRunsettings, filter);
 
         Assert.Equal(filter, XDocument.Parse(xml).Root!.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
     }
@@ -206,7 +206,7 @@ public sealed class RunSettingsTests
         var filter = new string('x', 150_000);
         var shard = new Shard("s1", "src/A/A.csproj", filter, 3);
 
-        var (cmd, files) = RemoteHostExecutor.ShardCommand(shard, "desktop.s1.a1", "s1.trx", "src/tests.runsettings", NextRunsettings);
+        var (cmd, files) = RemoteHostExecutor.ShardCommand(shard, "desktop.s1.a1", "s1.trx", "src/tests.runsettings", BaseRunsettings);
 
         Assert.DoesNotContain("--filter", cmd);
         Assert.All(cmd, a => Assert.True(a.Length < 1000));
@@ -223,7 +223,7 @@ public sealed class RunSettingsTests
     {
         var shard = new Shard("s1", "src/A/A.csproj", null, null);
 
-        var (with, f1) = RemoteHostExecutor.ShardCommand(shard, "j", "s1.trx", "src/tests.runsettings", NextRunsettings);
+        var (with, f1) = RemoteHostExecutor.ShardCommand(shard, "j", "s1.trx", "src/tests.runsettings", BaseRunsettings);
         var (without, f2) = RemoteHostExecutor.ShardCommand(shard, "j", "s1.trx", null, null);
 
         Assert.Null(f1);
@@ -245,8 +245,8 @@ public sealed class TrxTests
         Assert.Equal(1, report.Failed);
         Assert.Equal(1, report.Skipped);
         var failure = Assert.Single(report.Failures);
-        Assert.Equal("Cloud.Tests.Media.UploadTests.Rejects_empty_file", failure.Name);
-        Assert.Equal("Cloud.Tests.Media.UploadTests", failure.ClassName);
+        Assert.Equal("Shop.Tests.Media.UploadTests.Rejects_empty_file", failure.Name);
+        Assert.Equal("Shop.Tests.Media.UploadTests", failure.ClassName);
         Assert.StartsWith("Assert.Equal() Failure", failure.Message);
         Assert.Equal(TimeSpan.FromSeconds(3.25), report.Tests.Single(t => t.Name.EndsWith("(user: \"b\")")).Duration);
     }
@@ -257,7 +257,7 @@ public sealed class TrxTests
         var failure = Assert.Single(Trx.Load(TestPaths.TestData("sample.trx")).Failures);
 
         Assert.Equal("Assert.Equal() Failure: Values differ\nExpected: 400\nActual:   500", failure.Message);
-        Assert.Equal("   at Cloud.Tests.Media.UploadTests.Rejects_empty_file() in /src/UploadTests.cs:line 42", failure.StackTrace);
+        Assert.Equal("   at Shop.Tests.Media.UploadTests.Rejects_empty_file() in /src/UploadTests.cs:line 42", failure.StackTrace);
         Assert.All(Trx.Load(TestPaths.TestData("sample.trx")).Tests.Where(t => t.Outcome == "Passed"), t => Assert.Null(t.StackTrace));
     }
 
@@ -314,7 +314,7 @@ public sealed class TrxTests
         using var tmp = new TempDir();
         var trx = tmp.Combine("s1.trx");
         File.Copy(TestPaths.TestData("sample.trx"), trx);
-        var shard = new Shard("s1", "src/tests/Cloud.Tests/Cloud.Tests.csproj", "A=1", 10);
+        var shard = new Shard("s1", "src/tests/Shop.Tests/Shop.Tests.csproj", "A=1", 10);
         var other = new Shard("s2", "src/tests/Other.Tests/Other.Tests.csproj", "A=2", 5);
         var schedule = new ScheduleResult(
             [
@@ -329,10 +329,10 @@ public sealed class TrxTests
         using var doc = JsonDocument.Parse(json);
         Assert.Equal(1, doc.RootElement.GetProperty("version").GetInt32());
         var projects = doc.RootElement.GetProperty("projects");
-        Assert.Equal(["Cloud.Tests"], projects.EnumerateObject().Select(p => p.Name));
-        var classes = projects.GetProperty("Cloud.Tests");
-        Assert.Equal(1.75, classes.GetProperty("Cloud.Tests.Media.UploadTests").GetDouble());
-        Assert.Equal(5.25, classes.GetProperty("Cloud.Tests.Auth.LoginTests").GetDouble());
+        Assert.Equal(["Shop.Tests"], projects.EnumerateObject().Select(p => p.Name));
+        var classes = projects.GetProperty("Shop.Tests");
+        Assert.Equal(1.75, classes.GetProperty("Shop.Tests.Media.UploadTests").GetDouble());
+        Assert.Equal(5.25, classes.GetProperty("Shop.Tests.Auth.LoginTests").GetDouble());
     }
 
     [Fact]
@@ -342,9 +342,9 @@ public sealed class TrxTests
         var trx = tmp.Combine("a", "s1.trx");
         Directory.CreateDirectory(tmp.Combine("a"));
         File.Copy(TestPaths.TestData("sample.trx"), trx);
-        var s1 = new Shard("s1", "src/Cloud.Tests/Cloud.Tests.csproj", "A=1", 10);
-        var s2 = new Shard("s2", "src/Cloud.Tests/Cloud.Tests.csproj", "A=2", 5);
-        var s3 = new Shard("s3", "src/Cloud.Tests/Cloud.Tests.csproj", "A=3", 1);
+        var s1 = new Shard("s1", "src/Shop.Tests/Shop.Tests.csproj", "A=1", 10);
+        var s2 = new Shard("s2", "src/Shop.Tests/Shop.Tests.csproj", "A=2", 5);
+        var s3 = new Shard("s3", "src/Shop.Tests/Shop.Tests.csproj", "A=3", 1);
         var schedule = new ScheduleResult(
             [
                 new ShardAttempt(s1, "b", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(9), 1, null, "first"),
@@ -363,7 +363,7 @@ public sealed class TrxTests
         Assert.Equal("timedout", summary.Shards[1].Outcome);
         Assert.Equal("timed out after 900 s", summary.Shards[1].Error);
         var failed = Assert.Single(summary.FailedTests);
-        Assert.Equal(("s1", "a", "Cloud.Tests.Media.UploadTests.Rejects_empty_file"), (failed.Shard, failed.Host, failed.Name));
+        Assert.Equal(("s1", "a", "Shop.Tests.Media.UploadTests.Rejects_empty_file"), (failed.Shard, failed.Host, failed.Name));
 
         var table = new StringWriter();
         Results.PrintTable(summary, table);

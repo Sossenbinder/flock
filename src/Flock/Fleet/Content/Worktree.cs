@@ -44,7 +44,7 @@ public static class Worktree
     /// <summary>
     /// Notes which files are in the worktree once everything is built and before the first test starts. The next
     /// <see cref="MaterializeAsync"/> deletes whatever has appeared since: tests that write next to their assembly would
-    /// otherwise fill the disk (NEXT's Cloud.Tests leaves 5 GB of video per run in <c>bin/</c>), and a source file one leaves
+    /// otherwise fill the disk (one suite left 5 GB of video per run in <c>bin/</c>), and a source file one leaves
     /// behind would be compiled into the next build. Until then it is there to look at.
     /// </summary>
     public static void RecordBuilt(string worktree)

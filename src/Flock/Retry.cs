@@ -17,6 +17,9 @@ public static class Retry
             return null;
         if (attempt.Output is { } output && Trx.AbortedMarker().IsMatch(output))
             return null;
+        // 1: VSTest's failed tests. 2: Microsoft.Testing.Platform's. Anything else ended early (a crash, an abort, a signal).
+        if (attempt.ExitCode is not (null or 1 or 2))
+            return null;
 
         TrxReport report;
         try { report = Trx.Load(attempt.TrxPath); }

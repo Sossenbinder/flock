@@ -119,11 +119,11 @@ public sealed class UiApiTests : IAsyncLifetime
 
         using var doc = JsonDocument.Parse(await _http.GetStringAsync($"/api/runs/{runId}/failures", Ct));
         var test = Assert.Single(doc.RootElement.GetProperty("tests").EnumerateArray());
-        Assert.Equal("Cloud.Tests.Media.UploadTests.Rejects_empty_file", test.GetProperty("name").GetString());
+        Assert.Equal("Shop.Tests.Media.UploadTests.Rejects_empty_file", test.GetProperty("name").GetString());
         Assert.Equal("b", test.GetProperty("shard").GetString());
         Assert.Equal(2, test.GetProperty("attempt").GetInt32());
         Assert.StartsWith("Assert.Equal() Failure", test.GetProperty("message").GetString());
-        Assert.Equal($"cd {_repo.Path} && dotnet test Sample.Tests/Sample.Tests.csproj --filter FullyQualifiedName=Cloud.Tests.Media.UploadTests.Rejects_empty_file",
+        Assert.Equal($"cd {_repo.Path} && dotnet test Sample.Tests/Sample.Tests.csproj --filter FullyQualifiedName=Shop.Tests.Media.UploadTests.Rejects_empty_file",
             test.GetProperty("command").GetString());
         Assert.Equal($"cd {_repo.Path} && flock test --plan .flock/runs/{runId}/rerun.json", doc.RootElement.GetProperty("rerunCommand").GetString());
         Assert.Empty(doc.RootElement.GetProperty("retrying").EnumerateArray());

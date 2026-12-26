@@ -1,7 +1,7 @@
 namespace Flock.Fleet;
 
 /// <summary>
-/// Wire and storage types of fleet mode (docs/fleet-design.md). Records with <c>[GenerateSerializer]</c> get Orleans' version
+/// Wire and storage types of fleet mode (docs/architecture.md). Records with <c>[GenerateSerializer]</c> get Orleans' version
 /// tolerant serializer: their primary-constructor members carry implicit field ids in declaration order, so new
 /// members may only be appended. Bump <see cref="FleetProtocol.Version"/> for anything incompatible.
 /// </summary>
@@ -79,11 +79,11 @@ public sealed record MachineView(MachineStatus Status, bool Online);
 
 /// <summary>One shard of the plan, as the run grain keeps it.</summary>
 [GenerateSerializer, Immutable]
-public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds, string[]? Requires = null)
+public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds, string[]? Requires = null, string? Framework = null)
 {
-    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds, Requires);
+    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds, Requires, Framework);
 
-    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires?.ToArray());
+    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires?.ToArray(), s.Framework);
 }
 
 /// <summary>Everything an agent needs to take part in a run. Sent once by the client to <see cref="IRunGrain.Start"/>.</summary>
