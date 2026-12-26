@@ -15,7 +15,7 @@
     <ToolCommandName>flock</ToolCommandName>
     <PackageId>Flock.Cli</PackageId>
     <Version>0.1.0</Version>
-    <Description>Run a .NET test suite on all the machines you own: flock test splits the tests, sends your working tree to every machine that is online, and brings back one result. xUnit, NUnit, MSTest and TUnit. Linux only.</Description>
+    <Description>Run a .NET test suite on all the machines you own: flock test splits the tests, sends your working tree to every machine that is online, and brings back one result. xUnit, NUnit, MSTest and TUnit. Linux on x64 and arm64; on macOS without a fleet.</Description>
     <Authors>Sossenbinder</Authors>
     <PackageTags>test;testing;test-runner;distributed;parallel;sharding;dotnet-tool;xunit;nunit;mstest;tunit;orleans</PackageTags>
     <PackageProjectUrl>https://github.com/Sossenbinder/Flock</PackageProjectUrl>

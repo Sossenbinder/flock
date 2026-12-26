@@ -59,6 +59,17 @@ A repository can check in `.flock.json` with its defaults (every field optional)
 
 `--plan <file>` still runs a plan made elsewhere ([plan-schema.md](plan-schema.md)).
 
+## Platforms
+
+| | One machine | Fleet | |
+| --- | --- | --- | --- |
+| Linux, x64 | yes | yes | tried on Ubuntu 24.04, Debian 13, Fedora 45 (SELinux and firewalld on) and Arch, also mixed in one fleet |
+| Linux, arm64 | yes | yes | tried on Ubuntu 24.04. x64 and arm64 machines in one fleet are untried |
+| macOS, both processors | yes | no, it says so | no warm environments. A Mac as the one that sends work to [SSH hosts](ssh-hosts.md) is untried |
+| Windows | no, it says so | no | inside WSL 2 it is a Linux |
+
+A Linux needs what .NET 10 needs (ICU above all), `bash`, `git` and util-linux. Alpine is untried.
+
 ## Private NuGet feeds
 
 Every machine restores by itself, so every machine needs its own login for a feed that asks for one. flock copies none: the
@@ -70,8 +81,10 @@ cd ~ && dotnet nuget add source https://nuget.corp.example/v3/index.json --name 
   --username me --password "$TOKEN" --store-password-in-clear-text
 ```
 
-NuGet can encrypt a password on Windows only, hence the last option; the file is readable by you alone. Take a token that may
-only read packages. A machine without a login that the feed accepts says so, with this command, and the others do its work.
+On a machine where flock installed .NET, `dotnet` is `~/.dotnet/dotnet`. For a new token, use `dotnet nuget update source corp`
+with the same three login options. NuGet can encrypt a password on Windows only, hence the last option; the file is readable by you alone. Take a token that may
+only read packages. A machine without a login that the feed
+accepts says so, with this command, and the others do its work.
 
 - On a fleet, a machine first copies the packages it lacks from one that has built the repository, private ones too. So a
   machine without a login may still build, as long as no new package is needed. If a machine must not have those packages,

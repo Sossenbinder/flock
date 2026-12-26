@@ -204,7 +204,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             }
             if (build.ExitCode != 0)
             {
-                var reason = MissingRuntime.Describe(build.OutputTail) ?? PrivateFeed.Describe(build.OutputTail);
+                var reason = MissingRuntime.Describe(build.OutputTail) ?? PrivateFeed.Describe(build.OutputTail, remote.Host is { Dotnet: null, IsLocal: true }
+                    ? PrivateFeed.DotnetHere(Environment.GetEnvironmentVariable("PATH"), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) : remote.Host.Dotnet ?? "dotnet");
                 var error = reason ?? BuildErrors(build.OutputTail, WorkDir) ?? Tail(build.OutputTail, 25);
                 events?.Append(new RunEvent
                 {

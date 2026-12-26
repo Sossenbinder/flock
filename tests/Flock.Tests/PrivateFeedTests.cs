@@ -17,6 +17,25 @@ public class PrivateFeedTests
     }
 
     [Fact]
+    public void The_command_works_as_it_is_printed()
+    {
+        var said = PrivateFeed.Describe(Output("http://feed:81/v3/index.json", "401 (Unauthorized)"), "~/.dotnet/dotnet");
+        Assert.Contains("cd ~ && ~/.dotnet/dotnet nuget add source http://feed:81/v3/index.json", said);
+        Assert.EndsWith("--allow-insecure-connections", said);
+
+        using var home = new TempDir();
+        var (mine, theirs) = (Path.Combine(home.Path, ".dotnet"), Path.Combine(home.Path, "usr"));
+        foreach (var dir in new[] { mine, theirs })
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "dotnet"), "");
+        }
+        Assert.Equal("~/.dotnet/dotnet", PrivateFeed.DotnetHere($"/nowhere:{mine}:{theirs}", home.Path));
+        Assert.Equal("dotnet", PrivateFeed.DotnetHere($"{theirs}:{mine}", home.Path));
+        Assert.Equal("dotnet", PrivateFeed.DotnetHere(null, home.Path));
+    }
+
+    [Fact]
     public void Other_failures_are_not_about_a_login()
     {
         Assert.Null(PrivateFeed.Describe(Output("https://f/index.json", "Connection refused (f:443)")));

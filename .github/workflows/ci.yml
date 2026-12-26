@@ -60,6 +60,28 @@ jobs:
           ~/.dotnet/tools/flock test | tee run.log
           grep '^PASSED: 24 passed (4 flaky), 0 failed' run.log
 
+  # A fleet of two agents on arm64 (containers: GitHub's arm64 machines have no KVM for the virtual ones below).
+  fleet-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - run: sandbox/fleet/fleet.sh setup
+      - name: flock test on the fleet
+        run: |
+          work=sandbox/fleet/.state/client/work/frameworks
+          cp -r samples/frameworks "$work" && git -C "$work" init -q
+          sandbox/fleet/fleet.sh start redis agent-1 agent-2 client
+          FLOCK_REPO=frameworks sandbox/fleet/fleet.sh fl test --fleet --agent-wait 60 | tee run.log
+          grep '^PASSED: 24 passed (4 flaky), 0 failed' run.log
+          grep -q 'agent-1.*passed' run.log && grep -q 'agent-2.*passed' run.log
+      - name: What the agents say
+        if: failure()
+        run: for n in agent-1 agent-2 redis client; do echo "== $n"; docker logs --tail 80 flock-fleet-$n 2>&1 || true; done
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 10

@@ -200,7 +200,7 @@ Start with `flock fleet doctor`. It changes nothing and prints how to fix what i
 
 Limits:
 
-- Linux machines only, and all on one network, or joined by a VPN.
+- Linux machines only ([which](usage.md#platforms)), and all on one network, or joined by a VPN.
 - One store. Without the always-on machine there is no fleet run; `flock test` then falls back as above.
 - The tests run in a git repository with a single empty commit, without the history, branches or remotes of yours. Tests that
   look for the repository's root find it, but version tools compute another version than on your machine.

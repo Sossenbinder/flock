@@ -5,7 +5,7 @@ an issue first, so that we agree on it before you spend the time. This is a spar
 
 ## Build and test
 
-Linux with the .NET 10 SDK, git and util-linux. Docker only for the sandboxes and samples. In a container, start it with
+Linux with the .NET 10 SDK, git and util-linux (on macOS, the tests of what needs Linux are skipped). Docker only for the sandboxes and samples. In a container, start it with
 `docker run --init`: the tests end processes, and something has to reap them.
 
 ```sh

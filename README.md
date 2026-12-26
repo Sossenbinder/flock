@@ -15,12 +15,12 @@ that is online, builds and tests there, and brings back one result.
 - **Flaky tests get named.** A failed test runs once more, on another machine if there is one. If it passes then, the run is
   green and the test is listed as flaky.
 
-**Status: 0.1.** Linux only. It was written for one person's machines at home and is used there; few others have tried it.
+**Status: 0.1.** Linux on x64 and arm64; on macOS without a fleet. It was written for one person's machines at home and is used there; few others have tried it.
 [Issues](https://github.com/Sossenbinder/Flock/issues) are welcome.
 
 ## Quick start
 
-You need Linux and the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). There is no NuGet package yet, so
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Linux or macOS ([what works where](docs/usage.md#platforms)). There is no NuGet package yet, so
 install flock from a clone:
 
 ```sh
@@ -78,7 +78,7 @@ commit.
 
 - the suite takes less than a minute or two. Copying, building on each machine and starting up cost more than you gain.
 - one long test class dominates. flock splits between classes, never inside one.
-- your tests need Windows or macOS.
+- your tests need Windows, or macOS and more than one machine.
 - the machines belong to people who do not trust each other, or you want to run pull requests from strangers. Whoever can
   start a run can run any code on every machine: [SECURITY.md](SECURITY.md).
 
