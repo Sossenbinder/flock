@@ -248,19 +248,21 @@ public static class UiServer
             return HttpResults.Json(new { active, recent }, EventJson.Options);
         });
 
-        app.MapGet("/api/runs/{id}", (string id) =>
+        app.MapGet("/api/runs/{id}", (string id, HttpContext http) =>
         {
             var meta = store.ReadMeta(id);
             if (meta is null)
                 return HttpResults.NotFound(new { error = $"no run '{id}'" });
             var events = EventFileReader.ReadAll(store.EventsPath(id));
+            if (!Unlocked(http, token))
+                events = events.Select(e => e.DashboardUrl is { } url ? e with { DashboardUrl = WithoutDashboardToken(url) } : e).ToList();
             return HttpResults.Json(new { meta = meta with { State = RunStore.EffectiveState(meta) }, events }, EventJson.Options);
         });
 
         app.MapGet("/api/runs/{id}/stream", (string id, HttpContext http) =>
             store.ReadMeta(id) is null
                 ? Task.FromResult<IResult>(HttpResults.NotFound(new { error = $"no run '{id}'" }))
-                : StreamAsync(store, id, http, o.PollInterval, o.Lan, stopping));
+                : StreamAsync(store, id, http, o.PollInterval, !Unlocked(http, token), stopping));
 
         app.MapGet("/api/runs/{id}/shards/{shardId}/failures", (string id, string shardId, int? attempt) =>
             Failures(store, id, shardId, attempt));
@@ -469,23 +471,38 @@ public static class UiServer
     /// <summary>
     /// A page on another site can reach this server through DNS rebinding, but its requests still carry that site's name. On
     /// loopback only loopback names are ours; with <c>--lan</c> also addresses and names no public site can have: one label
-    /// (<c>desktop</c>), <c>.local</c>, or this machine's own name in the network's domain.
+    /// (<c>desktop</c>), <c>.local</c>, or this machine's own name in a domain that its network settings name.
     /// </summary>
     private static Task RejectForeignHosts(HttpContext http, Func<Task> next, bool lan)
     {
-        if (IsOurName(http.Request.Host.Host, lan, Environment.MachineName))
+        if (IsOurName(http.Request.Host.Host, lan, Environment.MachineName, lan ? NetworkDomains.Value : []))
             return next();
         http.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
         return Task.CompletedTask;
     }
 
-    public static bool IsOurName(string host, bool lan, string machine)
+    private static readonly Lazy<IReadOnlyList<string>> NetworkDomains = new(() =>
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Select(n => n.GetIPProperties().DnsSuffix)
+                .Append(IPGlobalProperties.GetIPGlobalProperties().DomainName)
+                .Where(d => d is { Length: > 0 } and not "(none)").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+        catch (Exception ex) when (ex is NetworkInformationException or PlatformNotSupportedException or IOException)
+        {
+            return [];
+        }
+    });
+
+    public static bool IsOurName(string host, bool lan, string machine, IReadOnlyList<string> domains)
     {
         if (host is "localhost" or "127.0.0.1" or "[::1]" or "::1")
             return true;
         return lan && host.Length > 0
                && (IPAddress.TryParse(host.Trim('[', ']'), out _) || !host.Contains('.') || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
-                   || host.StartsWith(machine.Split('.')[0] + ".", StringComparison.OrdinalIgnoreCase));
+                   || machine.Contains('.') && host.Equals(machine, StringComparison.OrdinalIgnoreCase)
+                   || domains.Any(d => host.Equals($"{machine.Split('.')[0]}.{d}", StringComparison.OrdinalIgnoreCase)));
     }
 
     /// <summary>Only this server's own scripts, and the one line in index.html that sets the theme, by its hash.</summary>
@@ -505,7 +522,7 @@ public static class UiServer
     /// id so a reconnecting EventSource resumes where it stopped (<c>Last-Event-ID</c>, or <c>?after=N</c>). Ends with
     /// an <c>end</c> event once the run has finished or its flock process is gone.
     /// </summary>
-    private static async Task<IResult> StreamAsync(RunStore store, string id, HttpContext http, TimeSpan poll, bool lan, CancellationToken stopping)
+    private static async Task<IResult> StreamAsync(RunStore store, string id, HttpContext http, TimeSpan poll, bool locked, CancellationToken stopping)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, stopping);
         var ct = cts.Token;
@@ -536,7 +553,7 @@ public static class UiServer
                         finished = true;
                     if (line <= after)
                         continue;
-                    sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(lan ? WithoutDashboardToken(json) : json).Append("\n\n");
+                    sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(locked ? WithoutDashboardToken(json) : json).Append("\n\n");
                 }
 
                 if (!finished && store.ReadMeta(id) is { } meta && RunStore.EffectiveState(meta) != RunStates.Running)
@@ -544,7 +561,7 @@ public static class UiServer
                     // Finished between reads (pick up the last lines first) or the flock process died.
                     foreach (var (line, e, json) in reader.ReadNew())
                         if (line > after)
-                            sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(lan ? WithoutDashboardToken(json) : json).Append("\n\n");
+                            sb.Append("id: ").Append(line).Append('\n').Append("data: ").Append(locked ? WithoutDashboardToken(json) : json).Append("\n\n");
                     finished = true;
                 }
 
@@ -572,8 +589,9 @@ public static class UiServer
     }
 
     /// <summary>
-    /// For <c>--lan</c>, which anyone may read: a warm environment's Aspire dashboard shows connection strings and can stop
-    /// containers, so the link goes out without what opens it.
+    /// For a browser without the page's token (everyone with <c>--lan</c>, this machine's other users without): a warm
+    /// environment's Aspire dashboard shows connection strings and can stop containers, so the link goes out without what
+    /// opens it.
     /// </summary>
     public static string WithoutDashboardToken(string text) =>
         System.Text.RegularExpressions.Regex.Replace(text, @"/login\?t=[0-9A-Za-z_\-]+", "");

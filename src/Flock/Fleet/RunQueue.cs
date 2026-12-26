@@ -5,7 +5,12 @@ namespace Flock.Fleet;
 /// <summary>A queued attempt. <see cref="Failures"/>: failed or timed-out attempts so far (lost ones do not count).</summary>
 [GenerateSerializer, Immutable]
 /// <param name="Lost">Attempts lost with their machine so far; past <see cref="RunQueue.MaxLostAttempts"/> the shard stops being requeued.</param>
-public sealed record WorkItem(FleetShard Shard, int Attempt, string? AvoidMachine, int Failures, string[]? Tests, int Lost = 0);
+/// <param name="CannotRun">Machines that said they cannot run it (<see cref="AttemptReport.CannotRunHere"/>).</param>
+public sealed record WorkItem(FleetShard Shard, int Attempt, string? AvoidMachine, int Failures, string[]? Tests, int Lost = 0,
+    string[]? CannotRun = null)
+{
+    public bool CannotRunOn(string machine) => CannotRun?.Contains(machine) == true;
+}
 
 /// <summary>An attempt an agent holds. <see cref="Silo"/> is the agent's silo; when Orleans declares it dead, the lease is lost.</summary>
 [GenerateSerializer, Immutable]
@@ -227,8 +232,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
             if (!m.CanRun(w.Shard))
                 continue;
             // Retry elsewhere, but only wait for machines that can run this shard at all.
-            if (w.AvoidMachine == machine
-                && state.Machines.Values.Any(x => x.Name != machine && MachineStates.InRun(x.State) && x.CanRun(w.Shard)))
+            if ((w.AvoidMachine == machine || w.CannotRunOn(machine)) && HasOther(w, than: machine))
                 continue;
             state.Pending.RemoveAt(i);
             var now = _now();
@@ -239,6 +243,10 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         }
         return new TakeResult(null, false);
     }
+
+    /// <summary>Whether another machine of the run can do it, as far as is known.</summary>
+    private bool HasOther(WorkItem w, string than) =>
+        state.Machines.Values.Any(x => x.Name != than && MachineStates.InRun(x.State) && x.CanRun(w.Shard) && !w.CannotRunOn(x.Name));
 
     /// <summary>True while the agent should go on with the attempt; false: stop and kill it (cancelled or lost).</summary>
     public bool Renew(string leaseId)
@@ -259,22 +267,27 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         var outcome = report.Outcome is Outcomes.Passed or Outcomes.Failed or Outcomes.TimedOut ? report.Outcome
             : state.Cancelled ? Outcomes.Cancelled
             : Outcomes.HostLost;
-        Finish(l, outcome, report.DurationSeconds, report.ExitCode, report.TrxFile, report.Output, report.FailedTests, report.TrxId);
+        Finish(l, outcome, report.DurationSeconds, report.ExitCode, report.TrxFile, report.Output, report.FailedTests, report.TrxId, report.CannotRunHere);
         return true;
     }
 
     private void Finish(LeaseState l, string outcome, double seconds, int? exitCode, string? trx, string? output, string[]? failedTests,
-        string? trxId = null)
+        string? trxId = null, bool cannotRunHere = false)
     {
         var item = l.Item;
         var hostLost = outcome == Outcomes.HostLost;
         var failed = outcome is Outcomes.Failed or Outcomes.TimedOut;
         var retry = !state.Cancelled && ((hostLost && item.Lost + 1 < MaxLostAttempts) || (failed && item.Failures + 1 < Spec.MaxAttempts));
+        // Nothing ran, so it uses up no attempt: every other machine gets its chance, and this one no second.
+        cannotRunHere &= failed;
+        if (cannotRunHere)
+            retry = !state.Cancelled && HasOther(item, than: l.Machine);
         // A lost attempt says nothing about the tests, so it goes back as it was; a failed one narrows to its failed tests.
-        var nextTests = hostLost ? item.Tests
+        var nextTests = hostLost || cannotRunHere ? item.Tests
             : retry && Spec.RetryFailedTestsOnly ? failedTests is { Length: > 0 } ? failedTests : null
             : null;
-        var next = new WorkItem(item.Shard, item.Attempt + 1, l.Machine, item.Failures + (failed ? 1 : 0), nextTests, item.Lost + (hostLost ? 1 : 0));
+        var next = new WorkItem(item.Shard, item.Attempt + 1, l.Machine, item.Failures + (failed && !cannotRunHere ? 1 : 0), nextTests,
+            item.Lost + (hostLost ? 1 : 0), cannotRunHere ? [.. item.CannotRun ?? [], l.Machine] : item.CannotRun);
 
         var record = new AttemptRecord(item.Shard.Id, l.Machine, item.Attempt, outcome, Math.Round(seconds, 1), exitCode, trx, output,
             item.Tests, l.Lease.Slot, trxId);

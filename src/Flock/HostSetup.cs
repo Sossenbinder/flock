@@ -183,7 +183,7 @@ public static partial class HostSetup
     private static async Task<bool> StartsContainersAsync(string repoRoot, CancellationToken ct)
     {
         var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
-            .WithArguments(["grep", "-qiE", "Testcontainers|Aspire\\.|Docker", "--", "*.csproj", "*.props", "*.targets"]).ExecuteAsync(ct);
+            .WithArguments(["grep", "--untracked", "-qiE", "Testcontainers|Aspire\\.|Docker", "--", "*.csproj", "*.props", "*.targets"]).ExecuteAsync(ct);
         return r.ExitCode != 1;
     }
 

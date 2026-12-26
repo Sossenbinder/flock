@@ -32,7 +32,8 @@ public sealed class TestingPlatformTests
         Assert.Contains("<X />", files["job.runsettings"]);
         var (whole, none) = TestingPlatform.ShardCommand(new TestApp(TestAppKind.Runsettings, false), shard with { Filter = null }, "job", "s1.trx", "base.runsettings", null);
         Assert.Null(none);
-        Assert.EndsWith("--output Detailed --settings base.runsettings", string.Join(' ', whole));
+        // Without a filter "no test ran" (exit code 8) stays the failure it is.
+        Assert.EndsWith("--no-ansi --no-progress --output Detailed --settings base.runsettings", string.Join(' ', whole));
     }
 
     [Theory]

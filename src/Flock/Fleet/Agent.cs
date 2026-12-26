@@ -1093,11 +1093,12 @@ public sealed class AgentWorker(
         string outcome;
         int? exitCode = null;
         string? trx = null, output = null;
+        var cannotRunHere = false;
         try
         {
             var r = await executor.RunShardAsync(toRun, lease.Attempt, attemptCt.Token);
             outcome = r.Succeeded ? Outcomes.Passed : Outcomes.Failed;
-            (exitCode, trx, output) = (r.ExitCode, r.TrxPath, r.Output);
+            (exitCode, trx, output, cannotRunHere) = (r.ExitCode, r.TrxPath, r.Output, r.CannotRunHere);
             if (outcome == Outcomes.Passed && tests is not null && Retry.CheckCoverage(r.TrxPath, tests) is { } gap)
                 (outcome, output) = (Outcomes.Failed, gap);
         }
@@ -1140,7 +1141,7 @@ public sealed class AgentWorker(
             }
             if (output is { Length: > 4000 })
                 output = "…" + output[^4000..];
-            var report = new AttemptReport(outcome, sw.Elapsed.TotalSeconds, exitCode, trxName, output, failedTests, trxId);
+            var report = new AttemptReport(outcome, sw.Elapsed.TotalSeconds, exitCode, trxName, output, failedTests, trxId, cannotRunHere);
             // While the agent stops (its silo is going away) one quick try; the coordinator requeues it otherwise.
             accepted = ct.IsCancellationRequested
                 ? await OnceAsync(() => run.Complete(lease.LeaseId, report), TimeSpan.FromSeconds(5))

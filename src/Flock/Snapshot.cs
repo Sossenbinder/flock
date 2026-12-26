@@ -7,16 +7,19 @@ public sealed class GitException(string message) : Exception(message);
 
 public static class Git
 {
+    /// <summary>Runs git and returns what it printed, trimmed; with <c>-z</c> as it is, for a name may begin with a space.</summary>
     public static async Task<string> RunAsync(string workDir, IReadOnlyList<string> args, CancellationToken ct,
-        IReadOnlyDictionary<string, string?>? env = null)
+        IReadOnlyDictionary<string, string?>? env = null, string? stdin = null)
     {
         var cmd = Cli.Wrap("git").WithWorkingDirectory(workDir).WithArguments(args).WithValidation(CommandResultValidation.None);
         if (env is not null)
             cmd = cmd.WithEnvironmentVariables(env);
+        if (stdin is not null)
+            cmd = cmd.WithStandardInputPipe(PipeSource.FromString(stdin));
         var r = await cmd.ExecuteBufferedAsync(ct);
         if (r.ExitCode != 0)
             throw new GitException($"git {string.Join(' ', args)} failed ({r.ExitCode}): {r.StandardError.Trim()}");
-        return r.StandardOutput.Trim();
+        return args.Contains("-z") ? r.StandardOutput : r.StandardOutput.Trim();
     }
 
     public static async Task<string> TopLevelAsync(string dir, CancellationToken ct) =>
@@ -32,7 +35,7 @@ public sealed record SnapshotResult(string Commit, string Tree, string? Parent);
 /// It holds what a build here would see: files in Git LFS with their content instead of the pointer, and the files of
 /// checked-out submodules as ordinary files. The other machines have neither the LFS server nor the submodules' remotes.
 /// </summary>
-public static class Snapshot
+public static partial class Snapshot
 {
     public static async Task<SnapshotResult> CreateAsync(string repoRoot, CancellationToken ct)
     {
@@ -52,9 +55,10 @@ public static class Snapshot
                 ["GIT_AUTHOR_EMAIL"] = "flock@localhost",
                 ["GIT_COMMITTER_NAME"] = "flock",
                 ["GIT_COMMITTER_EMAIL"] = "flock@localhost",
+                ["LC_ALL"] = "C", // AddAllAsync reads an error message
             };
 
-            await Git.RunAsync(repoRoot, ["add", "-A", "--", ":/"], ct, env);
+            await AddAllAsync(repoRoot, env, ct);
             await AddLfsContentAsync(repoRoot, env, ct);
             await AddSubmodulesAsync(repoRoot, env, ct);
             var tree = await Git.RunAsync(repoRoot, ["write-tree"], ct, env);
@@ -76,6 +80,31 @@ public static class Snapshot
         }
     }
 
+    /// <summary>
+    /// <c>git add -A</c>, which refuses the whole directory for one nested repository without a commit (somebody's
+    /// <c>git init</c>). Such a one stays out, like every other nested repository that is no submodule.
+    /// </summary>
+    private static async Task AddAllAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
+    {
+        List<string> args = ["add", "-A", "--", ":/"];
+        while (true)
+        {
+            try
+            {
+                await Git.RunAsync(repoRoot, args, ct, env);
+                return;
+            }
+            catch (GitException ex) when (NoCommitCheckedOut().Match(ex.Message) is { Success: true } m
+                                          && $":(top,exclude,literal){m.Groups[1].Value}" is var without && !args.Contains(without))
+            {
+                args.Add(without);
+            }
+        }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex("'([^'\n]+)/' does not have a commit checked out")]
+    private static partial System.Text.RegularExpressions.Regex NoCommitCheckedOut();
+
     /// <summary>Stages files with <c>filter=lfs</c> again, without the filter that would turn them into pointers.</summary>
     private static async Task AddLfsContentAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
     {
@@ -84,10 +113,8 @@ public static class Snapshot
             return;
         // An empty process filter that is not required: git takes the files as they are. By name, because `git add`
         // knows the attr pathspec only since git 2.43.
-        await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithEnvironmentVariables(env)
-            .WithArguments(["--literal-pathspecs", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
-                "add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"])
-            .WithStandardInputPipe(PipeSource.FromString(files)).ExecuteBufferedAsync(ct);
+        await Git.RunAsync(repoRoot, ["--literal-pathspecs", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+            "add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"], ct, env, files);
     }
 
     /// <summary>
@@ -121,16 +148,22 @@ public static class Snapshot
         var ids = (await Git.RunAsync(from, ["ls-tree", "-r", "-t", tree], ct)).Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Split('\t')[0].Split(' ')).Where(f => f[1] != "commit").Select(f => f[2])
             .Append(tree).Distinct();
-        var known = await (Cli.Wrap("git").WithWorkingDirectory(to).WithArguments(["cat-file", "--batch-check"])
-            .WithStandardInputPipe(PipeSource.FromString(string.Join('\n', ids) + "\n"))).ExecuteBufferedAsync(ct);
-        var missing = known.StandardOutput.Split('\n').Where(l => l.EndsWith(" missing", StringComparison.Ordinal)).Select(l => l[..^" missing".Length]).ToList();
+        var known = await Git.RunAsync(to, ["cat-file", "--batch-check"], ct, stdin: string.Join('\n', ids) + "\n");
+        var missing = known.Split('\n').Where(l => l.EndsWith(" missing", StringComparison.Ordinal)).Select(l => l[..^" missing".Length]).ToList();
         if (missing.Count == 0)
             return;
         var pack = Cli.Wrap("git").WithWorkingDirectory(from).WithArguments(["pack-objects", "-q", "--stdout"])
             .WithStandardInputPipe(PipeSource.FromString(string.Join('\n', missing) + "\n"));
         // A few objects loose, as git itself does (fetch.unpackLimit); many as one pack.
         string[] receive = missing.Count < 100 ? ["unpack-objects", "-q"] : ["index-pack", "--stdin"];
-        await (pack | Cli.Wrap("git").WithWorkingDirectory(to).WithArguments(receive)).ExecuteBufferedAsync(ct);
+        try
+        {
+            await (pack | Cli.Wrap("git").WithWorkingDirectory(to).WithArguments(receive)).ExecuteBufferedAsync(ct);
+        }
+        catch (CliWrap.Exceptions.CommandExecutionException ex)
+        {
+            throw new GitException($"could not copy the submodule at {from}: {ex.Message}");
+        }
     }
 
     private static void TryDelete(string path)

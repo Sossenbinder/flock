@@ -193,6 +193,17 @@ public sealed class RunSettingsTests
     }
 
     [Theory]
+    [InlineData(null, "1000000")]
+    [InlineData("<RunSettings><NUnit><NumberOfTestWorkers>2</NumberOfTestWorkers></NUnit></RunSettings>", "1000000")]
+    [InlineData("<RunSettings><NUnit><AssemblySelectLimit>5</AssemblySelectLimit></NUnit></RunSettings>", "5")]
+    public void Nunit_keeps_to_the_filter_of_a_shard_with_thousands_of_tests(string? baseXml, string expected)
+    {
+        var nunit = XDocument.Parse(RunSettings.WithFilter(baseXml, "A=1")).Root!.Elements("NUnit").Single();
+        Assert.Equal(expected, nunit.Element("AssemblySelectLimit")!.Value);
+        Assert.Equal(baseXml?.Contains("Workers") == true, nunit.Element("NumberOfTestWorkers") is not null);
+    }
+
+    [Theory]
     [InlineData("<Settings />", "root element")]
     [InlineData("<RunSettings>", "not valid XML")]
     public void Rejects_bad_base_files(string xml, string expected)

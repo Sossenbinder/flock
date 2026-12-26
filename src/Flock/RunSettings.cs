@@ -14,6 +14,8 @@ public static class RunSettings
     /// Returns <paramref name="baseXml"/> (or a minimal document) with <paramref name="filter"/> injected as
     /// <c>RunSettings/RunConfiguration/TestCaseFilter</c>. Every other setting is kept unchanged. If the base already
     /// has a TestCaseFilter, both must hold: <c>(base)&amp;(filter)</c>.
+    /// NUnit's adapter gives up on a filter that selects more than <c>AssemblySelectLimit</c> tests (2000 unless set): it
+    /// then runs the whole assembly and reports only the selected ones, so every shard would take as long as all of them.
     /// </summary>
     public static string WithFilter(string? baseXml, string filter)
     {
@@ -50,6 +52,12 @@ public static class RunSettings
             var current = existing.Value.Trim();
             existing.Value = current.Length == 0 ? filter : $"({current})&({filter})";
         }
+
+        var nunit = root.Element("NUnit");
+        if (nunit is null)
+            root.Add(nunit = new XElement("NUnit"));
+        if (nunit.Element("AssemblySelectLimit") is null)
+            nunit.Add(new XElement("AssemblySelectLimit", 1_000_000));
 
         var declaration = doc.Declaration?.ToString() ?? "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
         return declaration + "\n" + root.ToString(SaveOptions.DisableFormatting) + "\n";

@@ -123,9 +123,10 @@ public sealed record ShardLease(string LeaseId, FleetShard Shard, int Attempt, s
 /// <param name="TrxFile">The TRX file's name; null when there is none.</param>
 /// <param name="FailedTests">The failed tests' fully qualified names when a partial retry is possible (<see cref="Retry.FailedTests"/>).</param>
 /// <param name="TrxId">The TRX file's id in the agent's content store, where the client reads it from (protocol 5).</param>
+/// <param name="CannotRunHere">Nothing ran: this machine lacks what the shard needs (<see cref="ShardExecution.CannotRunHere"/>).</param>
 [GenerateSerializer, Immutable]
 public sealed record AttemptReport(string Outcome, double DurationSeconds, int? ExitCode, string? TrxFile, string? Output, string[]? FailedTests,
-    string? TrxId = null);
+    string? TrxId = null, bool CannotRunHere = false);
 
 /// <summary>One finished attempt, as recorded by the run.</summary>
 [GenerateSerializer, Immutable]

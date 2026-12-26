@@ -218,6 +218,29 @@ public sealed class UiApiTests : IAsyncLifetime
         await app.StopAsync(CancellationToken.None);
     }
 
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_opens_a_warm_environments_dashboard_goes_only_to_the_browser_with_the_token()
+    {
+        var log = RunEventLog.Create(_state.Path, "env-run", _repo.Path, "Sample");
+        log.Append(new RunEvent { Type = EventTypes.EnvReady, Host = "m1", DashboardUrl = "http://192.0.2.7:18888/login?t=opensesame" });
+        log.Finish("passed");
+        await using var lan = UiServer.Build(new UiOptions(Port: 0, Lan: true, StateDir: _state.Path));
+        await lan.StartAsync(Ct);
+        using var stranger = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{UiServer.BoundPort(lan)}") };
+        foreach (var path in (string[])["/api/runs/env-run", "/api/runs/env-run/stream"])
+        {
+            foreach (var client in (HttpClient[])[stranger, _http])
+            {
+                var text = await client.GetStringAsync(path, Ct);
+                Assert.Contains("http://192.0.2.7:18888", text);
+                Assert.DoesNotContain("opensesame", text);
+            }
+            using var mine = new HttpRequestMessage(HttpMethod.Get, path) { Headers = { { "Cookie", $"{UiServer.TokenCookie}={Token}" } } };
+            Assert.Contains("opensesame", await (await _http.SendAsync(mine, Ct)).Content.ReadAsStringAsync(Ct));
+        }
+        await lan.StopAsync(CancellationToken.None);
+    }
+
     [Theory]
     [InlineData("localhost", true, true)]
     [InlineData("192.0.2.7", false, true)]
@@ -225,13 +248,15 @@ public sealed class UiApiTests : IAsyncLifetime
     [InlineData("desktop", false, true)]
     [InlineData("other.local", false, true)]
     [InlineData("Desktop.home.example", false, true)]
+    [InlineData("desktop.attacker.example", false, false)]
+    [InlineData("other.home.example", false, false)]
     [InlineData("desktop-attacker.example", false, false)]
     [InlineData("attacker.example", false, false)]
     [InlineData("", false, false)]
     public void Only_names_of_this_machine_are_answered(string host, bool onLoopback, bool withLan)
     {
-        Assert.Equal(onLoopback, UiServer.IsOurName(host, lan: false, "desktop"));
-        Assert.Equal(withLan, UiServer.IsOurName(host, lan: true, "desktop"));
+        Assert.Equal(onLoopback, UiServer.IsOurName(host, lan: false, "desktop", ["home.example"]));
+        Assert.Equal(withLan, UiServer.IsOurName(host, lan: true, "desktop", ["home.example"]));
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

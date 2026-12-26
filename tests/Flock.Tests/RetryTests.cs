@@ -125,6 +125,22 @@ public sealed class RetrySelectionTests : IDisposable
         Assert.Null(Retry.FailedTests(Failed(clean, outcome: AttemptOutcome.HostLost)));
     }
 
+    [Theory]
+    // Seen with a failed test: xUnit.net v2 and v3 on VSTest; MSTest, NUnit and TUnit on Microsoft.Testing.Platform.
+    [InlineData("[xUnit.net 00:00:00.76]     Shop.Billing.Tests.RefundTests.Refund_arrives [FAIL]", false)]
+    [InlineData("Exit code indicates failure: '2'. Please refer to https://aka.ms/testingplatform/exitcodes for more information.", false)]
+    // The test process died: later tests never ran, so a retry of the failed ones alone could pass without them.
+    [InlineData("Test host process pid: 4711 crashed.", true)]
+    [InlineData("Exit code indicates failure: '1'. Please refer to https://aka.ms/testingplatform/exitcodes for more information.", true)]
+    [InlineData("Der aktive Testlauf wurde abgebrochen. Grund: Der Testhostprozess ist abgestürzt.", true)]
+    [InlineData("[xUnit.net 00:01:00.85]     [FATAL ERROR] Xunit.Sdk.TestPipelineException", true)]
+    public void A_run_that_ended_early_is_retried_whole_in_any_language(string runInfo, bool endedEarly)
+    {
+        var trx = TrxFile.Write(_dir.Combine("info.trx"), [TrxFile.Fail("Ns.A", "X")], runInfo: runInfo);
+        Assert.Equal(endedEarly, Trx.Load(trx).Aborted);
+        Assert.Equal(endedEarly, Retry.FailedTests(Failed(trx)) is null);
+    }
+
     [Fact]
     public void Merge_counts_a_test_that_passed_on_retry_as_passed_and_flaky()
     {

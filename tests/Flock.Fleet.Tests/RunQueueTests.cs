@@ -98,6 +98,29 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void Machines_that_cannot_run_a_shard_use_up_no_attempt_and_do_not_get_it_again()
+    {
+        var q = NewQueue(shards: [Shards[1]]);
+        Ready(q, "m1", "s1");
+        Ready(q, "m2", "s2");
+        Ready(q, "m3", "s3");
+        var cannot = Failed() with { CannotRunHere = true };
+        q.Complete(Take(q, "m1", "s1").LeaseId, cannot);
+        Assert.Null(q.Take("m1", "s1", 0).Lease);
+        q.Complete(Take(q, "m2", "s2").LeaseId, cannot);
+        Assert.Null(q.Take("m1", "s1", 0).Lease);
+        Assert.Null(q.Take("m2", "s2", 0).Lease);
+        q.Complete(Take(q, "m3", "s3").LeaseId, Passed);
+        Assert.True(q.Done);
+
+        // Nobody can: the run ends with that failure.
+        var none = NewQueue(shards: [Shards[1]]);
+        Ready(none, "m1", "s1");
+        none.Complete(Take(none, "m1", "s1").LeaseId, cannot);
+        Assert.True(none.Done);
+    }
+
+    [Fact]
     public void A_retry_runs_the_whole_shard_when_the_failed_tests_are_unknown_or_partial_retries_are_off()
     {
         var q = NewQueue();

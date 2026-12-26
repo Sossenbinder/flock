@@ -141,7 +141,13 @@ public sealed class Scheduler(
     /// <param name="Attempt">Attempt number, 1-based; unique per shard (TRX names and events use it).</param>
     /// <param name="Failures">Failed or timed-out attempts so far. Attempts lost with their host do not count.</param>
     /// <param name="Tests">A partial retry's tests (fully qualified names); null runs the whole shard.</param>
-    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost, int Failures = 0, IReadOnlyList<string>? Tests = null);
+    private sealed record WorkItem(Shard Shard, int Attempt, string? AvoidHost, int Failures = 0, IReadOnlyList<string>? Tests = null)
+    {
+        /// <summary>Hosts that said they cannot run this shard (<see cref="ShardExecution.CannotRunHere"/>).</summary>
+        public IReadOnlyList<string> CannotRun { get; init; } = [];
+
+        public bool HasOther(IEnumerable<string> alive, string than) => alive.Any(h => h != than && !CannotRun.Contains(h));
+    }
 
     /// <summary>Plan order for the queue: estimatedSeconds descending, unknown estimates last, stable otherwise.</summary>
     public static IReadOnlyList<Shard> Order(IReadOnlyList<Shard> shards) =>
@@ -256,15 +262,19 @@ public sealed class Scheduler(
             var hostLost = attempt.Outcome == AttemptOutcome.HostLost;
             var failed = attempt.Outcome is AttemptOutcome.Failed or AttemptOutcome.TimedOut;
             var retry = !ct.IsCancellationRequested && (hostLost || (failed && item.Failures + 1 < _options.MaxAttempts));
+            // Nothing ran, so it uses up no attempt: every other host gets its chance, and this one no second.
             if (attempt.CannotRunHere)
                 lock (run.Gate)
-                    retry = retry && run.Alive.Any(h => h != host.Name);
+                    retry = !ct.IsCancellationRequested && item.HasOther(run.Alive, than: host.Name);
             // A lost attempt says nothing about the tests, so it is repeated as it was; a failed one narrows to its
             // failed tests when the TRX allows it.
-            var nextTests = hostLost ? item.Tests
+            var nextTests = hostLost || attempt.CannotRunHere ? item.Tests
                 : retry && _options.RetryFailedTestsOnly ? Retry.FailedTests(attempt)
                 : null;
-            var next = new WorkItem(item.Shard, item.Attempt + 1, host.Name, item.Failures + (failed ? 1 : 0), nextTests);
+            var next = new WorkItem(item.Shard, item.Attempt + 1, host.Name, item.Failures + (failed && !attempt.CannotRunHere ? 1 : 0), nextTests)
+            {
+                CannotRun = attempt.CannotRunHere ? [.. item.CannotRun, host.Name] : item.CannotRun,
+            };
 
             var firstLoss = false;
             if (hostLost)
@@ -391,11 +401,10 @@ public sealed class Scheduler(
 
         public WorkItem? TakeFor(string host)
         {
-            var othersAlive = Alive.Any(h => h != host);
             for (var i = 0; i < Pending.Count; i++)
             {
                 var w = Pending[i];
-                if (w.AvoidHost == host && othersAlive)
+                if ((w.AvoidHost == host || w.CannotRun.Contains(host)) && w.HasOther(Alive, than: host))
                     continue;
                 Pending.RemoveAt(i);
                 return w;

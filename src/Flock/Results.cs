@@ -49,6 +49,23 @@ public static partial class Trx
         RegexOptions.IgnoreCase | RegexOptions.Multiline)]
     public static partial Regex AbortedMarker();
 
+    /// <summary>
+    /// Whether an error in the TRX's run information means that the run did not get to its end. Known to be harmless are
+    /// xUnit's lines for failed tests (<c>[xUnit.net 00:00:00.76]  … [FAIL]</c>) and Microsoft.Testing.Platform's note that
+    /// tests failed (exit code 2). Everything else counts as an end before time, in whatever words and language: "The active
+    /// test run was aborted", "Test host process pid: 123 crashed.". A retry then runs the whole shard, which costs time;
+    /// the other mistake would pass tests that never ran.
+    /// </summary>
+    public static bool EndedEarly(string error)
+    {
+        var text = error.Trim();
+        return AbortedMarker().IsMatch(text)
+               || !text.StartsWith("[xUnit.net ", StringComparison.Ordinal) && !CleanExit().IsMatch(text);
+    }
+
+    [GeneratedRegex(@"'2'.*aka\.ms/testingplatform/exitcodes", RegexOptions.Singleline)]
+    private static partial Regex CleanExit();
+
     public static TrxReport Load(string path) => Parse(File.ReadAllText(path));
 
     public static TrxReport Parse(string xml)
@@ -89,7 +106,8 @@ public static partial class Trx
         var summary = root.Element(ns + "ResultSummary");
         var aborted = (string?)summary?.Attribute("outcome") == "Aborted"
             || (int?)summary?.Element(ns + "Counters")?.Attribute("aborted") > 0
-            || summary?.Descendants(ns + "RunInfo").Any(i => AbortedMarker().IsMatch(i.Value)) == true
+            || summary?.Descendants(ns + "RunInfo").Any(i =>
+                (string?)i.Attribute("outcome") == "Error" ? EndedEarly(i.Value) : AbortedMarker().IsMatch(i.Value)) == true
             || summary?.Element(ns + "Output")?.Element(ns + "StdOut")?.Value is { } stdout && AbortedMarker().IsMatch(stdout);
         return new TrxReport(tests, aborted, root.Descendants(ns + "TestMethod").Select(m => (string?)m.Attribute("adapterTypeName")).FirstOrDefault());
     }

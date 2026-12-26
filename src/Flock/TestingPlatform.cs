@@ -72,8 +72,11 @@ public static partial class TestingPlatform
         List<string> cmd = ["dotnet", "test", "--project", shard.Project, "--no-build", "-c", "Release"];
         if (shard.Framework is not null)
             cmd.AddRange(["-f", shard.Framework]);
-        // 8: no test matched. As with VSTest, a shard whose classes are gone is no failure.
-        cmd.AddRange(["--results-directory", Remote.RunDirToken, "--no-ansi", "--no-progress", "--ignore-exit-code", "8"]);
+        cmd.AddRange(["--results-directory", Remote.RunDirToken, "--no-ansi", "--no-progress"]);
+        // 8: no test ran. With a filter that is no failure, as with VSTest: the shard's classes are gone. A whole project
+        // without tests fails, as it does with plain `dotnet test`.
+        if (shard.Filter is not null)
+            cmd.AddRange(["--ignore-exit-code", "8"]);
         if (app is { Trx: true, Kind: TestAppKind.XunitV3 })
             cmd.AddRange(["--report-xunit-trx", "--report-xunit-trx-filename", trxFileName]);
         else if (app.Trx)

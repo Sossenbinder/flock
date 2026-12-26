@@ -65,6 +65,8 @@ public sealed class Remote
         // MSBuild keeps its worker processes for 15 minutes for the next build of the same session. Every flock job has a
         // session of its own, so nothing ever reused them: each build left up to one idle process of 100 MB per CPU.
         s.Line("export MSBUILDDISABLENODEREUSE=1");
+        // flock reads what dotnet prints (errors, crashes, tests when there is no TRX).
+        s.Line("export DOTNET_CLI_UI_LANGUAGE=en");
 
         if (Host.Dotnet is { } dotnet)
         {

@@ -58,6 +58,7 @@ public sealed class SnapshotTests
         await Git(repo.Path, "config", "filter.lfs.required", "true");
         await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "*.png filter=lfs diff=lfs merge=lfs -text\n", Ct);
         await File.WriteAllTextAsync(repo.Combine("a.png"), "picture", Ct);
+        await File.WriteAllTextAsync(repo.Combine(" space.png"), "space", Ct);
         await Flock.Git.RunAsync(repo.Path, ["add", "-A"], Ct, noLfs);
         await Flock.Git.RunAsync(repo.Path, ["commit", "-q", "-m", "init"], Ct, noLfs);
         Assert.Equal("pointer", await Git(repo.Path, "show", "HEAD:a.png"));
@@ -67,6 +68,7 @@ public sealed class SnapshotTests
 
         Assert.Equal("picture", await Git(repo.Path, "show", $"{snapshot.Commit}:a.png"));
         Assert.Equal("new picture", await Git(repo.Path, "show", $"{snapshot.Commit}:new.png"));
+        Assert.Equal("space", await Git(repo.Path, "show", $"{snapshot.Commit}: space.png"));
         Assert.Equal("?? new.png", await Flock.Git.RunAsync(repo.Path, ["status", "--short"], Ct, noLfs));
     }
 
@@ -110,6 +112,21 @@ public sealed class SnapshotTests
         Assert.Equal(snapshot.Tree, (await Snapshot.CreateAsync(repo.Path, Ct)).Tree);
         await File.WriteAllTextAsync(repo.Combine("ext", "with space", "m.txt"), "m2", Ct);
         Assert.Equal("m2", await Git(repo.Path, "show", $"{(await Snapshot.CreateAsync(repo.Path, Ct)).Commit}:ext/with space/m.txt"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_nested_repository_without_a_commit_stays_out_and_stops_nothing()
+    {
+        using var repo = await NewRepoAsync();
+        await File.WriteAllTextAsync(repo.Combine("a.txt"), "a", Ct);
+        foreach (var dir in (string[])["try out", "deep/try [2]"])
+        {
+            Directory.CreateDirectory(repo.Combine(dir));
+            await Git(repo.Combine(dir), "init", "-q");
+            await File.WriteAllTextAsync(repo.Combine(dir, "x.txt"), "x", Ct);
+        }
+        var snapshot = await Snapshot.CreateAsync(repo.Path, Ct);
+        Assert.Equal("a.txt", await Git(repo.Path, "ls-tree", "-r", "--name-only", snapshot.Commit));
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
