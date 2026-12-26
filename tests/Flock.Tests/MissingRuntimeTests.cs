@@ -134,7 +134,7 @@ public sealed class MissingRuntimeTests
         await using (var old = new RemoteHostExecutor(remote, Context(shards) with { Commit = pinned.Commit }, log.Add))
             Assert.Equal("global.json asks for the .NET SDK 11.0.101, which this machine does not have (it has 10.0.405). Install it:\n" +
                          $"    curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --version 11.0.101 --install-dir {tools.Path}",
-                (await Assert.ThrowsAsync<InvalidOperationException>(() => old.PrepareAsync(Ct))).Message);
+                (await Assert.ThrowsAsync<InvalidOperationException>(() => old.PrepareAsync(Ct))).Message.Replace(" /private/var/", " /var/")); // macOS: a link
         Assert.DoesNotContain(log, l => l.Contains("building"));
         await File.WriteAllTextAsync(dotnet, "#!/bin/bash\ncase \"$*\" in build*all-tests.proj*) exit 1;; build*) echo 'Bad.cs(1,1): error CS1002: ; expected [Bad.csproj]'; exit 1;; esac\n", Ct);
 

@@ -81,10 +81,10 @@ cd ~ && dotnet nuget add source https://nuget.corp.example/v3/index.json --name 
   --username me --password "$TOKEN" --store-password-in-clear-text
 ```
 
-On a machine where flock installed .NET, `dotnet` is `~/.dotnet/dotnet`. For a new token, use `dotnet nuget update source corp`
-with the same three login options. NuGet can encrypt a password on Windows only, hence the last option; the file is readable by you alone. Take a token that may
-only read packages. A machine without a login that the feed
-accepts says so, with this command, and the others do its work.
+On a machine where flock installed .NET, `dotnet` is `~/.dotnet/dotnet`. For a new token, use `dotnet nuget update source
+corp` with the same three login options. NuGet can encrypt a password on Windows only, hence the last option; the file is
+readable by you alone. Take a token that may only read packages. A machine without a login that the feed accepts says so,
+with this command, and the others do its work.
 
 - On a fleet, a machine first copies the packages it lacks from one that has built the repository, private ones too. So a
   machine without a login may still build, as long as no new package is needed. If a machine must not have those packages,

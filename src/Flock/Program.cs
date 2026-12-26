@@ -2,6 +2,7 @@ using System.CommandLine;
 using System.Runtime.InteropServices;
 using Flock;
 
+TerminalColors.Use();
 var hostsOption = new Option<string?>("--hosts-file")
 {
     Description = $"Config of the SSH hosts (default: {CommandLineText.Short(Hosts.DefaultPath)})",
