@@ -15,13 +15,13 @@ that is online, builds and tests there, and brings back one result.
 - **Flaky tests get named.** A failed test runs once more, on another machine if there is one. If it passes then, the run is
   green and the test is listed as flaky.
 
-**Status: 0.1.** Linux on x64 and arm64; on macOS without a fleet. It was written for one person's machines at home and is used there; few others have tried it.
-[Issues](https://github.com/Sossenbinder/Flock/issues) are welcome.
+**Status: 0.1.** Linux on x64 and arm64; on macOS without a fleet. It was written for one person's machines at home and is
+used there; few others have tried it. [Issues](https://github.com/Sossenbinder/Flock/issues) are welcome.
 
 ## Quick start
 
-You need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Linux or macOS ([what works where](docs/usage.md#platforms)). There is no NuGet package yet, so
-install flock from a clone:
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Linux or macOS
+([what works where](docs/usage.md#platforms)). There is no NuGet package yet, so install flock from a clone:
 
 ```sh
 git clone https://github.com/Sossenbinder/Flock && cd Flock

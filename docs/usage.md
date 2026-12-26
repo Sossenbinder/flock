@@ -20,10 +20,11 @@ submodules with their files.
   cost more than sharing saves. `shardSeconds` sets it. The last shard of a split project runs every class the others do not
   list, so a class added since still runs.
 - **Where**: the [fleet](fleet.md) when one of its agents is online; else the [SSH hosts](ssh-hosts.md) of
-  `~/.config/flock/hosts.json`; else this machine alone (a slot per 2 CPUs and 2.5 GiB, at most 4). The first line says which and why.
+  `~/.config/flock/hosts.json`; else this machine alone (a slot per 2 CPUs and 2.5 GiB, at most 4). The first line says
+  which and why.
   `--fleet`, `--ssh` or `--local` force one. A suite too short to gain from other machines runs here: once it was green in both
-  places, flock compares what it took and says so in the first line. After a run on other machines it says when this machine
-  alone may be as quick; `flock test --local` finds out.
+  places, flock compares what it took and says so in the first line. When the suite's size or the set of machines changes, it
+  starts over. After a run on other machines it says when this machine alone may be as quick; `flock test --local` finds out.
 - **NUnit with many thousands of tests in one project** gains little from splitting: NUnit then compares every selected name
   with every test, and that alone takes longer than small tests do. The timings show it, and flock makes fewer shards.
 - **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
