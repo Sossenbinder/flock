@@ -25,8 +25,9 @@ submodules with their files.
   `--fleet`, `--ssh` or `--local` force one. A suite too short to gain from other machines runs here: once it was green in both
   places, flock compares what it took and says so in the first line. When the suite's size or the set of machines changes, it
   starts over. After a run on other machines it says when this machine alone may be as quick; `flock test --local` finds out.
-- **NUnit with many thousands of tests in one project** gains little from splitting: NUnit then compares every selected name
-  with every test, and that alone takes longer than small tests do. The timings show it, and flock makes fewer shards.
+- **NUnit with many thousands of tests in one project** gains less from splitting: NUnit compares every selected name with
+  every test, which can take longer than the tests. So flock remembers how long a project took in one, two or four shards, and
+  stays with the quickest.
 - **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
   own build and CI still say it.
 - **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that

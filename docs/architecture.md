@@ -66,7 +66,8 @@ lease in the run's state rather than a grain activation that placement could put
    results](#code-packages-and-images)). The agent locks a worktree, waits until the manifest and its blobs are in its store,
    and writes into the worktree only the files that changed. Then it builds and brings up the warm environment with the same
    `RemoteHostExecutor` and `WarmEnvironment` code as SSH mode.
-3. Each free slot calls `Take`. It gets a lease (the longest shard first) or "nothing now" or "done". The agent renews the
+3. Each free slot calls `Take`. It gets a lease (the longest shard first) or "nothing now" or "done". The last shards are left
+   to the machines with the fewest, for up to 8 s. The agent renews the
    lease every 5 s while the attempt runs, puts the TRX into its store, then calls `Complete` with the outcome, the TRX's id
    and, when the TRX names them, the failed tests. The client reads the TRX from that machine's `ContentGrain`.
 4. The run grain decides about retries exactly like the SSH scheduler. A failed or timed-out attempt is retried once, at the
