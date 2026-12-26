@@ -68,6 +68,19 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Filters_name_the_few_long_classes_and_leave_the_many_short_ones_to_the_last_shard()
+    {
+        var classes = Enumerable.Range(1, 300).ToDictionary(i => $"Ns.Tiny{i:000}", _ => 0.1);
+        for (var i = 1; i <= 9; i++)
+            classes[$"Ns.Long{i}"] = 10;
+        var shards = AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 40), ["T.csproj"], Timings("T", classes, (40, 40))).Plan.Shards;
+        Assert.Equal(3, shards.Count);
+        Assert.All(shards, s => Assert.InRange(s.EstimatedSeconds!.Value, 30, 50));
+        Assert.All(shards, s => Assert.InRange(System.Text.RegularExpressions.Regex.Matches(s.Filter!, "~").Count, 1, 9));
+        Assert.All(shards, s => Assert.DoesNotContain("Tiny", s.Filter));
+    }
+
+    [Fact]
     public void A_number_of_shards_that_proved_quicker_wins_over_what_the_model_expects()
     {
         // As measured: NUnit, whose start-up grows with the classes in a shard's filter. The model says two shards; four took 52 s.
