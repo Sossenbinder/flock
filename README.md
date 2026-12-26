@@ -96,15 +96,16 @@ commit.
 ## What to expect
 
 Three repositories on virtual machines with 4 CPUs each, everything built, and flock's timings there from earlier runs. The
-middle of three to five runs (Akka.NET with `dotnet test`: a single one) on a computer that was busy with other work:
+middle of three to four runs each, except for a single one of Akka.NET with `dotnet test`:
 
 | | `dotnet test` on one | `flock test` on two |
 | --- | --- | --- |
-| [Akka.NET](https://github.com/akkadotnet/akka.net), only Akka.Streams.Tests: 2,008 tests | 11 min 6 s | 3 min 17 s |
-| [Polly](https://github.com/App-vNext/Polly): 6,218 tests | 57 s | 1 min 8 s |
-| [Math.NET Numerics](https://github.com/mathnet/mathnet-numerics): 21,000 tiny tests | 1 min 4 s | 1 min 21 s |
+| [Akka.NET](https://github.com/akkadotnet/akka.net), only Akka.Streams.Tests: 2,008 tests | 10 min 15 s | 2 min 45 s |
+| [Polly](https://github.com/App-vNext/Polly): 6,218 tests | 43 s | 42 s |
+| [Math.NET Numerics](https://github.com/mathnet/mathnet-numerics): 21,000 tiny tests | 59 s | 1 min 15 s |
 
-A suite of many minutes gains; one of about a minute gets slower. Once a suite has run both ways, with `--local` and on the
+A suite of many minutes gains; one of about a minute does not, or gets slower. All three virtual machines shared one laptop, and
+when that was busy with other work, Polly was slower with flock, too. Once a suite has run both ways, with `--local` and on the
 fleet, `flock test` uses the quicker one.
 
 - **Each machine builds for itself.** Only changed files travel, and builds are incremental, but the first run on a new
