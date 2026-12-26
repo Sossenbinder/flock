@@ -141,7 +141,7 @@ start_agent() {
   # setsid: the agent outlives this script; its own HOME keeps it away from ~/.config/flock.
   # The shared NuGet cache of the real home, resolved before HOME changes (prefix assignments apply left to right).
   local nuget="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
-  # agent-c starts with its own empty NuGet folder: its first run copies the packages from a peer (decision 39).
+  # agent-c starts with its own empty NuGet folder: its first run copies the packages from a peer.
   [ "$n" = agent-c ] && nuget="$dir/nuget" && mkdir -p "$nuget"
   HOME="$dir/home" NUGET_PACKAGES="$nuget" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     FLOCK_FLEET_FILE="$dir/fleet.json" FLOCK_ORLEANS_LOG=Warning \

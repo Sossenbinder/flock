@@ -95,12 +95,12 @@ redis_bytes() { # Redis' own counters: bytes in plus out since it started
 scenario_network() {
   # Where a run's network time and bytes go, per machine: cold (empty content stores and worktrees; with
   # NETWORK_COLD_NUGET=1 also empty NuGet folders), warm (nothing changed) and daily (one line changed).
-  # NETWORK_REPO=sample (default) or next (its .flock.json plan; start agents with FLEET_DOTNET, FLEET_AGENT_MEMORY and
-  # FLEET_PLAYWRIGHT as in docs/history/fleet-rounds.md); NETWORK_AGENTS (default "agent-1 agent-2 agent-3"); NETWORK_PHASES (default
+  # NETWORK_REPO=sample (default), or a directory under .state/client/work with its own .flock.json: then NETWORK_FILE names a source
+  # file to change for the daily run and NETWORK_DIR its repoName. NETWORK_AGENTS (default "agent-1 agent-2 agent-3"); NETWORK_PHASES (default
   # "cold warm daily").
   local repo="${NETWORK_REPO:-sample}" agents="${NETWORK_AGENTS:-agent-1 agent-2 agent-3}" dir args=() n phase r0 t0 file
   case "$repo" in sample) dir=FlockSample; args=(--plan plan.json); file=Sample.Tests/AccountsTests.cs ;;
-                  next) dir=NEXTtrial; file=src/tests/Cloud.Tests/AssemblyInfo.cs ;; *) say "unknown repo $repo"; return 1 ;; esac
+                  *) dir="${NETWORK_DIR:?the repoName}"; file="${NETWORK_FILE:?a source file to change}" ;; esac
   begin "network-$repo"
   local work="$state/client/work/$repo"
   ensure redis client
@@ -127,12 +127,12 @@ scenario_network() {
 }
 
 scenario_peercache() {
-  # NuGet packages and Playwright browsers from a peer. Run 1: agent-1 alone builds NEXT (it then offers its packages).
+  # NuGet packages and Playwright browsers from a peer. Run 1: agent-1 alone builds (it then offers its packages).
   # Run 2: agent-2 joins with an empty NuGet folder and no Playwright browser (started without FLEET_PLAYWRIGHT): it
   # copies the packages from agent-1 before restore, and the browser after its build, instead of downloading them.
-  # Start agent-1 with FLEET_DOTNET, FLEET_AGENT_MEMORY and FLEET_PLAYWRIGHT set (docs/history/fleet-rounds.md, "NEXT on the simulated cluster").
+  # NETWORK_REPO, NETWORK_DIR: as for `network`.
   begin peercache
-  local repo="${NETWORK_REPO:-next}" args=() t0
+  local repo="${NETWORK_REPO:-sample}" args=() t0
   [ "$repo" = sample ] && args=(--plan plan.json)
   ensure redis client agent-1
   ensure_down agent-2 agent-3
@@ -143,7 +143,7 @@ scenario_peercache() {
     docker logs --since 20m flock-fleet-agent-1 2>&1 | grep -E "NuGet: offering" | tail -1 | tee -a "$log"
   fi
   # A new machine: nothing of the repository, no packages, no browsers, an empty content store.
-  local dir=NEXTtrial; [ "$repo" = sample ] && dir=FlockSample
+  local dir=FlockSample; [ "$repo" = sample ] || dir="${NETWORK_DIR:?the repoName}"
   rm -rf "$state/agent-2/nuget" "$state/agent-2/home/.cache/ms-playwright" "$state/agent-2/flock-home/store" "$state/agent-2/flock-home/$dir"
   say "agent-2: empty NuGet folder, content store and worktrees, no Playwright browsers"
   FLEET_PLAYWRIGHT= "$F" start agent-2 >/dev/null
@@ -591,7 +591,7 @@ SH
 
 scenario_bare() {
   begin bare
-  # The owner's steps (docs/fleet.md, "Set up") from nothing: two bare Ubuntu machines (sshd, git, curl and the
+  # The setup (docs/fleet.md, "Set up") from nothing: two bare Ubuntu machines (sshd, git, curl and the
   # Docker CLI; no .NET, no ICU) as "server" (Redis and an agent) and "desktop" (transient agent), and a fresh "laptop"
   # HOME in the client container with flock installed as a .NET tool. Ports differ from the defaults only because every
   # sandbox machine shares the host's network.
@@ -672,8 +672,8 @@ scenario_auto() {
 
 scenario_firstrun() {
   begin firstrun
-  # The owner's first run as docs/fleet.md ("Set up") now has it, from nothing: the same bare machines as `bare`,
-  # with round 8's flow: add-machine server --store sets the fleet up (no fleet init), add-machine --repo, the root
+  # A first run as docs/fleet.md ("Set up") now has it, from nothing: the same bare machines as `bare`,
+  # in one step: add-machine server --store sets the fleet up (no fleet init), add-machine --repo, the root
   # steps as one ssh line, a push fleet (no port on the laptop), and `flock test` with no flags and no plan file.
   ensure client
   local repo r="$state/bare" lap="$state/client/bare-laptop"

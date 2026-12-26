@@ -26,13 +26,13 @@ sandbox/fleet/scenarios.sh all                    # every scenario, logs and num
 Docker, a privileged container per agent) instead of the host's; `scenarios.sh images` uses it to copy images between
 them. Testcontainers works there, an Aspire AppHost does not (its containers listen on the daemon's own loopback).
 
-`scenarios.sh bare` is the owner's setup from nothing: two `flock-bare-node` machines (`bare/Dockerfile`: Ubuntu
+`scenarios.sh bare` is a user's setup from nothing: two `flock-bare-node` machines (`bare/Dockerfile`: Ubuntu
 24.04 with sshd, git, curl and the Docker CLI, no .NET and no ICU) as "server" (sshd 2223, Redis 6392, agent
 11151/30051) and "desktop" (sshd 2224, transient, agent 11152/30052), and a fresh "laptop" HOME in the client
 container with flock installed as a .NET tool. It runs `fleet init`, `add-machine` (once without ICU, to see the root
 step), the ICU install as root, `add-machine` again, `fleet status` and the sample repositories.
 
-`scenarios.sh firstrun` is the owner's flow on the same bare machines: `add-machine server --store` (which sets the
+`scenarios.sh firstrun` is a new user's flow on the same bare machines: `add-machine server --store` (which sets the
 fleet up), `add-machine --repo`, the root step as one `ssh -t` line, and `flock test` with no flags and no plan file.
 After it: `push` (a run whose client listens on no socket and has no SSH agent), `doctor`
 (healthy, then broken, then fixed), `tools` (agents install Playwright's Chromium without root).

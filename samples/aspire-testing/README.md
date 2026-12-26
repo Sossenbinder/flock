@@ -1,7 +1,6 @@
-# Aspire.Hosting.Testing on the fleet
+# Aspire.Hosting.Testing on a fleet
 
-The tests start the AppHost
-themselves with `DistributedApplicationTestingBuilder` (Aspire 13.4.6): each test class's fixture gets its own Postgres
+The tests start the AppHost themselves with `DistributedApplicationTestingBuilder` (Aspire 13.4.6): each test class's fixture gets its own Postgres
 with its own database on a random port, removed when the class ends. The plan (3 shards, one per class) only adds
 `"requires": ["docker"]`; there is no `environment`. flock needs nothing special for it: a shard is `dotnet test` with
 a filter, and whatever the tests start, they start on the machine that runs the shard. CI builds the sample.
@@ -11,10 +10,10 @@ Per-shard resources (this sample) or a warm environment (`samples/aspire-env`, p
 | | Aspire.Hosting.Testing in the tests | Warm environment |
 | --- | --- | --- |
 | Isolation | Complete: own containers per test class | Shared per machine; each shard must isolate itself (its own database, from `FLOCK_SHARD_ID`) |
-| Cost per shard | Container start every time (Postgres about 8 s here; Neo4j Enterprise or Keycloak far more) | Nothing after the first run (NEXT's environment was reused within a second of joining in run 2 of the rehearsal) |
+| Cost per shard | Container start every time (Postgres about 8 s here; a search engine or an identity server far more) | Nothing after the first run |
 | Docker per machine | slots × classes running at once × containers per AppHost, plus one DCP per AppHost | One set per machine and repository |
 | Fixed host ports, container names, `Persistent` lifetime in the test AppHost | Break as soon as two shards run on one machine: keep them out of a test AppHost | Fine, with the agent's name in the container name (`FLOCK_AGENT`) |
-| Fits | Small, fast resources; tests that change server state | Heavy resources that start slowly (NEXT's Postgres and Neo4j) |
+| Fits | Small, fast resources; tests that change server state | Heavy resources that start slowly |
 
 Docker contention: every slot is a separate `dotnet test`, and xUnit runs test classes in parallel inside it, so a
 machine with 2 slots and 3 classes per shard can start 6 AppHosts and 6 Postgres at once. Size `slots` for that, not

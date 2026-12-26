@@ -1,23 +1,23 @@
 {
-  "repoName": "NEXT",
+  "repoName": "Shop",
   "runsettings": "src/tests.runsettings",
   "shards": [
     {
-      "id": "Json.Abstraction.Tests",
-      "project": "src/tests/Json.Abstraction.Tests/Json.Abstraction.Tests.csproj",
-      "filter": "Category!=FlakyIntegrationTest",
+      "id": "Core.Tests",
+      "project": "src/tests/Core.Tests/Core.Tests.csproj",
+      "filter": "Category!=Flaky",
       "estimatedSeconds": null
     },
     {
-      "id": "Cloud.Tests-shard-1",
-      "project": "src/tests/Cloud.Tests/Cloud.Tests.csproj",
-      "filter": "Category!=FlakyIntegrationTest&(FullyQualifiedName=Cloud.Tests.Media.UploadTests.Uploads_a_file|FullyQualifiedName=Cloud.Tests.Media.UploadTests.Rejects_empty_file)",
+      "id": "Shop.Tests-shard-1",
+      "project": "src/tests/Shop.Tests/Shop.Tests.csproj",
+      "filter": "Category!=Flaky&(FullyQualifiedName=Shop.Tests.Media.UploadTests.Uploads_a_file|FullyQualifiedName=Shop.Tests.Media.UploadTests.Rejects_empty_file)",
       "estimatedSeconds": 142
     },
     {
-      "id": "Cloud.Tests-shard-2",
-      "project": "src/tests/Cloud.Tests/Cloud.Tests.csproj",
-      "filter": "Category!=FlakyIntegrationTest&(FullyQualifiedName=Cloud.Tests.Auth.LoginTests.Logs_in|FullyQualifiedName=Cloud.Tests.Auth.LoginTests.Skipped_for_now)",
+      "id": "Shop.Tests-shard-2",
+      "project": "src/tests/Shop.Tests/Shop.Tests.csproj",
+      "filter": "Category!=Flaky&(FullyQualifiedName=Shop.Tests.Auth.LoginTests.Logs_in|FullyQualifiedName=Shop.Tests.Auth.LoginTests.Skipped_for_now)",
       "estimatedSeconds": 97.5
     }
   ]

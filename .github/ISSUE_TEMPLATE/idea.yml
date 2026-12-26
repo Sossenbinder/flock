@@ -1,0 +1,10 @@
+name: Idea
+description: Something flock should do
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to get done?
+      description: The situation rather than the solution. What do you do today?
+    validations:
+      required: true

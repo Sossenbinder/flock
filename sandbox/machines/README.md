@@ -9,7 +9,7 @@ firewalls, Docker images from a peer, Aspire with a daemon per machine, and slow
 sandbox/machines/machines.sh up               # laptop 10.77.0.10, server .11, desktop .12 (12 s once the image is built)
 sandbox/machines/machines.sh install          # flock from this source tree and the sample repositories on the laptop
 sandbox/machines/machines.sh root server 'ufw allow 22/tcp; ufw --force enable'
-sandbox/machines/machines.sh ssh laptop       # you are the owner now: docs/fleet.md, "Set up", with dev@server and dev@desktop
+sandbox/machines/machines.sh ssh laptop       # you are the user now: docs/fleet.md, "Set up", with dev@server and dev@desktop
 sandbox/machines/machines.sh slow server 20   # server sends at 20 Mbit/s, with a queue as in a home router; 0 ends it
 docker restart -t 30 flock-machine-server     # a reboot
 sandbox/machines/machines.sh down

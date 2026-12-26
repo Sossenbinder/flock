@@ -1,0 +1,72 @@
+# Using flock
+
+What `flock test` does by itself, the settings a repository can check in, and all commands. Machines are set up in
+[fleet.md](fleet.md) (an agent on each) or [ssh-hosts.md](ssh-hosts.md) (a list of hosts).
+
+## How a run is planned
+
+In a repository, `flock test` makes its own plan. It snapshots the working tree (uncommitted and untracked files included,
+ignored ones not) without touching your index, HEAD or stash. Files in Git LFS go along with their content, and checked-out
+submodules with their files.
+
+- **Test projects**: every `.csproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
+  `Microsoft.NET.Test.Sdk`, or, where `global.json` selects Microsoft.Testing.Platform, a project that builds a test
+  application of it. No restore is needed for that. The answer is cached in `.flock/` until a project, props or targets file
+  changes.
+- **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
+- **Shards**: one per test project and framework on the first run. After that, a project whose tests take longer than
+  `shardSeconds` (default 240, start-up included) is split by test class, sized from the timings of earlier runs
+  (`.flock/timings.json`, updated after every run). The last shard of a split project runs every class the others do not
+  list, so a class added since still runs.
+- **Where**: the [fleet](fleet.md) when one of its agents is online; else the [SSH hosts](ssh-hosts.md) of
+  `~/.config/flock/hosts.json`; else this machine alone (a slot per 8 CPUs, at most 4). The first line says which and why.
+  `--fleet`, `--ssh` or `--local` force one.
+- **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that
+  passes then counts as passed and is listed as flaky.
+
+After 60 s without a line, the terminal says where the run stands ("progress: 3 of 10 shards done, 2 running (Shop.Tests-4 on
+server, …)"). Results are in `.flock/runs/<runId>/` (`<machine>/*.trx`, `plan.json`; `.flock/` ignores itself). A failed run
+prints the command that runs only what failed: `flock test --plan .flock/runs/<runId>/rerun.json`.
+
+## Settings in the repository
+
+A repository can check in `.flock.json` with its defaults (every field optional):
+
+```jsonc
+{
+  "repoName": "Shop",                            // ~/.flock/<repoName>/ on each machine (default: the directory name)
+  "runsettings": "src/tests.runsettings",       // base runsettings for every shard
+  "filter": "Category!=Flaky",                  // VSTest syntax; ANDed with every shard's filter
+  "environment": { "appHost": "src/tests/Shop.AppHost/Shop.AppHost.csproj" },  // warm-env.md
+  "requires": [],                                // tools every shard needs (plan-schema.md)
+  "shardSeconds": 240,                           // aim for shards this long (start-up included)
+  "projects": {                                  // per test project (csproj name without extension)
+    "Shop.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"], "shards": 6 }
+  },
+  "exclude": ["Some.Slow.Tests"],                // test projects to leave out
+  "testProjects": null                           // or a list of .csproj paths instead of finding them
+}
+```
+
+`--plan <file>` still runs a plan made elsewhere ([plan-schema.md](plan-schema.md)).
+
+## Commands
+
+```sh
+flock test [--fleet|--ssh|--local]   # plan and run; exit 0 when every test passed
+           [-f net10.0]              # only these target frameworks
+           [--host desktop,server]   # only these machines
+           [--plan plan.json]        # a plan made elsewhere (plan-schema.md), or a failed run's rerun.json
+           [--json]                  # the summary as JSON, also in summary.json
+           [--include-busy]          # SSH hosts: also those with a high load
+           [--agent-wait 120]        # fleet: give up after this many seconds without an agent
+flock plan [--out plan.json]         # print (or write) the plan, run nothing
+flock ui [--port 5180] [--lan]       # runs, machines and history in the browser
+flock fleet add-machine|status|doctor|update|drain|wake|traffic|remove-machine|…   # fleet.md
+flock env status [--host a,b] [--repo Shop]              # warm environments per machine: ready, uptime, dashboard
+flock env down   [--host a,b] [--repo Shop] [--purge]    # stop them; --purge also removes their containers and volumes
+flock hosts setup, flock doctor                          # SSH hosts (ssh-hosts.md)
+```
+
+Exit codes: 0 passed, 1 failed (tests, or a check that found a problem), 2 wrong usage or configuration, 130 cancelled.
+

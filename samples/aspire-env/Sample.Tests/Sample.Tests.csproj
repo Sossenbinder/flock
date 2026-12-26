@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
-    <!-- VSTest path, like NEXT: flock runs dotnet test with a TRX logger and a runsettings file. -->
+    <!-- VSTest: flock runs dotnet test with a TRX logger and a runsettings file. -->
     <IsTestingPlatformApplication>false</IsTestingPlatformApplication>
     <GenerateTestingPlatformEntryPoint>false</GenerateTestingPlatformEntryPoint>
   </PropertyGroup>

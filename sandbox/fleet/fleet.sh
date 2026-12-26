@@ -15,7 +15,7 @@
 # FLEET_DOTNET=<dir> (at setup and start): agents build and test with the dotnet in that host directory, mounted
 # read-only at the same path (e.g. ~/.dotnet with a newer SDK than the image's).
 # FLEET_TRANSIENT="<agent> ..." (at setup): mark these agents transient in their fleet.json (coordinators avoid them).
-# FLEET_AGENT_MEMORY=<size> (at start): one memory limit for every agent (NEXT's Cloud.Tests needs more than 6g).
+# FLEET_AGENT_MEMORY=<size> (at start): one memory limit for every agent (large repositories may need more than 6g).
 # FLEET_PLAYWRIGHT=<dir> (at start): a host Playwright browser cache (~/.cache/ms-playwright) for the agents, read-only.
 # FLEET_DOCKER="<agent> ..." (at start): these agents get a Docker daemon of their own (Docker in Docker, a privileged
 # container) instead of the host's, as real machines have; its images stay in the volume flock-fleet-docker-<agent>.

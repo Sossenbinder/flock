@@ -1,6 +1,6 @@
 # One image for every simulated fleet machine (agents and the client): the .NET 10 SDK, git, util-linux
 # (setsid/flock), procps, iproute2 and the Docker CLI, plus ffmpeg and headless Chromium's libraries for repositories
-# whose tests render video (NEXT). The Docker daemon is the host's (socket mounted), so
+# whose tests render video. The Docker daemon is the host's (socket mounted), so
 # Testcontainers and the warm Aspire environment start their containers next to the agents, not inside them.
 FROM docker:cli AS docker-cli
 

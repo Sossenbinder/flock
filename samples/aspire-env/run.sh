@@ -2,7 +2,7 @@
 # Runs this sample end to end with `flock test --host local` (docs/warm-env.md).
 #
 # The sample is copied into a git repository of its own first: flock snapshots the repository it is started in, and
-# the Flock repository's global.json switches `dotnet test` to Microsoft.Testing.Platform, while flock (like NEXT)
+# the Flock repository's global.json switches `dotnet test` to Microsoft.Testing.Platform, while flock
 # drives VSTest. Run it twice: the first run starts the AppHost and its Postgres, the second reuses them.
 #
 #   samples/aspire-env/run.sh            # flock test

@@ -42,11 +42,11 @@ up() {
     x "$n" bash -c 'install -o dev -g dev -m 600 /dev/stdin /home/dev/.ssh/authorized_keys' < "$out/id.pub"
     echo "$n: ${address[$n]}, Docker $(x "$n" docker version --format '{{.Server.Version}}')"
   done
-  # The laptop is the one the owner sits at: its key opens the others. The first connection asks about the host key; that
-  # is the owner's to answer, so it is answered here.
+  # The laptop is the one the user sits at: its key opens the others. The first connection asks about the host key; that
+  # is the user's to answer, so it is answered here.
   if docker inspect flock-machine-laptop >/dev/null 2>&1; then
     x laptop bash -c 'install -o dev -g dev -m 600 /dev/stdin /home/dev/.ssh/id_ed25519' < "$out/id"
-    x laptop loginctl enable-linger dev # the owner is logged in there
+    x laptop loginctl enable-linger dev # the user is logged in there
     as_dev laptop 'rm -f ~/.ssh/known_hosts; for h in server desktop; do ssh-keyscan $h 2>/dev/null; done > ~/.ssh/known_hosts'
   fi
 }

@@ -4,7 +4,7 @@ Every machine runs a small agent. `flock test` finds the agents that are online,
 test shards until the run is done. Machines can join and leave while a run is going on. A laptop, a desktop and an always-on
 box are enough.
 
-How it works inside and why: [fleet-design.md](fleet-design.md).
+How it works inside and why: [architecture.md](architecture.md).
 
 - [Before you start](#before-you-start)
 - [Set up](#set-up)
@@ -19,18 +19,16 @@ How it works inside and why: [fleet-design.md](fleet-design.md).
 
 | Role | What it needs |
 | --- | --- |
-| **Your laptop** (where you type) | Linux, the .NET 10 SDK, flock ([install](../README.md#install)). It keeps the fleet's certificate authority |
+| **Your laptop** (where you type) | Linux, the .NET 10 SDK, flock ([install](../README.md#quick-start)). It keeps the fleet's certificate authority |
 | **One always-on machine** | Linux with Docker. It holds the fleet's store (Redis) and usually runs an agent too. While it is off, no run can start on the fleet |
 | **Any other machine** | Linux; Docker if the tests use containers. It may come and go |
 
-Every machine also needs an SSH server, `curl` or `wget`, 10 GB free in the home directory, and systemd if the agent is to come
-back after a reboot. .NET need not be there: flock installs it for its own user, without root.
+Every machine also needs an SSH server, `curl` or `wget`, 10 GB free in the home directory, and systemd if the agent is to
+come back after a reboot. .NET need not be there: flock installs it for its own user, without root.
 
-- **A repository whose tests run with VSTest**, the default of `dotnet test`. One whose `global.json` selects
-  Microsoft.Testing.Platform cannot run with flock yet (flock's own is one).
-- **SSH from the laptop to every machine, without a password prompt.** Connect once by hand, so its host key is known, and run
-  `ssh-copy-id me@server` if it asks for a password (without a key yet, `ssh-keygen` first). SSH is only for setting up, updating
-  and checking machines; runs do not use it.
+- **SSH from the laptop to every machine, without a password prompt.** Connect once by hand, so its host key is known, and
+  run `ssh-copy-id me@server` if it asks for a password (without a key yet, `ssh-keygen` first). SSH is only for setting up,
+  updating and checking machines; runs do not use it.
 - **Addresses that stay.** Certificates and settings carry each machine's LAN address. Give the always-on machine, at least,
   a fixed one (a DHCP reservation in the router).
 - **Ports open on the LAN**, if a machine has a firewall. The setup prints the commands:
@@ -53,7 +51,8 @@ always-on machine as you reach it over SSH.
 flock fleet add-machine server --ssh me@server --store --repo . --slots 2
 ```
 
-`--repo .` also installs the .NET SDK your tests need there. `--slots` is how many shards the machine runs at once (default 1).
+`--repo .` also installs the .NET SDK your tests need there. `--slots` is how many shards the machine runs at once (default
+1).
 
 **2. What needs root.** flock never uses sudo. It prints what is missing, also as one line to paste:
 
@@ -62,9 +61,9 @@ flock fleet add-machine server --ssh me@server --store --repo . --slots 2
     ssh -t me@server 'sudo usermod -aG docker me && sudo ufw allow 6390/tcp && …'
 ```
 
-Run that line, then the command from step 1 again (arrow up); when it said `is set up, but …`, the machine joins without that.
-If you are logged in to that machine's desktop and the line put you into the `docker` group, log out there and in again. The
-command ends with:
+Run that line, then the command from step 1 again (arrow up); when it said `is set up, but …`, the machine joins without
+that. If you are logged in to that machine's desktop and the line put you into the `docker` group, log out there and in
+again. The command ends with:
 
 ```
 [server] joined the fleet: server (2 slot(s), 16 CPUs at 3 %, 29120 MB free)
@@ -76,8 +75,8 @@ command ends with:
 flock fleet add-machine desktop --ssh me@desktop --repo . --slots 2 --transient
 ```
 
-`--transient` is for machines that come and go. They run shards like any other, but do not coordinate a run while another machine
-is there.
+`--transient` is for machines that come and go. They run shards like any other, but do not coordinate a run while another
+machine is there.
 
 **4. The laptop as a worker** (optional). Until you do this, the laptop only starts runs:
 
@@ -94,8 +93,8 @@ flock fleet doctor     # checks the store and every machine you added, and print
 flock test
 ```
 
-The first line of `flock test` says where it runs: `mode: fleet (desktop, server online)`. The first run on a machine
-is slower: it restores packages, builds everything and gets its Docker images.
+The first line of `flock test` says where it runs: `mode: fleet (desktop, server online)`. The first run on a machine is
+slower: it restores packages, builds everything and gets its Docker images.
 
 **Another repository** needs nothing more, unless it needs another .NET: then run `flock fleet add-machine <name> --ssh …
 --repo .` in it. **A second laptop** that starts runs needs flock, a certificate (`flock fleet cert laptop2 --san <its
@@ -103,7 +102,7 @@ address>` on the first laptop; the files go into `~/.config/flock/fleet/` on the
 [`fleet.json`](#configflockfleetjson) with the same `clusterId` and `redis`. Only the first can add and update machines.
 
 A repository can keep its settings (test projects, filters, tools, a warm Aspire environment) in a checked-in
-[`.flock.json`](../README.md#flock-test).
+[`.flock.json`](usage.md#settings-in-the-repository).
 
 ## Daily use
 
@@ -116,18 +115,19 @@ flock ui                         # runs, machines and history in the browser
 ```
 
 **Another evening, the desktop is asleep.** Runs use whoever is online; the desktop joins the current run when it comes up.
-`flock fleet wake desktop` wakes it (Wake-on-LAN must be on in its firmware and network card:
-`sudo ethtool -s <nic> wol g`). `"wakeOnRun": true` in the laptop's `fleet.json` does so at the start of every run.
+`flock fleet wake desktop` wakes it (Wake-on-LAN must be on in its firmware and network card: `sudo ethtool -s <nic> wol g`).
+`"wakeOnRun": true` in the laptop's `fleet.json` does so at the start of every run.
 
 **You need the desktop for yourself.** `flock fleet drain desktop` lets it finish its shards and take no new ones, also after
-a reboot. `flock fleet drain desktop --off` ends that. Type it on the laptop, or use the button on the Fleet page of `flock ui`; on
-the desktop itself `flock` is another program.
+a reboot. `flock fleet drain desktop --off` ends that. Type it on the laptop, or use the button on the Fleet page of `flock
+ui`; on the desktop itself `flock` is another program.
 
-**You updated flock.** `./install.sh`, then `flock test`: it first brings the agents that are online and idle to the same build
-(about 6 s). `flock fleet update` does the same without a run. A machine that is off or busy is updated by a later run.
+**You updated flock.** `./install.sh`, then `flock test`: it first brings the agents that are online and idle to the same
+build (about 6 s). `flock fleet update` does the same without a run. A machine that is off or busy is updated by a later run.
 
-**Nobody is online.** `flock test` says so and runs on the hosts in `hosts.json`, or on the laptop alone. In the two minutes after
-a machine lost its power it still counts as online; `flock test` then waits for it (`--agent-wait`, 120 s) unless you say `--local`.
+**Nobody is online.** `flock test` says so and runs on the hosts in `hosts.json`, or on the laptop alone. In the two minutes
+after a machine lost its power it still counts as online; `flock test` then waits for it (`--agent-wait`, 120 s) unless you
+say `--local`.
 
 ## Change a machine, or take one out
 
@@ -140,8 +140,9 @@ flock fleet add-machine desktop --ssh me@10.0.0.7 --advertise 10.0.0.7   # it ha
 flock fleet remove-machine desktop   # stops its agent, deletes its certificate, forgets it
 ```
 
-`remove-machine` leaves the machine's caches; `rm -rf ~/.flock ~/.local/share/flock` there removes them. On the always-on machine
-the store stays too: `docker rm -f flock-redis`. The laptop's own agent: `systemctl --user disable --now flock-agent`.
+`remove-machine` leaves the machine's caches; `rm -rf ~/.flock ~/.local/share/flock` there removes them. On the always-on
+machine the store stays too: `docker rm -f flock-redis`. The laptop's own agent: `systemctl --user disable --now
+flock-agent`.
 
 **The always-on machine has a new address.** Every machine has to learn it, in this order: an agent that still looks for the
 store at the old address keeps the others from joining.
@@ -153,9 +154,9 @@ flock fleet add-machine desktop --ssh me@desktop --redis 10.0.0.5:6390     # and
 flock fleet add-machine server --ssh me@10.0.0.5 --advertise 10.0.0.5 --redis 10.0.0.5:6390
 ```
 
-How many slots? A shard is one `dotnet test` with everything it starts. Begin with 2 and watch memory in
-`flock fleet status`. While less than 768 MB is free or something else keeps the CPUs busy, an agent leaves shards to the others for
-up to 30 s, then takes one anyway.
+How many slots? A shard is one `dotnet test` with everything it starts. Begin with 2 and watch memory in `flock fleet
+status`. While less than 768 MB is free or something else keeps the CPUs busy, an agent leaves shards to the others for up to
+30 s, then takes one anyway.
 
 **The certificate authority** lives in `~/.config/flock/fleet-ca` on the laptop. Back it up, with `machines.json` next to it:
 without it no machine can be added or updated. If it is lost or its key leaked, move the directory away, run `flock fleet
@@ -182,25 +183,28 @@ Start with `flock fleet doctor`. It changes nothing and prints how to fix what i
 
 ## What to expect
 
-- **A machine that disappears** (crash, power, lid closed) loses its shards to the others within 3 to 11 s. They start over
+- **A machine that disappears** (crash, power, lid closed) loses its shards to the others within about 15 s. They start over
   there and it does not count as a retry. When it is back it joins again.
-- **A failed shard** runs once more, on another machine if there is one, and only its failed tests. A test that passes then is
-  reported as flaky.
+- **A failed shard** runs once more, on another machine if there is one, and only its failed tests. A test that passes then
+  is reported as flaky.
 - **The run's coordinator** is one of the agents. If its machine dies, another takes over with nothing lost.
 - **The laptop goes to sleep** while a run is on: after two minutes the run is cancelled.
 - **Only changes travel.** A file that no machine has yet leaves the laptop once; after that, machines copy it from each
   other. The same goes for NuGet packages, Playwright's browser and the Docker images of Testcontainers and Aspire: a new
   machine gets them from one that has them, and from the internet only what nobody has.
-- **Bulk copies give way** on a slow link, so Wi-Fi is fine, only slower for a new machine. If a run ends before a machine has
-  its Docker images, the copy goes on in the background for the next run.
-- **Disk.** Agents delete their old runs and environments after 14 days and unused files after a day. Docker images and the NuGet
-  folder are yours to prune (`docker image prune`, `dotnet nuget locals`).
+- **Bulk copies give way** on a slow link, so Wi-Fi is fine, only slower for a new machine. If a run ends before a machine
+  has its Docker images, the copy goes on in the background for the next run.
+- **Disk.** Agents delete their old runs and environments after 14 days and unused files after a day. Docker images and the
+  NuGet folder are yours to prune (`docker image prune`, `dotnet nuget locals`).
 
 Limits:
 
 - Linux machines only, and all on one network, or joined by a VPN.
 - One store. Without the always-on machine there is no fleet run; `flock test` then falls back as above.
-- System packages (ffmpeg, a browser's shared libraries) need root and stay with you; `add-machine` and `doctor` print the command.
+- The tests run in a git repository with a single empty commit, without the history, branches or remotes of yours. Tests that
+  look for the repository's root find it, but version tools compute another version than on your machine.
+- System packages (ffmpeg, a browser's shared libraries) need root and stay with you; `add-machine` and `doctor` print the
+  command.
 - An image tagged `latest`, or one a machine built itself, is not shared; the tests pull or build it.
 - In a repository's first run each test project is one shard. Later runs split long projects by the measured times.
 
@@ -208,8 +212,8 @@ Limits:
 
 ### `~/.config/flock/fleet.json`
 
-Written by `add-machine`; edit it and restart the agent (`systemctl --user restart flock-agent`) to change something. Example:
-[samples/fleet.json](../samples/fleet.json).
+Written by `add-machine`; edit it and restart the agent (`systemctl --user restart flock-agent`) to change something.
+Example: [samples/fleet.json](../samples/fleet.json).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -252,12 +256,14 @@ Written by `add-machine`; edit it and restart the agent (`systemctl --user resta
 
 ## Security
 
+The full picture, with what to do after a leak: [SECURITY.md](../SECURITY.md). In short:
+
 - **Every connection is mutual TLS with the fleet's own certificate authority.** Without a certificate from it nobody gets
   anywhere: not into the store, not to an agent.
-- **A fleet certificate allows everything.** Whoever holds one can start a run, and a run is code that the agents execute as your
-  user, with your Docker access (usually equal to root). Use a fleet only among machines you trust alike.
-- **`ca.key` stays on the laptop.** Node keys are readable by their user only. There is no revocation list: after a leak, make a new
-  authority ([above](#change-a-machine-or-take-one-out)).
+- **A fleet certificate allows everything.** Whoever holds one can start a run, and a run is code that the agents execute as
+  your user, with your Docker access (usually equal to root). Use a fleet only among machines you trust alike.
+- **`ca.key` stays on the laptop.** Node keys are readable by their user only. There is no revocation list: after a leak,
+  make a new authority ([above](#change-a-machine-or-take-one-out)).
 - **The store** sees plans, failure messages and stack traces in plain text. It listens on the machine's LAN address.
-- **`flock ui --lan`** and a warm environment's Aspire dashboard are plain HTTP without a login: anyone on the LAN can read them.
-  `--lan` offers no actions.
+- **`flock ui --lan`** is plain HTTP without a login: anyone on the network can read runs and test output, and change
+  nothing. A warm environment's Aspire dashboard is plain HTTP too and asks for the token in its link.

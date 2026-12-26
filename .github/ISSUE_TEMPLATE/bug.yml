@@ -1,0 +1,30 @@
+name: Something does not work
+description: A run fails, hangs or gives a wrong result, or setting up a machine does not work
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The command you typed and its output. Please look through it for names or paths you do not want to publish.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: Which repository?
+      description: A URL if it is public. Otherwise the test framework, and roughly how many projects and tests.
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: "`~/.dotnet/tools/flock --version`, `dotnet --version`, your Linux distribution"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: machines
+    attributes:
+      label: Other machines, if they are involved
+      description: The output of `flock fleet doctor` (fleet) or `flock doctor` (SSH hosts)
+      render: text
