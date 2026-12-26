@@ -673,6 +673,7 @@ public sealed class RemoteEnvHostTests : IDisposable
 
     public RemoteEnvHostTests()
     {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "warm environments need Linux");
         var docker = _tools.Combine("docker");
         File.WriteAllText(docker, FakeDocker);
         File.SetUnixFileMode(docker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);

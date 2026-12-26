@@ -148,8 +148,12 @@ public sealed class Remote
         }
         script.Line("""
                 cd "$FLOCK_HOME/$WORKDIR" || __flock_exit 97
-                CMD=( "${CMD[@]//"$RUN_DIR_TOKEN"/"$RUN_DIR"}" )
-                CMD=( "${CMD[@]//"$FLOCK_HOME_TOKEN"/"$FLOCK_HOME"}" )
+                i=0
+                while [ "$i" -lt "${#CMD[@]}" ]; do
+                  __flock_replace "$RUN_DIR_TOKEN" "$RUN_DIR" "${CMD[$i]}"
+                  __flock_replace "$FLOCK_HOME_TOKEN" "$FLOCK_HOME" "$REPLACED"
+                  CMD[$i]="$REPLACED"; i=$((i + 1))
+                done
                 # A shell starts background commands with SIGINT and SIGQUIT ignored, and everything below them inherits that:
                 # tests that interrupt a child process would fail here and pass under a plain dotnet test.
                 ( trap - INT QUIT

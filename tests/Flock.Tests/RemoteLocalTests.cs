@@ -89,6 +89,8 @@ public sealed class RemoteLocalTests : IDisposable
         var result = await _remote.RunJobAsync("run1", "env", "work", ["sh", "-c", "echo reuse=$MSBUILDDISABLENODEREUSE"], null, Ct);
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("reuse=1", await File.ReadAllTextAsync(_home.Combine("runs", "run1", "env.log"), Ct));
+        if (!OperatingSystem.IsLinux())
+            return; // no oom_score_adj
         // English output to read, and the first to go when memory runs out.
         result = await _remote.RunJobAsync("run1", "env2", "work", ["sh", "-c", "echo $DOTNET_CLI_UI_LANGUAGE $(cat /proc/self/oom_score_adj); exit 1"], null, Ct);
         Assert.Matches(@"en ([5-9]\d\d|1000)\b", result.OutputTail);
@@ -154,6 +156,7 @@ public sealed class RemoteLocalTests : IDisposable
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Killing_a_job_does_not_wait_for_dead_processes_nobody_reaps()
     {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "reads /proc");
         // As in a container without an init: sleep, which took the shell's place, never reaps the dead group's leader.
         Directory.CreateDirectory(_home.Combine("runs", "run1"));
         var pidFile = _home.Combine("runs", "run1", "job.pid");
@@ -223,6 +226,7 @@ public sealed class RemoteLocalTests : IDisposable
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Lock_is_released_when_the_holder_process_dies()
     {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "reads /proc");
         var lease = await _remote.AcquireWorktreeAsync("Repo", 1, Ct);
         Assert.NotNull(lease);
         var lockFile = _home.Combine("Repo", "wt-0.lock");
@@ -298,7 +302,7 @@ public sealed class RemoteLocalTests : IDisposable
 
         Assert.NotNull(load);
         // Not Environment.ProcessorCount: that also counts a container's CPU quota, nproc does not.
-        Assert.Equal(int.Parse((await Bash("nproc")).StdOut), load.Cpus);
+        Assert.Equal(int.Parse((await Bash("getconf _NPROCESSORS_ONLN")).StdOut), load.Cpus);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
@@ -354,7 +358,9 @@ public sealed class RemoteLocalTests : IDisposable
         (await Bash($"kill -0 -- -{pgid} 2>/dev/null")).ExitCode == 0;
 
     private static async Task<bool> CanLockAsync(string file) =>
-        (await Bash($"flock -n '{file}' true")).ExitCode == 0;
+        (await Bash(OperatingSystem.IsMacOS()
+            ? $"perl -e 'use Fcntl \":flock\"; open F, \">>\", shift; exit !flock(F, LOCK_EX | LOCK_NB)' '{file}'"
+            : $"flock -n '{file}' true")).ExitCode == 0;
 
     private static async Task<(int ExitCode, string StdOut)> Bash(string script)
     {
