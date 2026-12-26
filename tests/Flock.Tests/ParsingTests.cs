@@ -379,8 +379,17 @@ public sealed class TrxTests
         var table = new StringWriter();
         Results.PrintTable(summary, table);
         Assert.Contains("Failed tests:", table.ToString());
+        Assert.Contains($"  Shop.Tests.Media.UploadTests.Rejects_empty_file  [s1 on a]{Environment.NewLine}      {failed.Message!.Split('\n')[0]}", table.ToString());
         Assert.Contains("not run: s3", table.ToString());
-        Assert.Contains("FAILED", table.ToString());
+        Assert.Contains("FAILED: 2 shards did not run to the end; 3 passed, 1 failed", table.ToString());
+    }
+
+    [Fact]
+    public void A_test_whose_name_lacks_its_class_is_shown_with_it()
+    {
+        Assert.Equal("N.A.Works", new FailedTest("s", "h", "Works", null, "N.A").FullName);
+        Assert.Equal("N.A.Works(x: 1)", new FailedTest("s", "h", "N.A.Works(x: 1)", null, "N.A").FullName);
+        Assert.Equal("Works", new FlakyTest("s", "Works").FullName);
     }
 }
 

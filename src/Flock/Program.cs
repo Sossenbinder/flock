@@ -17,7 +17,7 @@ var frameworkOption = new Option<string[]>("--framework", "-f") { Description = 
 var hostOption = new Option<string?>("--host") { Description = "Only use these hosts (comma-separated names)" };
 var busyOption = new Option<bool>("--include-busy") { Description = "Also use hosts whose load is at or above 0.75 x CPUs" };
 
-var fleetOption = new Option<bool>("--fleet") { Description = "Only the Orleans fleet (default: the fleet when an agent is online, else SSH hosts, else this machine); see docs/fleet.md" };
+var fleetOption = new Option<bool>("--fleet") { Description = "Only the fleet (default: the fleet when an agent is online, else SSH hosts, else this machine); see docs/fleet.md" };
 var sshOption = new Option<bool>("--ssh") { Description = "Only the SSH hosts of hosts.json" };
 var localOption = new Option<bool>("--local") { Description = "Only this machine" };
 var fleetFileOption = new Option<string?>("--fleet-file")
@@ -101,9 +101,9 @@ var hostsCommand = new Command("hosts", "Manage the configured hosts") { hostsSe
 var agentNameOption = new Option<string?>("--name") { Description = "Machine name (default: fleet.json name, else the certificate's name)" };
 var agentSlotsOption = new Option<int?>("--slots") { Description = "Shards this machine runs at once (default: fleet.json slots)" };
 var agentAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach this one at" };
-var agentSiloPortOption = new Option<int?>("--silo-port") { Description = $"Orleans silo port (default {Flock.Fleet.FleetConfig.DefaultSiloPort})" };
-var agentGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Orleans gateway port (default {Flock.Fleet.FleetConfig.DefaultGatewayPort})" };
-var agent = new Command("agent", "Run this machine's fleet agent: an Orleans silo that pulls shards (docs/fleet.md)")
+var agentSiloPortOption = new Option<int?>("--silo-port") { Description = $"Port for the other agents (default {Flock.Fleet.FleetConfig.DefaultSiloPort})" };
+var agentGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Port for flock test, flock ui and flock fleet (default {Flock.Fleet.FleetConfig.DefaultGatewayPort})" };
+var agent = new Command("agent", "Run this machine's fleet agent, which takes shards from the fleet's runs (docs/fleet.md)")
 {
     agentNameOption, agentSlotsOption, agentAdvertiseOption, agentSiloPortOption, agentGatewayPortOption,
 };
@@ -209,7 +209,7 @@ var fleetWake = new Command("wake", "Wake sleeping machines with Wake-on-LAN (MA
 };
 fleetWake.SetAction((parse, ct) => Flock.Fleet.WakeOnLan.CommandAsync(parse.GetValue(fleetFileOption), parse.GetValue(wakeNamesArg) ?? [],
     parse.GetValue(wakePortOption), Console.Out, Console.Error, ct));
-var fleetCommand = new Command("fleet", "Manage the Orleans fleet (docs/fleet.md)")
+var fleetCommand = new Command("fleet", "Set up and manage the fleet (docs/fleet.md)")
 {
     fleetInit, fleetCert, fleetStatus, fleetDrain, fleetInstallAgent, fleetAddMachine, fleetUpdate, fleetRemove, fleetDoctor, fleetTraffic, fleetWake,
 };

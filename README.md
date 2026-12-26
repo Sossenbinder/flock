@@ -88,6 +88,13 @@ commit.
 
 ## What to expect
 
+Two repositories, measured with everything built, on virtual machines with 4 CPUs each:
+
+| | `dotnet test` | `flock test` on two machines |
+| --- | --- | --- |
+| [Akka.NET](https://github.com/akkadotnet/akka.net), the project Akka.Streams.Tests: 2,008 tests, one at a time | 10 min 23 s | 5 min 15 s |
+| [Polly](https://github.com/App-vNext/Polly): 6,218 tests in five projects, two frameworks | 1 min 4 s | 1 min 8 s |
+
 - **Each machine builds for itself.** Only changed files travel, and builds are incremental, but the first run on a new
   machine restores and compiles everything. NuGet packages, Playwright browsers and Docker images are copied from a machine
   that has them.
@@ -96,8 +103,10 @@ commit.
 - **Tests that share something outside their process**, such as one database or a fixed port, collide when a machine runs
   more than one shard at a time. Testcontainers is fine. For containers that start slowly, flock can keep an Aspire AppHost
   [warm on each machine](docs/warm-env.md).
-- **Tried on**, unchanged and green on one machine: AngleSharp, Castle Core, CsvHelper, FluentValidation, markdig, MediatR,
-  NSubstitute and Polly.
+- **Tests run as Release builds**, where `dotnet test` takes Debug unless told otherwise. Code under `#if DEBUG` and
+  `Debug.Assert` is not in them.
+- **Tried on**, unchanged and green on one machine that has the .NET SDKs and runtimes each repository asks for: AngleSharp,
+  Castle Core, CsvHelper, FluentValidation, markdig, MediatR and Polly.
 
 ## Documentation
 

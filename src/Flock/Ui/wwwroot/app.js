@@ -105,7 +105,7 @@ async function openStart() {
   let mode = "auto";
   const help = {
     auto: "The fleet when an agent is online, else the SSH hosts of hosts.json, else this machine.",
-    fleet: "Only the Orleans fleet.",
+    fleet: "Only the fleet.",
     ssh: "Only the SSH hosts of hosts.json.",
     local: "Only this machine.",
   };

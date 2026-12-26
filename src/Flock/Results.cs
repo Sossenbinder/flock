@@ -151,10 +151,22 @@ public sealed record ShardSummary(
     int Flaky = 0,
     int? RetriedTests = null);
 
-public sealed record FailedTest(string Shard, string Host, string Name, string? Message);
+/// <param name="Name">As the framework shows it: with its class (xUnit) or without (MSTest, NUnit, TUnit).</param>
+public sealed record FailedTest(string Shard, string Host, string Name, string? Message, string? Class = null)
+{
+    [JsonIgnore]
+    public string FullName => WithClass(Class, Name);
+
+    internal static string WithClass(string? className, string name) =>
+        className is null || name.StartsWith(className + ".", StringComparison.Ordinal) ? name : $"{className}.{name}";
+}
 
 /// <summary>A test that failed in one attempt and passed in another; it counts as passed.</summary>
-public sealed record FlakyTest(string Shard, string Name);
+public sealed record FlakyTest(string Shard, string Name, string? Class = null)
+{
+    [JsonIgnore]
+    public string FullName => FailedTest.WithClass(Class, Name);
+}
 
 public sealed record HostSummary(string Name, string Status, string? Error);
 
@@ -211,9 +223,9 @@ public static class Results
                 results?.Flaky.Count() ?? 0, final.RetriedTests?.Count));
 
             if (results is not null && final.Outcome != AttemptOutcome.Passed)
-                failedTests.AddRange(results.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message)));
+                failedTests.AddRange(results.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message, t.ClassName)));
             if (results is not null)
-                flakyTests.AddRange(results.Flaky.Select(t => new FlakyTest(final.Shard.Id, t.Name)));
+                flakyTests.AddRange(results.Flaky.Select(t => new FlakyTest(final.Shard.Id, t.Name, t.ClassName)));
         }
 
         var success = schedule.AllPassed(plan);
@@ -314,8 +326,14 @@ public static class Results
         {
             w.WriteLine();
             w.WriteLine("Failed tests:");
-            foreach (var t in s.FailedTests)
-                w.WriteLine($"  {t.Name}  [{t.Shard} on {t.Host}]");
+            foreach (var (t, i) in s.FailedTests.Select((t, i) => (t, i)))
+            {
+                w.WriteLine($"  {t.FullName}  [{t.Shard} on {t.Host}]");
+                // Enough to see what went wrong; flock ui and the TRX files have all of it.
+                if (i < 50)
+                    foreach (var line in Lines(t.Message).Take(6))
+                        w.WriteLine($"      {(line.Length > 200 ? line[..200] + "…" : line)}");
+            }
         }
 
         if (s.FlakyTests is { Count: > 0 } flaky)
@@ -323,7 +341,7 @@ public static class Results
             w.WriteLine();
             w.WriteLine("Flaky tests (failed, then passed on retry; counted as passed):");
             foreach (var t in flaky)
-                w.WriteLine($"  {t.Name}  [{t.Shard}]");
+                w.WriteLine($"  {t.FullName}  [{t.Shard}]");
         }
 
         // Shards that failed for one reason (a project that does not build, a missing runtime) say it once.
@@ -338,9 +356,14 @@ public static class Results
         w.WriteLine();
         var verdict = s.Cancelled ? "CANCELLED" : s.Success ? "PASSED" : "FAILED";
         var flakyCount = s.Shards.Sum(x => x.Flaky);
-        w.WriteLine($"{verdict}: {s.Shards.Sum(x => x.Passed)} passed{(flakyCount > 0 ? $" ({flakyCount} flaky)" : "")}, {s.Shards.Sum(x => x.Failed)} failed, " +
+        // "894 passed, 0 failed" alone would not say why the run is red.
+        var unfinished = s.Success || s.Cancelled ? 0 : s.NotRun.Count + s.Shards.Count(x => x.Outcome != "passed" && x.Failed == 0);
+        w.WriteLine($"{verdict}: {(unfinished > 0 ? $"{Scheduler.Plural(unfinished, "shard")} did not run to the end; " : "")}{s.Shards.Sum(x => x.Passed)} passed{(flakyCount > 0 ? $" ({flakyCount} flaky)" : "")}, {s.Shards.Sum(x => x.Failed)} failed, " +
                     $"{s.Shards.Sum(x => x.Skipped)} skipped in {s.DurationSeconds:0}s (run {s.RunId}, results in {s.ResultsDirectory})");
     }
+
+    private static IEnumerable<string> Lines(string? message) =>
+        (message ?? "").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0);
 
     public static void WriteTable(TextWriter w, IReadOnlyList<string> header, IReadOnlyList<string[]> rows)
     {

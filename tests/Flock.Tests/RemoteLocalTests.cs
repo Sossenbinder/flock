@@ -152,6 +152,24 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Killing_a_job_does_not_wait_for_dead_processes_nobody_reaps()
+    {
+        // As in a container without an init: sleep, which took the shell's place, never reaps the dead group's leader.
+        Directory.CreateDirectory(_home.Combine("runs", "run1"));
+        var pidFile = _home.Combine("runs", "run1", "job.pid");
+        using var parent = System.Diagnostics.Process.Start("bash", ["-c", $"setsid true & echo $! > '{pidFile}'; exec sleep 60"]);
+        try
+        {
+            while (!File.Exists(pidFile) || !(await Bash($"cat /proc/$(cat '{pidFile}')/stat")).StdOut.Contains(") Z ", StringComparison.Ordinal))
+                await Task.Delay(50, Ct);
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            Assert.True(await _remote.KillJobAsync("run1", "job"));
+            Assert.InRange(took.Elapsed.TotalSeconds, 0, 5);
+        }
+        finally { parent.Kill(); }
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Worktree_locks_are_exclusive_and_released_on_dispose()
     {
         var first = await _remote.AcquireWorktreeAsync("Repo", 2, Ct);
@@ -211,7 +229,7 @@ public sealed class RemoteLocalTests : IDisposable
         Assert.False(await CanLockAsync(lockFile));
 
         // Simulate the client dying: kill the holder bash (found by its open lock file).
-        var pids = (await Bash($"fuser '{lockFile}' 2>/dev/null")).StdOut.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var pids = (await Bash($"find /proc/[0-9]*/fd -lname '{lockFile}' 2>/dev/null | cut -d/ -f3 | sort -u")).StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.NotEmpty(pids);
         await Bash($"kill -9 {string.Join(' ', pids)}");
 
@@ -279,7 +297,8 @@ public sealed class RemoteLocalTests : IDisposable
         var load = await _remote.ProbeAsync(Ct);
 
         Assert.NotNull(load);
-        Assert.Equal(Environment.ProcessorCount, load.Cpus);
+        // Not Environment.ProcessorCount: that also counts a container's CPU quota, nproc does not.
+        Assert.Equal(int.Parse((await Bash("nproc")).StdOut), load.Cpus);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

@@ -122,8 +122,8 @@ public static class RepoSettingsFile
         foreach (var p in raw.TestProjects ?? [])
         {
             PlanParser.ValidateRelativePath(p ?? "", $"{f}: testProjects entry");
-            if (!p!.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-                throw new PlanException($"{f}: testProjects entry '{p}' must be a .csproj file");
+            if (!TestProjectFinder.IsProjectFile(p!))
+                throw new PlanException($"{f}: testProjects entry '{p}' must be a .csproj, .fsproj or .vbproj file");
         }
         if (raw.ShardSeconds is { } s && (double.IsNaN(s) || s < 10))
             throw new PlanException($"{f}: shardSeconds must be at least 10");
@@ -388,7 +388,7 @@ public static class AutoPlan
             settings = settings with { Frameworks = frameworks };
         var settingsPath = Path.Combine(repoRoot, RepoSettings.FileName);
         if (File.Exists(settingsPath) && RepoSettingsFile.UnknownKeys(await File.ReadAllTextAsync(settingsPath, ct)) is { Count: > 0 } unknown)
-            log($"warning: {RepoSettings.FileName}: unknown setting(s) ignored: {string.Join(", ", unknown)} (README.md lists the known ones)");
+            log($"warning: {RepoSettings.FileName}: unknown setting(s) ignored: {string.Join(", ", unknown)} (docs/usage.md lists the known ones)");
         var flockDir = Path.Combine(repoRoot, ".flock");
         var found = await TestProjectFinder.FindAsync(repoRoot, commit, flockDir, log, ct, settings.TestProjects);
         IReadOnlyList<string> projects = found.Keys.ToList();
@@ -483,6 +483,9 @@ public static class AutoPlan
         var notes = new List<string>();
         var targets = Targets(projects, frameworks, settings.Frameworks, notes);
         projects = targets.Select(t => t.Project).Distinct(StringComparer.Ordinal).ToList();
+        if (projects.Count == 0 && notes.Count == 0 && settings.Frameworks is { Count: > 0 } asked)
+            throw new PlanException($"no test project targets {string.Join(" or ", asked)}; they target " +
+                                    string.Join(", ", frameworks!.Values.SelectMany(f => f).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)));
         if (projects.Count == 0)
             throw new PlanException("no test project has a target framework that runs here" + (notes.Count > 0 ? $": {string.Join("; ", notes)}" : ""));
         var shards = new List<Shard>();
@@ -651,7 +654,7 @@ public static partial class TestProjectFinder
         var tree = await Git.RunAsync(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", commit], ct);
         var relevant = tree.Split('\0', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Split('\t', 2))
-            .Where(p => p.Length == 2 && (p[1].EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+            .Where(p => p.Length == 2 && (IsProjectFile(p[1]) ||
                                           p[1].EndsWith(".props", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith(".targets", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith("global.json", StringComparison.Ordinal)))
@@ -668,7 +671,7 @@ public static partial class TestProjectFinder
         if (cached is { Guessed: null or { Count: 0 } })
             return Answer(cached.Projects);
 
-        var csprojs = named ?? relevant.Select(p => p[1]).Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)).ToList();
+        var csprojs = named ?? relevant.Select(p => p[1]).Where(IsProjectFile).ToList();
         // MSBuild's answers stay until a project file changes; answers read from a file (no restore yet, or no dotnet)
         // can change without that, so those projects are asked again every time.
         var ask = cached is not null ? cached.Guessed! : csprojs;
@@ -781,6 +784,9 @@ public static partial class TestProjectFinder
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return false; }
     }
+
+    public static bool IsProjectFile(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".csproj" or ".fsproj" or ".vbproj";
 
     public static bool IsTestProjectText(string csproj) => TestMarker().IsMatch(csproj);
 

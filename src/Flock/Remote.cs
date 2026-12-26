@@ -240,10 +240,15 @@ public sealed class Remote
             [ -s "$PIDFILE" ] || exit 0
             pid="$(cat "$PIDFILE")"
             case "$pid" in ''|*[!0-9]*) exit 0 ;; esac
-            kill -0 -- "-$pid" 2>/dev/null || exit 0
+            # In a container whose first process does not reap, dead processes stay as zombies and still answer kill -0.
+            alive() {
+              kill -0 -- "-$pid" 2>/dev/null || return 1
+              cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^.*) //' | awk -v g="$pid" '$3 == g && $1 != "Z" { f = 1 } END { exit !f }'
+            }
+            alive || exit 0
             kill -TERM -- "-$pid" 2>/dev/null
             for _ in $(seq 1 50); do
-              kill -0 -- "-$pid" 2>/dev/null || exit 0
+              alive || exit 0
               sleep 0.2
             done
             kill -KILL -- "-$pid" 2>/dev/null

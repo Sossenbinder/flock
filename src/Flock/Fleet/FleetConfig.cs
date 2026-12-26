@@ -70,7 +70,7 @@ public sealed record FleetConfig(
     {
         path ??= DefaultPath;
         if (!File.Exists(path))
-            throw new FleetConfigException($"fleet config not found: {path} (see docs/fleet.md; samples/fleet.json)");
+            throw new FleetConfigException($"fleet config not found: {path} (this machine is in no fleet yet; docs/fleet.md sets one up, starting with flock fleet init)");
         FleetConfig? c;
         try
         {

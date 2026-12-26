@@ -248,6 +248,31 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public async Task Test_projects_in_FSharp_and_Visual_Basic_count_too()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        foreach (var name in new[] { "F.Tests.fsproj", "V.Tests.vbproj" })
+        {
+            Directory.CreateDirectory(repo.Combine(name[..1]));
+            File.WriteAllText(repo.Combine(name[..1], name),
+                """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="xunit" Version="2.9.3" /></ItemGroup></Project>""");
+        }
+        var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+        Assert.Equal(["F/F.Tests.fsproj", "V/V.Tests.vbproj"],
+            (await TestProjectFinder.FindAsync(repo.Path, commit, repo.Combine(".flock"), _ => { }, Ct)).Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["F/F.Tests.fsproj"], RepoSettingsFile.Parse("""{ "testProjects": ["F/F.Tests.fsproj"] }""").TestProjects);
+    }
+
+    [Fact]
+    public void A_target_framework_nobody_has_is_answered_with_those_there_are()
+    {
+        var error = Assert.Throws<PlanException>(() => AutoPlan.Build("Demo", new RepoSettings { Frameworks = ["net7.0"] }, ["A.csproj"], new TimingStore(),
+            new Dictionary<string, IReadOnlyList<string>> { ["A.csproj"] = ["net8.0", "net10.0"] }));
+        Assert.Equal("no test project targets net7.0; they target net10.0, net8.0", error.Message);
+    }
+
+    [Fact]
     public async Task Without_the_sdk_the_repository_asks_for_there_is_no_plan_rather_than_half_of_one()
     {
         using var repo = new TempDir();

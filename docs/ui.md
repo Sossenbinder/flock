@@ -96,7 +96,7 @@ Read: `GET /api/runs`, `/api/runs/{id}`, `/api/runs/{id}/stream`, `/api/runs/{id
 | `GET /api/config` | `actions` (false with `--lan`), flock version, build and protocol, modes, the `flock test` command per mode |
 | `GET /api/history[?repo=&limit=]` | `runs` (digests: state, mode, wall time, counts, retries, machines, flaky tests, failed shards), `slowestClasses`, `flakiestTests`, `repos` |
 | `GET /api/runs/{id}/failures` | `tests` (with `fullyQualifiedName`, `message`, `stackTrace`, `command`), `shards` (failed without a test), `retrying`, `rerunCommand`, `rerunPlan` |
-| `GET /api/fleet` | as before, plus `wakeOnRun`, and per machine `samples` (cpu, memory, busy), `rates` (sent and received bytes per second), `wake` (mac, broadcast), `lastTransfer` (with `sources`), `lastNuget`, `lastBrowsers`, `lastImages`, `lastTraffic`, and `draining`, `protocol`, `build`, `traffic` (counters), `gone`, `registered` |
+| `GET /api/fleet` | the fleet and its machines, `wakeOnRun`, and per machine `samples` (cpu, memory, busy), `rates` (sent and received bytes per second), `wake` (mac, broadcast), `lastTransfer` (with `sources`), `lastNuget`, `lastBrowsers`, `lastImages`, `lastTraffic`, and `draining`, `protocol`, `build`, `traffic` (counters), `gone`, `registered` |
 | `GET /api/launches` | runs this `flock ui` started: running, exit code, output tail |
 
 Actions (`POST`, JSON body, header `X-Flock-Action: 1`):

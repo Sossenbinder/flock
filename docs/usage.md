@@ -22,6 +22,8 @@ submodules with their files.
 - **Where**: the [fleet](fleet.md) when one of its agents is online; else the [SSH hosts](ssh-hosts.md) of
   `~/.config/flock/hosts.json`; else this machine alone (a slot per 8 CPUs, at most 4). The first line says which and why.
   `--fleet`, `--ssh` or `--local` force one.
+- **NUnit with many thousands of tests in one project** gains little from splitting: NUnit then compares every selected name
+  with every test, and that alone takes longer than small tests do. The timings show it, and flock makes fewer shards.
 - **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that
   passes then counts as passed and is listed as flaky.
 
@@ -45,7 +47,8 @@ A repository can check in `.flock.json` with its defaults (every field optional)
     "Shop.Tests": { "requires": ["ffmpeg", "~/.cache/ms-playwright/chromium_headless_shell-1248"], "shards": 6 }
   },
   "exclude": ["Some.Slow.Tests"],                // test projects to leave out
-  "testProjects": null                           // or a list of .csproj paths instead of finding them
+  "frameworks": ["net10.0"],                     // only these target frameworks (default: each that runs on Linux)
+  "testProjects": null                           // or a list of project files instead of finding them
 }
 ```
 

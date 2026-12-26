@@ -84,7 +84,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         _lease = await remote.AcquireWorktreeAsync(Repo, WorktreePoolSize, ct);
         if (_lease is null)
             throw new InvalidOperationException($"no free worktree (all {WorktreePoolSize} locked by other runs)");
-        log($"[{Name}] locked wt-{_lease.Index}");
+        log($"[{Name}] runs in its checkout wt-{_lease.Index}");
 
         if (prepareWorktree is not null)
         {
@@ -804,7 +804,8 @@ public static class TestCommand
 
             foreach (var p in probes)
             {
-                Log($"[{p.remote.Name}] {(p.joined ? "joins" : "skipped")}{(p.reason is null ? "" : $": {p.reason}")}");
+                if (hosts.Count > 1 || !p.remote.Host.IsLocal)
+                    Log($"[{p.remote.Name}] {(p.joined ? "joins" : "skipped")}{(p.reason is null ? "" : $": {p.reason}")}");
                 events.Append(p.joined
                     ? new RunEvent { Type = EventTypes.HostJoined, Host = p.remote.Name, Slots = p.remote.Host.Slots, Reason = p.reason }
                     : new RunEvent { Type = EventTypes.HostSkipped, Host = p.remote.Name, Reason = p.reason });
@@ -828,7 +829,7 @@ public static class TestCommand
             finally
             {
                 if (ct.IsCancellationRequested)
-                    Log("cancelled; killing remote work, deleting refs and releasing worktree locks");
+                    Log("cancelled; stopping the tests and cleaning up");
                 await Task.WhenAll(executors.Select(e => e.DisposeAsync().AsTask()));
             }
 
@@ -869,12 +870,13 @@ public static class TestCommand
                 Results.PrintTable(summary, stdout);
             }
 
-            if (!summary.Success && !schedule.Cancelled && Results.RerunPlan(plan, schedule) is { } rerun)
+            // Every shard as planned would be the same as flock test again (nothing built, say).
+            if (!summary.Success && !schedule.Cancelled && Results.RerunPlan(plan, schedule) is { } rerun && !rerun.Shards.SequenceEqual(plan.Shards))
             {
                 var rerunPath = Path.Combine(localRunDir, "rerun.json");
                 await File.WriteAllTextAsync(rerunPath, PlanParser.Serialize(rerun), CancellationToken.None);
                 var whole = rerun.Shards.Count(x => plan.Shards.Any(s => s.Id == x.Id)); // its failed tests alone get an id of their own
-                var tests = summary.FailedTests.Select(t => t.Name).Distinct().Count();
+                var tests = summary.FailedTests.Select(t => t.FullName).Distinct().Count();
                 (o.Json ? log : stdout).WriteLine(
                     $"next: flock test --plan {Path.GetRelativePath(Environment.CurrentDirectory, rerunPath)}   " +
                     $"(runs again only {string.Join(" and ", new[] { tests > 0 ? Scheduler.Plural(tests, "failed test") : null, whole > 0 ? Scheduler.Plural(whole, "unfinished shard") : null }.OfType<string>())})");
