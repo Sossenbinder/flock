@@ -261,7 +261,7 @@ public static class Results
         foreach (var final in schedule.FinalAttempts(plan))
         {
             var attempts = schedule.Attempts.Where(a => a.Shard.Id == final.Shard.Id).ToList();
-            // A full retry repeats every test: time the shard by that attempt alone, as before.
+            // A full retry repeats every test: time the shard by that attempt alone.
             var lastFull = attempts.LastOrDefault(a => a.RetriedTests is null && a.TrxPath is not null && File.Exists(a.TrxPath));
             if (MergedResults(attempts.Where(a => lastFull is null || a.Attempt >= lastFull.Attempt)) is not { } results)
                 continue;

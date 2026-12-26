@@ -16,8 +16,8 @@ For whoever changes flock. Using it: [fleet.md](fleet.md), [ssh-hosts.md](ssh-ho
 | | Code | Does |
 | --- | --- | --- |
 | Snapshot | `Snapshot.cs` | the working tree as a commit that no branch points to; index, HEAD and stash stay as they are |
-| Plan | `AutoPlan.cs`, `Plan.cs` | test projects, target frameworks, and shards by the times of earlier runs (`.flock/timings.json`) |
-| Local and SSH mode | `TestRun.cs`, `Scheduler.cs`, `Remote.cs` | one queue in the client; each host gets the commit by `git push`, builds in a worktree of its own and runs shards as supervised jobs |
+| Plan | `AutoPlan.cs`, `TestProjectFinder.cs`, `TimingStore.cs`, `Plan.cs` | test projects, target frameworks, and shards by the times of earlier runs (`.flock/timings.json`) |
+| Local and SSH mode | `TestRun.cs`, `Scheduler.cs`, `RemoteHostExecutor.cs`, `Remote.cs` | one queue in the client; each host gets the commit by `git push`, builds in a worktree of its own and runs shards as supervised jobs |
 | Fleet mode | `Fleet/` | the same host-side code inside an agent (an Orleans silo) per machine; the queue is a grain |
 | Test platforms | `TestingPlatform.cs` | VSTest, or Microsoft.Testing.Platform with the filter syntax of each framework |
 | Warm environment | `WarmEnv.cs` | an Aspire AppHost that stays up between runs ([warm-env.md](warm-env.md)) |

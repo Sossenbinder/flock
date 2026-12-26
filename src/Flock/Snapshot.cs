@@ -217,7 +217,7 @@ public static partial class Snapshot
 
     /// <summary>
     /// Replaces each submodule that is checked out by the files of its own snapshot (its uncommitted changes included, nested
-    /// ones too). An embedded repository that <c>.gitmodules</c> does not know stays out, as before.
+    /// ones too). An embedded repository that <c>.gitmodules</c> does not know stays out.
     /// </summary>
     private static async Task AddSubmodulesAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, LfsCache lfs, CancellationToken ct)
     {

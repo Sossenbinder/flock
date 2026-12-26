@@ -93,7 +93,7 @@ public sealed record FleetShard(string Id, string Project, string? Filter, doubl
 /// <param name="Machines">Only these machines may join (<c>--host</c>); null: any.</param>
 /// <param name="Push">Unused since protocol 5; kept for the field layout.</param>
 /// <param name="ManifestId">The snapshot's <see cref="Manifest"/>, as a blob the client sends each machine's
-/// <see cref="IContentGrain"/> (protocol 5); <see cref="GitUrl"/> is no longer used.</param>
+/// <see cref="IContentGrain"/> (protocol 5).</param>
 [GenerateSerializer, Immutable]
 public sealed record RunSpec(
     string RunId,

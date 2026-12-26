@@ -20,7 +20,7 @@ public sealed record ImageOffer(string Ref, string Id, long Size, string Platfor
 /// notes the images of the containers the repository's tests and warm environment create (Testcontainers' and Aspire's
 /// labels tell them from anything else on that Docker daemon). A machine that lacks one of them gets it from a peer: that
 /// peer's <c>docker save</c> streamed over the cluster into its own <c>docker load</c>, nothing on disk in between. Best
-/// effort: what is not copied, the tests pull as before.
+/// effort: what is not copied, the tests pull themselves.
 /// </summary>
 /// <param name="root">Where the lists are kept: one <c>&lt;repo&gt;.json</c> per repository.</param>
 public sealed partial class ImageShare(string root, string docker = "docker")
