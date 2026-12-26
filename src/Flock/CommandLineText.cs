@@ -12,6 +12,8 @@ public static class CommandLineText
         return home.Length > 1 && path.StartsWith(home + "/", StringComparison.Ordinal) ? "~" + path[home.Length..] : path;
     }
 
+    private const string UtilLinux = "/usr/bin/flock";
+
     /// <summary>
     /// A line per mistake and where to read more, in place of the whole help. Null when there is no mistake, only no command
     /// yet (<c>flock</c>, <c>flock fleet</c>): the help is the answer to that.
@@ -29,6 +31,9 @@ public static class CommandLineText
             : unknown.Select(u => $"'{u}' is not an option of {command}{Suggest(u, Options(parsed.CommandResult.Command).Concat(parsed.RootCommandResult.Command.Options.Where(o => o.Recursive).Select(o => o.Name)))}")
                 .Concat(parsed.Errors.Where(e => !unknown.Any(u => e.Message.Contains($"'{u}'", StringComparison.Ordinal))).Select(e => e.Message.TrimEnd('.')))
                 .Distinct(StringComparer.Ordinal).ToArray();
+        // `flock -n /tmp/lock command`, `flock 9`: meant for util-linux's flock, which this one now hides in an interactive shell.
+        if (groups && command == "flock" && (unknown[0].StartsWith('-') || unknown[0].Contains('/') || unknown[0].All(char.IsAsciiDigit)))
+            lines = [$"this runs .NET tests; the flock that locks files is {UtilLinux}"];
         return string.Join('\n', lines.Select(l => $"flock: {l}").Append($"See {command} --help"));
     }
 

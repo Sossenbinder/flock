@@ -130,6 +130,7 @@ public static partial class Trx
 // ------------------------------------------------------------------ summary
 
 /// <param name="Passed">Counts are per test over all attempts: a test that passed on retry counts as passed.</param>
+/// <param name="DurationSeconds">All attempts together.</param>
 /// <param name="Flaky">Tests that failed in one attempt and passed in another.</param>
 /// <param name="RetriedTests">
 /// When the final attempt was a partial retry: how many tests (fully qualified names) it ran. Null when it ran the
@@ -218,7 +219,7 @@ public static class Results
 
             shards.Add(new ShardSummary(
                 final.Shard.Id, final.Shard.Project, final.Host, final.Outcome.ToString().ToLowerInvariant(), attempts.Count,
-                Math.Round(final.Duration.TotalSeconds, 1), results?.Passed ?? 0, results?.Failed ?? 0, results?.Skipped ?? 0,
+                Math.Round(attempts.Sum(a => a.Duration.TotalSeconds), 1), results?.Passed ?? 0, results?.Failed ?? 0, results?.Skipped ?? 0,
                 final.ExitCode, final.TrxPath is null ? null : Path.GetRelativePath(resultsDirectory, final.TrxPath), error,
                 results?.Flaky.Count() ?? 0, final.RetriedTests?.Count));
 

@@ -18,6 +18,9 @@ public class CommandLineTextTests
     [InlineData("test --lcoal", "flock: '--lcoal' is not an option of flock test. Did you mean --local?\nSee flock test --help")]
     [InlineData("test --fleet-fil x", "flock: '--fleet-fil' is not an option of flock test. Did you mean --fleet-file?\nflock: 'x' is not an option of flock test\nSee flock test --help")]
     [InlineData("fleet drain", "flock: Required argument 'machine' missing for command: 'drain'\nSee flock fleet drain --help")]
+    [InlineData("-n /tmp/lock true", "flock: this runs .NET tests; the flock that locks files is /usr/bin/flock\nSee flock --help")]
+    [InlineData("/tmp/lock true", "flock: this runs .NET tests; the flock that locks files is /usr/bin/flock\nSee flock --help")]
+    [InlineData("9", "flock: this runs .NET tests; the flock that locks files is /usr/bin/flock\nSee flock --help")]
     [InlineData("fleet", null)] // no mistake: the help
     [InlineData("", null)]
     public void A_mistyped_command_gets_a_line_not_the_whole_help(string line, string? expected) =>

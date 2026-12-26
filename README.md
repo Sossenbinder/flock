@@ -35,14 +35,16 @@ cd ~/code/my-app
 flock test
 ```
 
-With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository, and it is no
-faster than `dotnet test`; for that you add a second machine.
+With no other machine set up, this runs on yours alone. It shows whether flock can handle your repository. It is slower than
+`dotnet test` there: flock builds in a copy of its own and runs one project per 2 CPUs and 2.5 GiB of memory at a time. For
+speed you add a second machine.
 
 A project that targets several frameworks is tested on each, as with `dotnet test`, so the machine needs those runtimes.
 `flock test -f net10.0` picks one.
 
 > **`flock: bad file descriptor: 'test'`?** That is a different program: util-linux, on nearly every Linux, has a `flock` too.
-> Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. In scripts, always use the path.
+> Open a new terminal, or call this one by its path, `~/.dotnet/tools/flock`. From then on, `flock` typed in a terminal is
+> this one, and the other is `/usr/bin/flock`. In scripts, use the path for either.
 
 ### Add a machine
 
@@ -127,7 +129,8 @@ Three repositories on virtual machines with 4 CPUs each, everything built, and f
 | [Contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md) | |
 
 **Uninstall:** `flock fleet remove-machine <name>` for each machine you added, then `dotnet tool uninstall --global
-Flock.Cli`, and delete `~/.flock`, `~/.config/flock` and `~/.local/state/flock`.
+Flock.Cli`, and delete `~/.flock`, `~/.config/flock`, `~/.local/state/flock` and the `.flock` directory in each repository you
+ran it in. The `~/.dotnet/tools` line that install.sh added to your shell's startup file may stay for other .NET tools.
 
 ## License
 

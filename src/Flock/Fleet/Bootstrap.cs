@@ -18,7 +18,10 @@ public sealed record InitOptions(
     string? FleetFile = null)
 {
     /// <summary>The command that finishes the job once the root steps are done (add-machine --store runs this too).</summary>
-    public string Rerun { get; init; } = "flock fleet init --store-ssh …, as before";
+    public string Rerun { get; init; } = "the same command";
+
+    /// <summary>The command to print when the machine cannot be reached (default: <c>flock fleet init --store-ssh</c>).</summary>
+    public string? StoreCommand { get; init; }
 
     /// <summary>Add-machine's list: root steps go there, to be printed as one line with its own, instead of being printed here.</summary>
     public List<RootStep>? RootSteps { get; init; }
@@ -116,12 +119,12 @@ public static class Bootstrap
             var (address, _) = await AddMachine.AddressAsync(ssh, ct);
             var host = o.StoreHost ?? (known is not null && (known == name || known == address) ? known : address ?? name);
             store = HostPort(host, o.StorePort);
-            var ok = await StartStoreAsync(ssh, host, o.StorePort, caDir, ca, stdout, root, ct);
+            var ok = await StartStoreAsync(ssh, host, o.StorePort, caDir, ca, stdout, root, o.StoreCommand ?? $"flock fleet init --store-ssh {ssh}", ct);
             if (!ok)
             {
                 PrintRoot();
                 if (o.RootSteps is null || root.Count == 0)
-                    log.WriteLine($"flock: Redis is not running on {ssh}; see above" + (root.Count > 0 ? $", then run again: {o.Rerun}" : ""));
+                    log.WriteLine($"flock: the store (Redis) could not be set up on {ssh}: see above, then run {o.Rerun} again");
                 return ExitCodes.Failed;
             }
         }
@@ -190,7 +193,7 @@ public static class Bootstrap
                 if (check.StoreProblem is { } p)
                 {
                     PrintRoot();
-                    log.WriteLine($"flock: {p}: {store}" + (root.Count > 0 ? "; a firewall there keeps it closed" + (o.RootSteps is null ? $": open it as above, then run again: {o.Rerun}" : "") : ""));
+                    log.WriteLine($"flock: {p}: {store}" + (root.Count > 0 ? "; a firewall there keeps it closed" + (o.RootSteps is null ? $": open it as above, then run {o.Rerun} again" : "") : ""));
                     return ExitCodes.Failed;
                 }
                 root.Clear(); // it answers from here: no firewall is in the way
@@ -248,7 +251,7 @@ public static class Bootstrap
     }
 
     private static async Task<bool> StartStoreAsync(string ssh, string host, int port, string caDir, X509Certificate2 ca, TextWriter stdout,
-        List<RootStep> root, CancellationToken ct)
+        List<RootStep> root, string rerun, CancellationToken ct)
     {
         var remote = new Remote(new HostConfig("store", ssh, 1));
         var probe = await remote.RunScriptAsync(remote.NewScript().Line(FirewallProbe).Line("""
@@ -263,7 +266,7 @@ public static class Bootstrap
             """), ct);
         if (!probe.Ok)
         {
-            var (problem, commands) = HostSetup.UnreachableHelp(new HostConfig("store", ssh, 1), probe.ErrorText, $"flock fleet init --store-ssh {ssh}");
+            var (problem, commands) = HostSetup.UnreachableHelp(new HostConfig("store", ssh, 1), probe.ErrorText, rerun);
             stdout.WriteLine($"store: cannot reach {ssh}: {problem}");
             AddMachine.PrintCommands(stdout, commands);
             return false;

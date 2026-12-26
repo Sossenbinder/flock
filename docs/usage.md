@@ -113,7 +113,7 @@ flock fleet add-machine|status|doctor|update|drain|wake|traffic|remove-machine|â
 flock env status [--host a,b] [--repo Shop]              # warm environments per machine: ready, uptime, dashboard
 flock env down   [--host a,b] [--repo Shop] [--purge]    # stop them; --purge also removes their containers and volumes
 flock hosts setup, flock doctor                          # SSH hosts (ssh-hosts.md); doctor also checks this machine
-flock completion bash|zsh|fish                           # Tab completes commands and options; --help says where to put it
+flock completion bash|zsh|fish                           # Tab completes commands and options; the comment at the end of the line says where to put it
 ```
 
 `flock test --help` and so on explain each. On a terminal, results are coloured; set `NO_COLOR` for plain text.

@@ -171,12 +171,12 @@ public static partial class AddMachine
         {
             if ((o.Redis?.Split(':')[0] ?? o.Advertise ?? address) is not { } storeHost)
             {
-                log.WriteLine($"flock: {addressProblem}; pass --advertise <{o.Name}'s LAN address>");
+                log.WriteLine($"flock: {addressProblem}. Is --ssh {o.Ssh} right? If ssh reaches it, pass --advertise <{o.Name}'s LAN address>");
                 return ExitCodes.Usage;
             }
             stdout.WriteLine($"[{o.Name}] no fleet on this machine yet: setting it up with the store on {o.Name} (as flock fleet init --store-ssh {o.Ssh})");
             var init = await Bootstrap.RunAsync(new InitOptions(o.CaDir, null, StoreSsh: o.Ssh, StorePort: o.StorePort, FleetFile: o.FleetFile, StoreHost: storeHost)
-                { RootSteps = rootSteps }, stdout, log, ct);
+                { RootSteps = rootSteps, StoreCommand = $"flock fleet add-machine {o.Name} --ssh {o.Ssh} --store{(o.Repo is { } r ? $" --repo {UiActions.ShellQuote(r)}" : "")}" }, stdout, log, ct);
             if (init != ExitCodes.Passed)
             {
                 if (rootSteps.Count > 0)
@@ -248,7 +248,7 @@ public static partial class AddMachine
         var set = MachineSettings.Resolve(o, local, existing, address, probe.DefaultSlots);
         if (address is null && set.Advertise == SshHost(o.Ssh))
         {
-            log.WriteLine($"flock: {addressProblem}; pass --advertise <{o.Name}'s LAN address>");
+            log.WriteLine($"flock: {addressProblem}. Is --ssh {o.Ssh} right? If ssh reaches it, pass --advertise <{o.Name}'s LAN address>");
             return ExitCodes.Usage;
         }
         if (set.Advertise == address && address != SshHost(o.Ssh))

@@ -73,6 +73,18 @@ public sealed class SnapshotTests
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task The_same_files_give_the_same_commit_at_any_time()
+    {
+        using var repo = await NewRepoAsync();
+        await File.WriteAllTextAsync(repo.Combine("new.txt"), "one", Ct);
+        var first = await Snapshot.CreateAsync(repo.Path, Ct);
+        await Task.Delay(1100, Ct); // git's clock ticks in seconds
+        Assert.Equal(first.Commit, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit);
+        await File.WriteAllTextAsync(repo.Combine("new.txt"), "two", Ct);
+        Assert.NotEqual(first.Commit, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_file_in_git_lfs_is_read_again_only_when_it_changed_or_git_dropped_its_content()
     {
         using var repo = await NewRepoAsync();

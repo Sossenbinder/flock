@@ -76,6 +76,10 @@ public static partial class Snapshot
             try { parent = await Git.RunAsync(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], ct); }
             catch (GitException) { /* unborn branch: no parent */ }
 
+            // The same files give the same commit, whenever: a build that takes its version from git (Nerdbank.GitVersioning,
+            // say) would otherwise compile everything again for each run.
+            env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] =
+                parent is null ? "@946684800 +0000" : $"@{await Git.RunAsync(repoRoot, ["show", "-s", "--format=%ct", parent], ct)} +0000";
             List<string> args = ["commit-tree", "--no-gpg-sign", tree, "-m", "flock snapshot"];
             if (parent is not null)
                 args.InsertRange(3, ["-p", parent]);
