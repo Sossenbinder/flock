@@ -153,7 +153,7 @@ public sealed record FleetConfig(
             // Orleans 10 holds back a death vote while the connection to the suspect saw a message within
             // probe cycle × missed probes (36 s here). That guards against GC pauses on busy servers; in a home fleet a
             // machine that stops answering is far more likely asleep, and a paused machine would stay "alive" for
-            // that whole window with the run's shards stuck on it (docs/architecture.md, decision 7).
+            // that whole window with the run's shards stuck on it (docs/architecture.md).
             o.EnableConnectionLivenessCheck = false;
         });
         silo.Services.Configure<GrainCollectionOptions>(o => o.CollectionAge = TimeSpan.FromMinutes(30));

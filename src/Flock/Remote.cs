@@ -62,6 +62,9 @@ public sealed class Remote
             s.Var("FLOCK_HOME", _localFlockHome);
         else
             s.Line("FLOCK_HOME=\"$HOME/.flock\"");
+        // MSBuild keeps its worker processes for 15 minutes for the next build of the same session. Every flock job has a
+        // session of its own, so nothing ever reused them: each build left up to one idle process of 100 MB per CPU.
+        s.Line("export MSBUILDDISABLENODEREUSE=1");
 
         if (Host.Dotnet is { } dotnet)
         {

@@ -155,6 +155,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
         var projects = targets.Select(t => t.Project).ToList();
+        var errors = new List<string>();
         for (var i = 0; i < projects.Count; i++)
         {
             var label = projects[i] + Shard.FrameworkSuffix(targets[i].Framework);
@@ -187,7 +188,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 var reason = MissingRuntime.Describe(build.OutputTail);
                 _notBuilt[targets[i]] = $"build of {label} failed (exit {build.ExitCode}): {reason ?? "\n" + error}";
                 // One project that does not build here fails its own shards; a host where nothing builds is no use to the run.
-                if (_notBuilt.Count == targets.Count)
+                // The same error three times and nothing built: something they share is broken, the rest would only repeat it.
+                errors.Add((reason ?? FirstError(error)).Split(" [")[0]);
+                if (_notBuilt.Count == targets.Count || (i == 2 && errors.Count == 3 && errors.Distinct().Count() == 1))
                     throw new InvalidOperationException(_notBuilt[targets[0]]);
                 log($"[{Name}] could not build {label}, its shards fail here: {reason ?? FirstError(error)}");
                 continue;

@@ -84,6 +84,14 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_build_leaves_no_idle_MSBuild_processes()
+    {
+        var result = await _remote.RunJobAsync("run1", "env", "work", ["sh", "-c", "echo reuse=$MSBUILDDISABLENODEREUSE"], null, Ct);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("reuse=1", await File.ReadAllTextAsync(_home.Combine("runs", "run1", "env.log"), Ct));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Cancelling_a_job_kills_its_whole_process_group()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);

@@ -189,7 +189,7 @@ public sealed class UiServerTests : IAsyncLifetime
     }
 
     private static FleetMachineRow Machine(string name, int busy, bool transient = false) =>
-        new(name, "online", transient, 2, busy, 24, 0.25, 32768, 16384, true, "11.0.101", "0.1.0", ["ffmpeg"], ["chromium"], ["NEXT/abc: warm"], [], DateTimeOffset.UtcNow);
+        new(name, "online", transient, 2, busy, 24, 0.25, 32768, 16384, true, "11.0.101", "0.1.0", ["ffmpeg"], ["chromium"], ["Shop/abc: warm"], [], DateTimeOffset.UtcNow);
 
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Fleet_endpoint_shows_machines_with_the_shards_running_on_them_and_the_coordinator()

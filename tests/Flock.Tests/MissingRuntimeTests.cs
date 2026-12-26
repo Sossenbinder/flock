@@ -71,6 +71,12 @@ public sealed class MissingRuntimeTests
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => useless.PrepareAsync(Ct));
         Assert.Contains("error CS1002", ex.Message);
 
+        // Four projects, one shared error: three builds are enough to know.
+        log.Clear();
+        await using var shared = new RemoteHostExecutor(remote, Context([.. Enumerable.Range(1, 4).Select(i => new Shard($"b{i}", $"Bad{i}.csproj", null, null))]), log.Add);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => shared.PrepareAsync(Ct));
+        Assert.Equal(3, log.Count(l => l.Contains("] building")));
+
         RunContext Context(Shard[] of) => new("run1", new TestPlan("Repo", null, of), repo.Path, snapshot.Commit, repo.Path, null);
     }
 }

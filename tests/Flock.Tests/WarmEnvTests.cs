@@ -500,7 +500,7 @@ public sealed class WarmEnvironmentTests : IDisposable
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Changed_AppHost_purges_the_old_environment_and_says_so()
     {
-        var host = new FakeHost { Cleanup = new EnvCleanup(["old123"], ["flock-next-postgres", "flock-next-neo4j"], ["pgdata", "neo4jdata"]) };
+        var host = new FakeHost { Cleanup = new EnvCleanup(["old123"], ["flock-shop-postgres", "flock-shop-neo4j"], ["pgdata", "neo4jdata"]) };
         host.Probes.Enqueue(new EnvProbe(false, null, null, null, null));
         host.Probes.Enqueue(new EnvProbe(true, 43, 1, ReadyJson, null));
 
@@ -510,9 +510,9 @@ public sealed class WarmEnvironmentTests : IDisposable
         var purged = Events().Single(e => e.Type == EventTypes.EnvPurged);
         Assert.Equal("abc123", purged.EnvKey);
         Assert.Equal(["old123"], purged.PreviousEnvKeys!);
-        Assert.Equal(["flock-next-postgres", "flock-next-neo4j"], purged.Containers!);
+        Assert.Equal(["flock-shop-postgres", "flock-shop-neo4j"], purged.Containers!);
         Assert.Equal(["pgdata", "neo4jdata"], purged.Volumes!);
-        Assert.Contains(_log, l => l.Contains("replaced environment old123: removed 2 containers and 2 volumes (flock-next-postgres, flock-next-neo4j)"));
+        Assert.Contains(_log, l => l.Contains("replaced environment old123: removed 2 containers and 2 volumes (flock-shop-postgres, flock-shop-neo4j)"));
         // Purged before the new AppHost is built and started.
         Assert.Equal(["lock", "probe", "stop", "build", "start", "probe", "record", "unlock"], host.Calls);
     }
@@ -532,9 +532,9 @@ public sealed class WarmEnvironmentTests : IDisposable
     [Fact]
     public void Cleanup_output_is_parsed_by_kind()
     {
-        var c = EnvCleanup.Parse("old k1\ncontainer flock-next-postgres\nvolume v1\nvolume v2\nnoise\n");
+        var c = EnvCleanup.Parse("old k1\ncontainer flock-shop-postgres\nvolume v1\nvolume v2\nnoise\n");
         Assert.Equal(["k1"], c.PreviousEnvKeys);
-        Assert.Equal(["flock-next-postgres"], c.Containers);
+        Assert.Equal(["flock-shop-postgres"], c.Containers);
         Assert.Equal(["v1", "v2"], c.Volumes);
         Assert.True(EnvCleanup.Parse("").IsEmpty);
     }
