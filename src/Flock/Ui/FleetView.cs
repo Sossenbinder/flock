@@ -340,7 +340,7 @@ public static class FleetRunActivity
     /// <summary>Shards started and not yet finished, and the machine that holds the run's coordinator.</summary>
     public static (IReadOnlyList<RunningShard> Running, string? Coordinator) Read(string runId, IEnumerable<RunEvent> events)
     {
-        var running = new Dictionary<(string Shard, int Attempt), RunningShard>();
+        var running = new OrderedDictionary<(string Shard, int Attempt), RunningShard>(); // two may start at the same moment
         string? coordinator = null;
         foreach (var e in events)
         {

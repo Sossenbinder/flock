@@ -157,10 +157,10 @@ public sealed class RemoteLocalTests : IDisposable
     public async Task Killing_a_job_does_not_wait_for_dead_processes_nobody_reaps()
     {
         Assert.SkipUnless(OperatingSystem.IsLinux(), "reads /proc");
-        // As in a container without an init: sleep, which took the shell's place, never reaps the dead group's leader.
+        // As in a container without an init: sleep, which took the shell's place, never reaps the dead group's leader (which outlives the shell: that one would).
         Directory.CreateDirectory(_home.Combine("runs", "run1"));
         var pidFile = _home.Combine("runs", "run1", "job.pid");
-        using var parent = System.Diagnostics.Process.Start("bash", ["-c", $"setsid true & echo $! > '{pidFile}'; exec sleep 60"]);
+        using var parent = System.Diagnostics.Process.Start("bash", ["-c", $"setsid sleep 0.3 & echo $! > '{pidFile}'; exec sleep 60"]);
         try
         {
             while (!File.Exists(pidFile) || !(await Bash($"cat /proc/$(cat '{pidFile}')/stat")).StdOut.Contains(") Z ", StringComparison.Ordinal))

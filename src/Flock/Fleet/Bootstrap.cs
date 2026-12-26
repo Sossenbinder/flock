@@ -350,10 +350,10 @@ public static class Bootstrap
 
     /// <summary>
     /// Prints <c>firewall=firewalld|ufw|unknown</c>, or nothing without one that is on. <c>ufw status</c> needs root, its
-    /// configuration does not.
+    /// configuration does not; <c>firewall-cmd --state</c> does too on Fedora (over SSH), systemd's answer does not.
     /// </summary>
     public const string FirewallProbe = """
-        if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo firewall=firewalld
+        if command -v firewall-cmd >/dev/null 2>&1 && { firewall-cmd --state >/dev/null 2>&1 || systemctl is-active --quiet firewalld 2>/dev/null; }; then echo firewall=firewalld
         elif command -v ufw >/dev/null 2>&1; then
           if ufw status 2>/dev/null | grep -q "Status: active"; then echo firewall=ufw
           elif [ -r /etc/ufw/ufw.conf ]; then grep -qiE '^ENABLED="?yes' /etc/ufw/ufw.conf && echo firewall=ufw

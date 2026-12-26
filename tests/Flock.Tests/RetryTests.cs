@@ -267,6 +267,16 @@ public sealed class PartialRetrySchedulerTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_shard_that_passes_without_a_results_file_is_said_to_be_uncounted()
+    {
+        var schedule = await new Scheduler([new FakeHost((_, _, _) => new ShardExecution(0, null, null))]).RunAsync([Shop], Ct);
+        var table = new StringWriter();
+        Results.PrintTable(Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []), table);
+        Assert.Contains($"warning: no test results from {Shop.Id}: they passed but wrote no TRX file", table.ToString());
+        Assert.Contains("PASSED: 0 passed", table.ToString());
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Partial_retry_that_exits_0_without_running_its_tests_fails()
     {
         // A filter that matches nothing makes dotnet test exit 0 with an empty TRX.

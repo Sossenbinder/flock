@@ -353,6 +353,14 @@ public static class Results
                 w.WriteLine($"  {line.TrimEnd()}");
         }
 
+        // The exit code says passed, so it is; but a count without their tests must not look complete.
+        var uncounted = s.Shards.Where(x => x is { Outcome: "passed", Trx: null }).Select(x => x.Id).ToList();
+        if (uncounted.Count > 0)
+        {
+            w.WriteLine();
+            w.WriteLine($"warning: no test results from {string.Join(", ", uncounted.Take(10))}{(uncounted.Count > 10 ? $" and {uncounted.Count - 10} more" : "")}: they passed but wrote no TRX file, so their tests are not counted below");
+        }
+
         w.WriteLine();
         var verdict = s.Cancelled ? "CANCELLED" : s.Success ? "PASSED" : "FAILED";
         var flakyCount = s.Shards.Sum(x => x.Flaky);

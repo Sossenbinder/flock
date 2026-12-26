@@ -131,7 +131,7 @@ up() {
   on laptop true 2>/dev/null || return 0
   on laptop 'cat > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519' < "$state/id"
   # The first connection asks about the host key: the user's to answer, so it is answered here.
-  on laptop 'for h in server desktop debian fedora arch; do ssh-keyscan $h 2>/dev/null; done > ~/.ssh/known_hosts'
+  on laptop 'for h in server desktop debian fedora arch; do ssh-keyscan $h 2>/dev/null || true; done > ~/.ssh/known_hosts'
 }
 
 case "${1:-}" in
