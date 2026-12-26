@@ -109,7 +109,7 @@ public sealed class AddMachineTests : IDisposable
               "siloPort": 11200, "gatewayPort": 30200, "transient": true, "flockHome": "/data/flock", "probeTimeoutSeconds": 5,
             }
             """);
-        var again = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", []), local, remote);
+        var again = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", []), local, remote, defaultSlots: 4);
         Assert.Equal(new MachineSettings("192.0.2.71", "store.lan:6390", 3, 11200, 30200, true), again);
         var overridden = MachineSettings.Resolve(new AddMachineOptions("desktop", "s@desktop", [], Slots: 1, Transient: false, Redis: "10.0.0.1:6390"), local, remote);
         Assert.Equal((1, false, "10.0.0.1:6390", 11200), (overridden.Slots, overridden.Transient, overridden.Redis, overridden.SiloPort));
@@ -235,6 +235,23 @@ public sealed class AddMachineTests : IDisposable
             Assert.All(HostSetup.RootCommandsFor(inv with { Docker = docker }), s => Assert.DoesNotContain("#", s.Command));
         foreach (var fw in new[] { "ufw", "firewalld", "unknown" })
             Assert.All(Bootstrap.FirewallSteps(fw, "r", [1]), s => Assert.DoesNotContain("#", s.Command));
+    }
+
+    [Fact]
+    public void A_new_machine_gets_slots_by_its_cpus_and_memory_and_the_plan_counts_them()
+    {
+        int Slots(int cpus, int gib) => MachineProbe.Parse($"user=dev\ncpus={cpus}\nmemkb={gib * 1024 * 1024 - 200_000}\n").DefaultSlots;
+        Assert.Equal([1, 1, 2, 4, 4, 1], new[] { Slots(1, 1), Slots(2, 8), Slots(4, 6), Slots(8, 16), Slots(64, 256), Slots(16, 4) });
+        Assert.Equal(1, MachineProbe.Parse("user=dev\n").DefaultSlots);
+
+        var file = _dir.Combine("fleet.json");
+        Assert.Equal(2, ModeSelection.FleetSlots(file, null)); // nothing known
+        MachineRegistry.Upsert(file, new RegisteredMachine("a", "u@a", Slots: 4));
+        MachineRegistry.Upsert(file, new RegisteredMachine("b", "u@b"));
+        MachineRegistry.Upsert(file, new RegisteredMachine("a", "u@a"));
+        Assert.Equal(5, ModeSelection.FleetSlots(file, null));
+        Assert.Equal(4, ModeSelection.FleetSlots(file, ["a"]));
+        Assert.Equal(2, ModeSelection.FleetSlots(file, ["b", "elsewhere"]));
     }
 
     [Fact]

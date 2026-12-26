@@ -84,10 +84,17 @@ public static class Hosts
     }
 
     /// <summary>
-    /// This machine, for <c>flock test</c> without hosts.json or a fleet: a slot per 8 CPUs, between 1 and 4 (each shard
-    /// may start its own containers).
+    /// This machine, for <c>flock test</c> without hosts.json or a fleet.
     /// </summary>
-    public static HostConfig ImplicitLocal() => new("local", null, Math.Clamp(Environment.ProcessorCount / 8, 1, 4));
+    public static HostConfig ImplicitLocal() =>
+        new("local", null, DefaultSlots(Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (double)(1L << 30)));
+
+    /// <summary>
+    /// How many shards a machine runs at once when nobody says: one per 2 CPUs and 2.5 GiB, between 1 and 4. <c>dotnet test</c>
+    /// runs a test project per CPU at once, and most of them keep little more than one busy: with one shard at a time a machine
+    /// loses against it. Each shard may start its own containers, hence no more than 4.
+    /// </summary>
+    public static int DefaultSlots(int cpus, double memoryGiB) => (int)Math.Clamp(Math.Min(cpus / 2, memoryGiB / 2.5), 1, 4);
 
     /// <summary>Applies <c>--host a,b</c>. Null or empty selects every configured host.</summary>
     public static IReadOnlyList<HostConfig> Select(IReadOnlyList<HostConfig> hosts, IReadOnlyCollection<string>? names)

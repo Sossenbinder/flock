@@ -52,6 +52,8 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
 
     public string? Uid { get; init; }
 
+    public int DefaultSlots { get; init; } = 1;
+
     /// <summary>The user has a desktop session: their systemd user manager runs it, so it must not be restarted.</summary>
     public bool Graphical { get; init; }
 
@@ -71,6 +73,8 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
             WakeOnLan.ParseMac(Get("mac")) is not null ? Get("mac")!.ToLowerInvariant() : null, Get("net4"))
         {
             PackageManager = Get("pm"), Icu = Get("icu") switch { "yes" => true, "no" => false, _ => null }, Uid = Get("uid"),
+            DefaultSlots = int.TryParse(Get("cpus"), out var cpus) && double.TryParse(Get("memkb"), System.Globalization.CultureInfo.InvariantCulture, out var kb)
+                ? Hosts.DefaultSlots(cpus, kb / (1 << 20)) : 1,
             Graphical = Get("graphical") == "yes", StaleGroups = Get("stalegroups") == "yes",
         };
         static string? Decode(string? b64) => b64 is null ? null : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64));
@@ -80,8 +84,10 @@ public sealed record MachineProbe(string User, bool UserSystemd, bool? Linger, s
 /// <summary>What the machine's fleet.json gets: the options given, else what it already says, else the defaults.</summary>
 public sealed record MachineSettings(string Advertise, string Redis, int Slots, int SiloPort, int GatewayPort, bool Transient)
 {
+    /// <param name="defaultSlots">For a machine nobody chose them for (<see cref="Hosts.DefaultSlots"/>).</param>
     /// <param name="address">The SSH host's address as this machine resolves it (null: the name as given).</param>
-    public static MachineSettings Resolve(AddMachineOptions o, FleetConfig local, IReadOnlyDictionary<string, JsonElement>? remote, string? address = null)
+    public static MachineSettings Resolve(AddMachineOptions o, FleetConfig local, IReadOnlyDictionary<string, JsonElement>? remote, string? address = null,
+        int defaultSlots = 1)
     {
         int? Int(string k) => remote is not null && remote.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
         bool? Bool(string k) => remote is not null && remote.TryGetValue(k, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
@@ -89,7 +95,7 @@ public sealed record MachineSettings(string Advertise, string Redis, int Slots, 
         return new(
             o.Advertise ?? Text("advertise") ?? o.Sans.FirstOrDefault(s => System.Net.IPAddress.TryParse(s, out _)) ?? address ?? AddMachine.SshHost(o.Ssh),
             o.Redis ?? Text("redis") ?? local.Redis,
-            o.Slots ?? Int("slots") ?? 1,
+            o.Slots ?? Int("slots") ?? defaultSlots,
             o.SiloPort ?? Int("siloPort") ?? FleetConfig.DefaultSiloPort,
             o.GatewayPort ?? Int("gatewayPort") ?? FleetConfig.DefaultGatewayPort,
             o.Transient ?? Bool("transient") ?? false);
@@ -239,7 +245,7 @@ public static partial class AddMachine
             try { existing = Bootstrap.ReadJsonObject(fj); }
             catch (JsonException) { Step($"{RemoteFleetFile} there is not valid JSON; it is written anew"); }
         }
-        var set = MachineSettings.Resolve(o, local, existing, address);
+        var set = MachineSettings.Resolve(o, local, existing, address, probe.DefaultSlots);
         if (address is null && set.Advertise == SshHost(o.Ssh))
         {
             log.WriteLine($"flock: {addressProblem}; pass --advertise <{o.Name}'s LAN address>");
@@ -356,7 +362,7 @@ public static partial class AddMachine
         try
         {
             MachineRegistry.Upsert(o.FleetFile, new RegisteredMachine(o.Name, o.Ssh, o.Sans.Count > 0 ? o.Sans : null, repoFor,
-                probe.Mac, WakeOnLan.Broadcast(probe.Net4)));
+                probe.Mac, WakeOnLan.Broadcast(probe.Net4), set.Slots));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FleetConfigException)
         {
@@ -404,8 +410,8 @@ public static partial class AddMachine
             return ExitCodes.Failed;
         }
         Step($"joined the fleet: {FleetRun.Describe(joined)}");
-        if (o.Slots is null && existing is null && joined.Status.Cpus >= 8)
-            Step($"it runs one shard at a time; for more: the same command with --slots {Math.Min(4, (int)joined.Status.Cpus / 4)}");
+        if (o.Slots is null && existing is null)
+            Step($"it runs {Scheduler.Plural(set.Slots, "shard")} at once, by its CPUs and memory; to change that: the same command with --slots <n>");
         if (noLinger)
             Step($"warning: linger is off for {probe.User}, so the agent stops once nobody is logged in there; run the enable-linger step above now");
         return ExitCodes.Passed;
@@ -524,6 +530,7 @@ public static partial class AddMachine
 
     internal static BashScript ProbeScript(Remote remote) => remote.NewScript().Line(Bootstrap.FirewallProbe).Line("""
         echo "user=$(id -un)"; echo "uid=$(id -u)"
+        echo "cpus=$(nproc)"; echo "memkb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
         for p in pacman apt-get dnf zypper apk; do if command -v "$p" >/dev/null 2>&1; then echo "pm=$p"; break; fi; done
         if { /sbin/ldconfig -p 2>/dev/null | grep -q libicuuc; } || compgen -G "/usr/lib/libicuuc.so*" >/dev/null || compgen -G "/usr/lib64/libicuuc.so*" >/dev/null; then echo icu=yes; else echo icu=no; fi
         for s in $(loginctl show-user "$(id -un)" -p Sessions --value 2>/dev/null); do

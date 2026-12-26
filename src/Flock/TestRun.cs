@@ -660,8 +660,7 @@ public static class TestCommand
                     Log("note: --include-busy is for SSH hosts; the fleet places shards by load itself");
                 fleet = Fleet.FleetConfig.Load(o.FleetFile);
                 fleetTls = Fleet.FleetTls.Load(fleet.TlsDir);
-                // For the size of the shards only. How many slots each machine has shows when it joins.
-                slots = Math.Min(machines ?? 2, o.Hosts is { Count: > 0 } named ? named.Count : int.MaxValue);
+                slots = ModeSelection.FleetSlots(o.FleetFile, o.Hosts is { Count: > 0 } named ? named.ToList() : machines);
             }
             else
             {

@@ -7,8 +7,9 @@ namespace Flock.Fleet;
 /// <summary>A machine <c>flock fleet add-machine</c> set up from this one: what it takes to do it again.</summary>
 /// <param name="Mac">Its network interface's MAC address, for <c>flock fleet wake</c> (Wake-on-LAN).</param>
 /// <param name="Broadcast">The broadcast address of its network, where the wake packet goes.</param>
+/// <param name="Slots">As last set from here, for the size of the shards; its own fleet.json decides how many it runs.</param>
 public sealed record RegisteredMachine(string Name, string Ssh, IReadOnlyList<string>? Sans = null, string? Repo = null,
-    string? Mac = null, string? Broadcast = null);
+    string? Mac = null, string? Broadcast = null, int? Slots = null);
 
 /// <summary>
 /// <c>machines.json</c> next to this machine's fleet.json: every machine add-machine set up from here. The machines'
@@ -70,6 +71,7 @@ public static class MachineRegistry
             list.Add(m with
             {
                 Repo = m.Repo ?? old?.Repo, Sans = m.Sans is { Count: > 0 } ? m.Sans : old?.Sans, Mac = m.Mac ?? old?.Mac, Broadcast = m.Broadcast ?? old?.Broadcast,
+                Slots = m.Slots ?? old?.Slots,
             });
             Write(fleetFile, list);
         }

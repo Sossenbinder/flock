@@ -48,11 +48,11 @@ always-on machine as you reach it over SSH.
 **1. The always-on machine.** This creates the fleet and makes the machine its first agent:
 
 ```sh
-flock fleet add-machine server --ssh me@server --store --repo . --slots 2
+flock fleet add-machine server --ssh me@server --store --repo .
 ```
 
-`--repo .` also installs the .NET SDK your tests need there. `--slots` is how many shards the machine runs at once (default
-1).
+`--repo .` also installs the .NET SDK your tests need there. `--slots` says how many shards the machine runs at once, if
+flock's own choice does not suit it ([more](#change-a-machine-or-take-one-out)).
 
 **2. What needs root.** flock never uses sudo. It prints what is missing, also as one line to paste:
 
@@ -72,7 +72,7 @@ again. The command ends with:
 **3. Every other machine**, the same way:
 
 ```sh
-flock fleet add-machine desktop --ssh me@desktop --repo . --slots 2 --transient
+flock fleet add-machine desktop --ssh me@desktop --repo . --transient
 ```
 
 `--transient` is for machines that come and go. They run shards like any other, but do not coordinate a run while another
@@ -81,7 +81,7 @@ machine is there.
 **4. The laptop as a worker** (optional). Until you do this, the laptop only starts runs:
 
 ```sh
-flock fleet install-agent --start --slots 1 --transient
+flock fleet install-agent --start --transient
 ```
 
 It prints what needs root here: open ports if there is a firewall, and "linger", so the agent runs while you are logged out.
@@ -154,8 +154,9 @@ flock fleet add-machine desktop --ssh me@desktop --redis 10.0.0.5:6390     # and
 flock fleet add-machine server --ssh me@10.0.0.5 --advertise 10.0.0.5 --redis 10.0.0.5:6390
 ```
 
-How many slots? A shard is one `dotnet test` with everything it starts. Begin with 2 and watch memory in `flock fleet
-status`. While less than 768 MB is free or something else keeps the CPUs busy, an agent leaves shards to the others for up to
+How many slots? A shard is one `dotnet test` with everything it starts. Without `--slots` a machine gets one per 2 CPUs and
+2.5 GiB of memory, at most 4. Take 1 when your tests use fixed ports or fixed files, fewer when each starts several containers;
+memory shows in `flock fleet status`. While less than 768 MB is free or something else keeps the CPUs busy, an agent leaves shards to the others for up to
 30 s, then takes one anyway.
 
 **The certificate authority** lives in `~/.config/flock/fleet-ca` on the laptop. Back it up, with `machines.json` next to it:
@@ -222,7 +223,7 @@ Example: [samples/fleet.json](../samples/fleet.json).
 | `tlsDir` | `~/.config/flock/fleet` | `ca.crt`, `node.crt`, `node.key` |
 | `advertise` | `127.0.0.1` | this machine's LAN address |
 | `name` | the certificate's name | this machine's name |
-| `slots` | 1 | shards at once |
+| `slots` | 1; `add-machine` and `install-agent` write what suits the machine | shards at once |
 | `transient` | false | coordinates no run while another machine is there |
 | `wakeOnRun` | false | for `flock test` here: wake sleeping machines first |
 | `dotnet` | `dotnet` on `PATH` | the dotnet that builds and tests |

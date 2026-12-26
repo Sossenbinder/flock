@@ -7,8 +7,8 @@ namespace Flock;
 /// of this flock's protocol is online, else the SSH hosts of hosts.json, else this machine alone. Each choice is said in
 /// one line, with the reason the fleet was passed over. A suite too short to gain from other machines runs here, too.
 /// </summary>
-/// <param name="Machines">Fleet: how many agents are online, as far as this looked; else null.</param>
-public sealed record SelectedMode(RunMode Mode, int? Machines = null);
+/// <param name="Machines">Fleet: the agents online, as far as this looked; else null.</param>
+public sealed record SelectedMode(RunMode Mode, IReadOnlyList<string>? Machines = null);
 
 /// <inheritdoc cref="SelectedMode"/>
 public static class ModeSelection
@@ -67,12 +67,12 @@ public static class ModeSelection
         if (Online(members, updatable, DateTimeOffset.UtcNow) is { } online)
         {
             log($"mode: fleet ({online})");
-            return new(RunMode.Fleet, Count(members, updatable));
+            return new(RunMode.Fleet, Usable(members, updatable));
         }
         if (cfg.WakeOnRun && await WakeAsync(cfg, fleetFile, updatable, log, ct) is { } woken)
         {
             if (woken.Online)
-                return new(RunMode.Fleet, Count(woken.Members, updatable));
+                return new(RunMode.Fleet, Usable(woken.Members, updatable));
             members = woken.Members;
         }
         log($"fleet: {FleetDiagnostics.Explain(members, FleetProtocol.Version, DateTimeOffset.UtcNow)}; {instead}");
@@ -91,17 +91,28 @@ public static class ModeSelection
         try
         {
             if (File.Exists(fleetFile ?? FleetConfig.DefaultPath))
-                return Math.Max(1, MachineRegistry.Load(fleetFile ?? FleetConfig.DefaultPath).Count);
+                return FleetSlots(fleetFile, null);
             if (File.Exists(hostsFile ?? Hosts.DefaultPath))
                 return Hosts.Load(hostsFile ?? Hosts.DefaultPath).Sum(h => h.Slots);
         }
-        catch (Exception ex) when (ex is FleetConfigException or HostsConfigException) { /* flock test says what is wrong with it */ }
+        catch (HostsConfigException) { /* flock test says what is wrong with it */ }
         return Hosts.ImplicitLocal().Slots;
     }
 
-    private static int Count(IReadOnlyList<MemberInfo> members, IReadOnlySet<string> updatable) =>
+    /// <summary>How many shards the fleet runs at once, as far as this machine knows: for the size of the shards.</summary>
+    /// <param name="machines">Those of the run; null when nobody looked who is online.</param>
+    public static int FleetSlots(string? fleetFile, IReadOnlyList<string>? machines)
+    {
+        IReadOnlyList<RegisteredMachine> registry = [];
+        try { registry = MachineRegistry.Load(fleetFile ?? FleetConfig.DefaultPath); }
+        catch (FleetConfigException) { /* flock fleet says what is wrong with it */ }
+        machines ??= [.. registry.Select(m => m.Name)];
+        return machines.Count == 0 ? 2 : machines.Sum(name => registry.FirstOrDefault(m => m.Name == name)?.Slots ?? 1);
+    }
+
+    private static List<string> Usable(IReadOnlyList<MemberInfo> members, IReadOnlySet<string> updatable) =>
         members.Where(m => m.Live(DateTimeOffset.UtcNow) && (m.Protocol == FleetProtocol.Version || updatable.Contains(m.SiloName)))
-            .Select(m => m.SiloName).Distinct(StringComparer.Ordinal).Count();
+            .Select(m => m.SiloName).Distinct(StringComparer.Ordinal).ToList();
 
     /// <summary>The agents a fleet run can use, in words, or null when there are none.</summary>
     /// <param name="updatable">Machines this one set up and can update: on another protocol, the fleet run updates them first.</param>

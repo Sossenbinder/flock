@@ -39,7 +39,7 @@ public static partial class Doctor
         IReadOnlyList<HostConfig> hosts;
         try
         {
-            hosts = Hosts.Load(hostsConfigPath);
+            hosts = hostsConfigPath is null && !File.Exists(Hosts.DefaultPath) ? [Hosts.ImplicitLocal()] : Hosts.Load(hostsConfigPath);
         }
         catch (HostsConfigException ex)
         {
@@ -136,9 +136,9 @@ public static partial class Doctor
         var docker = Get("docker");
         if (docker != "ok")
         {
-            fail = true;
-            notes.Add($"docker info failed: {(docker.Length == 0 ? "unknown error" : docker)}");
-            docker = "FAIL";
+            warn = true;
+            notes.Add($"no Docker, for tests that start containers: {(docker.Length == 0 ? "docker info failed" : docker)}");
+            docker = "-";
         }
 
         return new DoctorReport(remote.Name, ssh, git.Length == 0 ? "FAIL" : git, dotnet.Length == 0 ? "FAIL" : dotnet,

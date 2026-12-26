@@ -281,6 +281,9 @@ public static class FleetCommand
             await stdout.WriteAsync(unit);
             return ExitCodes.Passed;
         }
+        // Nobody chose them for this machine yet.
+        if (slots is null && !HasSlots(await File.ReadAllTextAsync(fleetFile, ct)))
+            slots = Hosts.ImplicitLocal().Slots;
         if ((slots is not null && slots != cfg.Slots) || (transient is not null && transient != cfg.Transient))
         {
             AtomicFile.Write(fleetFile, WithSettings(await File.ReadAllTextAsync(fleetFile, ct), slots, transient));
@@ -325,10 +328,14 @@ public static class FleetCommand
         return ExitCodes.Passed;
     }
 
+    private static readonly JsonDocumentOptions Lenient = new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
+
+    private static bool HasSlots(string json) => JsonNode.Parse(json, documentOptions: Lenient)?["slots"] is not null;
+
     /// <summary>A fleet.json with other slots or another transient; everything else stays (comments go).</summary>
     public static string WithSettings(string json, int? slots, bool? transient)
     {
-        var cfg = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsObject();
+        var cfg = JsonNode.Parse(json, documentOptions: Lenient)!.AsObject();
         if (slots is not null)
             cfg["slots"] = slots;
         if (transient is not null)

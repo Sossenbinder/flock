@@ -4,11 +4,11 @@ using Flock;
 
 var hostsOption = new Option<string?>("--hosts-file")
 {
-    Description = $"Hosts config (default: {Hosts.DefaultPath})",
+    Description = $"Config of the SSH hosts (default: {CommandLineText.Short(Hosts.DefaultPath)})",
     Recursive = true,
 };
 
-var doctor = new Command("doctor", "Check every configured host: SSH, git, dotnet SDKs and docker");
+var doctor = new Command("doctor", "Check this machine, or every SSH host of hosts.json: git, .NET SDKs, Docker (the fleet: flock fleet doctor)");
 doctor.SetAction((parse, ct) => Doctor.RunAsync(parse.GetValue(hostsOption), Console.Out, Console.Error, ct));
 
 var planOption = new Option<string?>("--plan") { Description = "Shard plan JSON (docs/plan-schema.md); default: made from the repository's test projects, .flock.json and earlier runs' timings" };
@@ -17,12 +17,12 @@ var frameworkOption = new Option<string[]>("--framework", "-f") { Description = 
 var hostOption = new Option<string?>("--host") { Description = "Only use these hosts (comma-separated names)" };
 var busyOption = new Option<bool>("--include-busy") { Description = "Also use hosts whose load is at or above 0.75 x CPUs" };
 
-var fleetOption = new Option<bool>("--fleet") { Description = "Only the fleet (default: the fleet when an agent is online, else SSH hosts, else this machine); see docs/fleet.md" };
+var fleetOption = new Option<bool>("--fleet") { Description = "Only the fleet (default: the fleet when an agent is online, else the SSH hosts, else this machine)" };
 var sshOption = new Option<bool>("--ssh") { Description = "Only the SSH hosts of hosts.json" };
 var localOption = new Option<bool>("--local") { Description = "Only this machine" };
 var fleetFileOption = new Option<string?>("--fleet-file")
 {
-    Description = $"Fleet config (default: {Flock.Fleet.FleetConfig.DefaultPath}); implies --fleet for flock test",
+    Description = $"Fleet config (default: {CommandLineText.Short(Flock.Fleet.FleetConfig.DefaultPath)}); implies --fleet for flock test",
     Recursive = true,
 };
 var agentWaitOption = new Option<int>("--agent-wait")
@@ -31,7 +31,7 @@ var agentWaitOption = new Option<int>("--agent-wait")
     DefaultValueFactory = _ => 120,
 };
 var noRetryOption = new Option<bool>("--no-retry") { Description = "Do not run failed tests a second time: one failure makes the run red (\"retry\": false in .flock.json)" };
-var test = new Command("test", "Run the repository's tests across the fleet, the SSH hosts or this machine")
+var test = new Command("test", "Run this repository's tests on the fleet, the SSH hosts or this machine")
 {
     planOption, frameworkOption, jsonOption, hostOption, busyOption, fleetOption, sshOption, localOption, noRetryOption, agentWaitOption,
 };
@@ -64,7 +64,7 @@ test.SetAction((parse, ct) =>
 
 var portOption = new Option<int>("--port") { Description = "Port to listen on", DefaultValueFactory = _ => UiCommand.DefaultPort };
 var lanOption = new Option<bool>("--lan") { Description = "Listen on all interfaces (0.0.0.0) instead of 127.0.0.1" };
-var ui = new Command("ui", "Serve the web view of runs, history and the fleet; on loopback it can also start and stop runs and drain machines") { portOption, lanOption };
+var ui = new Command("ui", "Serve a web page with the runs as they happen, earlier runs and the fleet") { portOption, lanOption };
 portOption.Validators.Add(r =>
 {
     if (r.Tokens.Count == 1 && int.TryParse(r.Tokens[0].Value, out var p) && p is < 0 or > 65535)
@@ -88,24 +88,23 @@ var envDown = new Command("down", "Stop the warm environments' AppHosts") { envH
 envDown.SetAction((parse, ct) =>
     EnvCommand.DownAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(envHostOption)), parse.GetValue(purgeOption),
         Console.Out, Console.Error, ct, repo: parse.GetValue(envRepoOption)));
-var env = new Command("env", "Manage the warm test environments flock keeps on each host (docs/warm-env.md)") { envStatus, envDown };
+var env = new Command("env", "Show or stop the warm test environments that flock keeps on each machine (docs/warm-env.md)") { envStatus, envDown };
 
 var setupHostOption = new Option<string?>("--host") { Description = "Only these hosts (comma-separated names)" };
 var setupPlanOption = new Option<string?>("--plan") { Description = "Shard plan whose test projects' runtimes to install (default: the repository's test projects, as flock test finds them)" };
 var hostsSetup = new Command("setup",
-    "Make hosts ready without root: install the global.json SDK and the test projects' runtimes into ~/.dotnet, " +
-    "check git, util-linux and docker, and print the commands that need root. Safe to run again.") { setupHostOption, setupPlanOption };
+    "Install the .NET SDK and runtimes the tests need on the hosts, without root, and print what needs root. Safe to run again") { setupHostOption, setupPlanOption };
 hostsSetup.SetAction((parse, ct) =>
     HostSetup.RunAsync(parse.GetValue(hostsOption), HostNames(parse.GetValue(setupHostOption)), parse.GetValue(setupPlanOption),
         Console.Out, Console.Error, ct));
-var hostsCommand = new Command("hosts", "Manage the configured hosts") { hostsSetup };
+var hostsCommand = new Command("hosts", "Set up the SSH hosts of hosts.json (docs/ssh-hosts.md)") { hostsSetup };
 
 var agentNameOption = new Option<string?>("--name") { Description = "Machine name (default: fleet.json name, else the certificate's name)" };
 var agentSlotsOption = new Option<int?>("--slots") { Description = "Shards this machine runs at once (default: fleet.json slots)" };
 var agentAdvertiseOption = new Option<string?>("--advertise") { Description = "Address other machines reach this one at" };
 var agentSiloPortOption = new Option<int?>("--silo-port") { Description = $"Port for the other agents (default {Flock.Fleet.FleetConfig.DefaultSiloPort})" };
 var agentGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Port for flock test, flock ui and flock fleet (default {Flock.Fleet.FleetConfig.DefaultGatewayPort})" };
-var agent = new Command("agent", "Run this machine's fleet agent, which takes shards from the fleet's runs (docs/fleet.md)")
+var agent = new Command("agent", "Run this machine's fleet agent in the foreground (add-machine and fleet install-agent start it as a service)")
 {
     agentNameOption, agentSlotsOption, agentAdvertiseOption, agentSiloPortOption, agentGatewayPortOption,
 };
@@ -113,7 +112,7 @@ agent.SetAction((parse, ct) => Flock.Fleet.AgentCommand.RunAsync(new Flock.Fleet
     parse.GetValue(fleetFileOption), parse.GetValue(agentNameOption), parse.GetValue(agentSlotsOption), parse.GetValue(agentAdvertiseOption),
     parse.GetValue(agentSiloPortOption), parse.GetValue(agentGatewayPortOption)), Console.Error, ct));
 
-var caDirOption = new Option<string?>("--dir") { Description = $"CA directory (default: {Flock.Fleet.FleetCommand.DefaultCaDir})" };
+var caDirOption = new Option<string?>("--dir") { Description = $"CA directory (default: {CommandLineText.Short(Flock.Fleet.FleetCommand.DefaultCaDir)})" };
 var clusterIdOption = new Option<string?>("--cluster-id") { Description = "Fleet name, recorded in the CA (default: this machine's fleet.json, else home)" };
 var initAdvertiseOption = new Option<string?>("--advertise") { Description = "This machine's LAN address: also give it a certificate and fleet.json (default with --store-ssh: its address toward the store)" };
 var initNameOption = new Option<string?>("--name") { Description = "This machine's name in the fleet (default: its host name)" };
@@ -121,8 +120,8 @@ var initStoreSshOption = new Option<string?>("--store-ssh") { Description = "The
 var initStoreHostOption = new Option<string?>("--store-host") { Description = "The store's address as the fleet reaches it (default: the --store-ssh host)" };
 var initStorePortOption = new Option<int>("--store-port") { DefaultValueFactory = _ => 6390 };
 var fleetInit = new Command("init",
-    "Create the fleet's certificate authority; with --advertise and --store-ssh also this machine's certificate and " +
-    "fleet.json, and Redis on the always-on machine (safe to run again)")
+    "Create the fleet's certificate authority; with --store-ssh also this machine's certificate and fleet.json, and Redis on " +
+    "the always-on machine. Safe to run again (add-machine --store does all of it)")
 {
     caDirOption, clusterIdOption, initAdvertiseOption, initNameOption, initStoreSshOption, initStoreHostOption, initStorePortOption,
 };
@@ -138,7 +137,7 @@ var certSanOption = new Option<string[]>("--san") { Description = "Extra DNS nam
 var fleetCert = new Command("cert", "Issue a machine certificate signed by the fleet CA") { certNameArg, caDirOption, certOutOption, certSanOption };
 fleetCert.SetAction(parse => Flock.Fleet.FleetCommand.Cert(parse.GetValue(certNameArg)!, parse.GetValue(caDirOption), parse.GetValue(certOutOption),
     parse.GetValue(certSanOption) ?? [], Console.Out, Console.Error));
-var fleetStatus = new Command("status", "Show the fleet's machines (resources, slots, warm environments) and active runs");
+var fleetStatus = new Command("status", "Show the machines (load, slots, warm environments) and the runs in progress");
 fleetStatus.SetAction((parse, ct) => Flock.Fleet.FleetCommand.StatusAsync(parse.GetValue(fleetFileOption), Console.Out, Console.Error, ct));
 var drainMachineArg = new Argument<string>("machine");
 var drainOffOption = new Option<bool>("--off") { Description = "Take shards again" };
@@ -147,10 +146,10 @@ fleetDrain.SetAction((parse, ct) => Flock.Fleet.FleetCommand.DrainAsync(parse.Ge
     parse.GetValue(drainOffOption), Console.Out, Console.Error, ct));
 var installStartOption = new Option<bool>("--start") { Description = "Also enable and start it (systemctl --user enable --now)" };
 var installPrintOption = new Option<bool>("--print") { Description = "Only print the unit" };
-var installSlotsOption = new Option<int?>("--slots") { Description = "Shards this machine runs at once; written to fleet.json (default: what it says, else 1)" };
+var installSlotsOption = new Option<int?>("--slots") { Description = "Shards this machine runs at once; written to fleet.json (default: what it says, else one per 2 CPUs and 2.5 GiB, at most 4)" };
 var installTransientOption = new Option<bool?>("--transient") { Description = "This machine comes and goes (a laptop): never preferred for run coordinators; written to fleet.json" };
 var fleetInstallAgent = new Command("install-agent",
-    "Install flock agent as a systemd user unit (~/.config/systemd/user/flock-agent.service); no root needed") { installStartOption, installPrintOption, installSlotsOption, installTransientOption };
+    "Run this machine's agent as a systemd user unit; no root needed") { installStartOption, installPrintOption, installSlotsOption, installTransientOption };
 fleetInstallAgent.SetAction((parse, ct) => Flock.Fleet.FleetCommand.InstallAgentAsync(parse.GetValue(fleetFileOption),
     parse.GetValue(installStartOption), parse.GetValue(installPrintOption), Console.Out, Console.Error, ct,
     parse.GetValue(installSlotsOption), parse.GetValue(installTransientOption)));
@@ -158,7 +157,7 @@ var addNameArg = new Argument<string>("name") { Description = "The machine's nam
 var addSshOption = new Option<string>("--ssh") { Description = "user@host or ssh://user@host:port (keys must work without prompts)", Required = true };
 var addSanOption = new Option<string[]>("--san") { Description = "Extra DNS name or IP for its certificate (repeatable)", AllowMultipleArgumentsPerToken = true };
 var addAdvertiseOption = new Option<string?>("--advertise") { Description = "Its LAN address, where other machines reach it (default: what its fleet.json says, else the first --san IP, else the address its SSH host stands for from here)" };
-var addSlotsOption = new Option<int?>("--slots") { Description = "Shards it runs at once (default: what its fleet.json says, else 1)" };
+var addSlotsOption = new Option<int?>("--slots") { Description = "Shards it runs at once (default: what its fleet.json says, else one per 2 CPUs and 2.5 GiB, at most 4)" };
 var addSiloPortOption = new Option<int?>("--silo-port") { Description = $"Default: what its fleet.json says, else {Flock.Fleet.FleetConfig.DefaultSiloPort}" };
 var addGatewayPortOption = new Option<int?>("--gateway-port") { Description = $"Default: what its fleet.json says, else {Flock.Fleet.FleetConfig.DefaultGatewayPort}" };
 var addTransientOption = new Option<bool?>("--transient") { Description = "It comes and goes (an evening desktop): never preferred for run coordinators (--transient false to undo; default: what its fleet.json says)" };
@@ -168,8 +167,8 @@ var addRepoOption = new Option<string?>("--repo") { Description = "Also install 
 var addStoreOption = new Option<bool>("--store") { Description = "This machine also keeps the fleet's store (Redis); without a fleet here yet, sets it up first (as flock fleet init --store-ssh)" };
 var addJoinWaitOption = new Option<int>("--join-wait") { Description = "Seconds to wait for it to join", DefaultValueFactory = _ => 90 };
 var fleetAddMachine = new Command("add-machine",
-    "From the machine holding the fleet CA: make a machine reachable over SSH a fleet agent, without root (certificate, " +
-    "fleet.json, flock, .NET SDK, systemd user unit), print what needs root, and check it joined. Safe to run again.")
+    "Add a machine you reach over SSH: installs flock's agent and .NET there without root, prints what needs root, and checks " +
+    "that it joined. Safe to run again")
 {
     addNameArg, addSshOption, addSanOption, addAdvertiseOption, addSlotsOption, addSiloPortOption, addGatewayPortOption,
     addTransientOption, addRedisOption, caDirOption, addJoinWaitOption, addPlanOption, addRepoOption, addStoreOption, initStorePortOption,
@@ -183,29 +182,29 @@ fleetAddMachine.SetAction((parse, ct) => Flock.Fleet.AddMachine.RunAsync(new Flo
 var updateNamesArg = new Argument<string[]>("machines") { Description = "Only these machines (default: every machine add-machine set up from here)", Arity = ArgumentArity.ZeroOrMore };
 var updateForceOption = new Option<bool>("--force") { Description = "Also set up machines that are online on this build already (restarts their agents)" };
 var fleetUpdate = new Command("update",
-    "Bring every machine add-machine set up from here (machines.json) to this flock build, as add-machine again; machines that are off are left for later. flock test does it by itself for online agents on another build.")
+    "Bring the machines set up from here to this flock build. flock test does it by itself for agents that are online")
 {
     updateNamesArg, caDirOption, addJoinWaitOption, updateForceOption,
 };
 fleetUpdate.SetAction((parse, ct) => Flock.Fleet.FleetUpdate.CommandAsync(parse.GetValue(fleetFileOption), parse.GetValue(updateNamesArg) ?? [],
     parse.GetValue(caDirOption), parse.GetValue(addJoinWaitOption), Console.Out, Console.Error, ct, parse.GetValue(updateForceOption)));
 var removeNameArg = new Argument<string>("machine");
-var fleetRemove = new Command("remove-machine", "Take a machine out of the fleet: stop its agent, delete its certificate and fleet.json there, and forget it here") { removeNameArg };
+var fleetRemove = new Command("remove-machine", "Take a machine out of the fleet: stops its agent, deletes its certificate and fleet.json") { removeNameArg };
 fleetRemove.SetAction((parse, ct) => Flock.Fleet.FleetUpdate.RemoveAsync(parse.GetValue(fleetFileOption), parse.GetValue(removeNameArg)!, Console.Out, Console.Error, ct));
 var doctorNamesArg = new Argument<string[]>("machines") { Description = "Only these machines (default: every machine in machines.json)", Arity = ArgumentArity.ZeroOrMore };
 var fleetDoctor = new Command("doctor",
-    "Check every machine add-machine set up (store, SSH, agent build, .NET and tools for the repository here, Docker, linger, ports, disk, clock) and print the exact fixes")
+    "Check every machine set up from here, for the repository here, and print how to fix what it finds")
 {
     doctorNamesArg,
 };
 fleetDoctor.SetAction((parse, ct) => Flock.Fleet.FleetDoctor.RunAsync(parse.GetValue(fleetFileOption), parse.GetValue(doctorNamesArg) ?? [], Console.Out, Console.Error, ct));
 var trafficSecondsOption = new Option<int>("--seconds") { Description = "How long to measure", DefaultValueFactory = _ => 30 };
-var fleetTraffic = new Command("traffic", "Show what each machine's agent sends and receives over the cluster, measured over some seconds") { trafficSecondsOption };
+var fleetTraffic = new Command("traffic", "Show what each machine's agent sends and receives") { trafficSecondsOption };
 fleetTraffic.SetAction((parse, ct) => Flock.Fleet.FleetCommand.TrafficAsync(parse.GetValue(fleetFileOption), Math.Max(1, parse.GetValue(trafficSecondsOption)),
     Console.Out, Console.Error, ct));
 var wakeNamesArg = new Argument<string[]>("machines") { Arity = ArgumentArity.ZeroOrMore, Description = "Default: every registered machine with a MAC address" };
 var wakePortOption = new Option<int>("--port") { Description = "UDP port of the magic packet", DefaultValueFactory = _ => Flock.Fleet.WakeOnLan.DefaultPort };
-var fleetWake = new Command("wake", "Wake sleeping machines with Wake-on-LAN (MAC and network from add-machine); fleet.json \"wakeOnRun\": true does it when a run starts")
+var fleetWake = new Command("wake", "Wake sleeping machines with Wake-on-LAN (\"wakeOnRun\": true in fleet.json does it when a run starts)")
 {
     wakeNamesArg, wakePortOption,
 };
@@ -217,12 +216,17 @@ var fleetCommand = new Command("fleet", "Set up and manage the fleet (docs/fleet
 };
 
 var planOutOption = new Option<string?>("--out") { Description = "Write the plan to this file instead of printing it" };
-var planCommand = new Command("plan", "Print the plan flock test would make here (test projects, .flock.json, earlier runs' timings), without running it") { planOutOption };
+var planCommand = new Command("plan", "Print how flock test would split the tests here, without running them") { planOutOption };
 planCommand.SetAction((parse, ct) => PlanCommand.RunAsync(parse.GetValue(planOutOption), parse.GetValue(hostsOption), parse.GetValue(fleetFileOption), Console.Out, Console.Error, ct));
+
+var shellArg = new Argument<string>("shell") { Description = "bash, zsh or fish" };
+shellArg.AcceptOnlyFromAmong("bash", "zsh", "fish");
+var completion = new Command("completion", "Print the line that completes flock's commands and options in your shell") { shellArg };
+completion.SetAction(parse => Console.Out.WriteLine(CommandLineText.Completion(parse.GetValue(shellArg)!, Environment.ProcessPath ?? "flock")));
 
 var root = new RootCommand("Run a .NET repository's tests on all your machines. Documentation: https://github.com/Sossenbinder/Flock")
 {
-    doctor, test, planCommand, ui, env, hostsCommand, agent, fleetCommand, hostsOption, fleetFileOption,
+    test, planCommand, ui, fleetCommand, hostsCommand, doctor, env, agent, completion, hostsOption, fleetFileOption,
 };
 
 // Ctrl-C / SIGTERM cancel the run; cleanup (killing remote process groups, deleting refs, releasing locks) then runs
@@ -248,11 +252,21 @@ if (!args.Any(a => a is "--help" or "-h" or "-?" or "--version")
     Console.Error.WriteLine($"flock: {refusal}");
     return ExitCodes.Usage;
 }
+if (parsed.Action is System.CommandLine.Invocation.ParseErrorAction)
+{
+    var text = CommandLineText.Usage(parsed);
+    if (text is not null)
+    {
+        Console.Error.WriteLine(text);
+        return ExitCodes.Usage;
+    }
+    await root.Parse([.. Platform.CommandPath(parsed.CommandResult), "--help"]).InvokeAsync();
+    return ExitCodes.Usage;
+}
 try
 {
     var code = await parsed.InvokeAsync(new InvocationConfiguration { ProcessTerminationTimeout = null, EnableDefaultExceptionHandler = false }, cts.Token);
-    // A mistyped command is not a failed test run: 2, as for every other usage error.
-    return parsed.Errors.Count > 0 ? ExitCodes.Usage : code;
+    return code;
 }
 catch (OperationCanceledException) when (cts.IsCancellationRequested)
 {
