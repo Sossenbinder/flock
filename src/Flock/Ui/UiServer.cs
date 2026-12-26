@@ -272,6 +272,7 @@ public static class UiServer
         app.MapGet("/fleet", () => Asset("index.html"));
         app.MapGet("/history", () => Asset("index.html"));
         app.MapGet("/assets/{name}", (string name) => Asset(name));
+        app.MapFallback(() => HttpResults.Text("There is no such page. The runs are at /, the machines at /fleet, earlier runs at /history.\n", statusCode: 404));
 
         return app;
     }

@@ -14,7 +14,7 @@ export async function loadFleet() {
   try {
     S.fleet = await getJson("/api/fleet");
   } catch (err) {
-    S.fleet = { problem: `flock ui is not answering (${err.message})`, machines: [], runs: [] };
+    S.fleet = { problem: err.message, machines: [], runs: [] };
   } finally {
     loading = false;
   }

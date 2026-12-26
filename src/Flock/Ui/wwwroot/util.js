@@ -45,7 +45,11 @@ export function fmtBytes(b) {
 export const pct = (x) => `${Math.round(100 * (x ?? 0))}%`;
 
 export async function getJson(url) {
-  const r = await fetch(url);
+  let r;
+  try { r = await fetch(url); } catch { r = null; }
+  // The page would otherwise go on counting seconds of a run it no longer hears about.
+  document.body.classList.toggle("offline", !r);
+  if (!r) throw new Error("flock ui is not answering");
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error || r.statusText);
   return body;

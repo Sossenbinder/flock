@@ -224,6 +224,9 @@ public sealed class UiServerTests : IAsyncLifetime
 
         // The page itself is served at /fleet.
         Assert.Contains("app.js", await http.GetStringAsync("/fleet", Ct));
+        using var noPage = await http.GetAsync("/nosuch", Ct);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, noPage.StatusCode);
+        Assert.Contains("no such page", await noPage.Content.ReadAsStringAsync(Ct));
         await app.StopAsync(CancellationToken.None);
     }
 

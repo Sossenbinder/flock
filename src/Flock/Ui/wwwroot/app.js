@@ -246,4 +246,4 @@ loadRuns();
 setInterval(loadRuns, 3000);
 setInterval(loadFleet, 3000);
 setInterval(loadHistory, 15000);
-setInterval(() => { if (S.route === "runs" && S.model && runState(S.model) === "running") scheduleRender(); }, 1000);
+setInterval(() => { if (S.route === "runs" && S.model && runState(S.model) === "running" && !document.body.classList.contains("offline")) scheduleRender(); }, 1000);

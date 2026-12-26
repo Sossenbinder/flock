@@ -54,7 +54,7 @@ export function renderHistory() {
       </div>
     </div>
     ${h.error ? `<div class="banner error">${esc(h.error)}</div>` : ""}
-    ${!runs.length ? `<div class="placeholder">No runs yet. Each run started on this machine is kept here.</div>` : `
+    ${h.error ? "" : !runs.length ? `<div class="placeholder">No runs yet. Each run started on this machine is kept here.</div>` : `
     <div class="summary-row">
       <div class="stat"><div class="label">Runs</div><div class="value">${runs.length}</div><div class="hint">${esc(runs.length ? `since ${fmtDay(runs[runs.length - 1].startedAt)}` : "")}</div></div>
       <div class="stat"><div class="label">Passed</div><div class="value ${passed === done.length ? "pass" : ""}">${done.length ? Math.round((100 * passed) / done.length) : 0}%</div><div class="hint">${passed} of ${done.length} finished</div></div>
