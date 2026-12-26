@@ -551,6 +551,9 @@ button.block:hover, button.block:focus-visible { filter: brightness(0.96); outli
 .block.build { background: var(--build-soft); border-left-color: var(--build); opacity: 0.9; }
 .block.build.failed { border-left-color: var(--fail); }
 .block > * { position: relative; }
+/* Too narrow for a word: the block's title says it. */
+.block { container-type: inline-size; }
+@container (max-width: 34px) { .block > .t, .block > .s { visibility: hidden; } }
 
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 10px 14px 0; font-size: 12px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
@@ -793,9 +796,8 @@ select, input[type="text"] {
     height: auto;
     transform: translateX(-105%);
     transition: transform 0.2s ease;
-    box-shadow: var(--shadow-lg);
   }
-  body.show-runs .rail { transform: none; }
+  body.show-runs .rail { transform: none; box-shadow: var(--shadow-lg); }
   .main, .narrow-page { padding: 14px 12px 32px; }
   .run-head { padding: 14px; }
   .run-title h1 { font-size: 18px; }

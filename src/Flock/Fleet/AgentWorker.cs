@@ -300,13 +300,14 @@ public sealed partial class AgentWorker(
                 }
                 if (fromPeers.Count > 0)
                     installed = new ToolInstaller.Result([.. usable, .. installed.Installed], installed.StillMissing,
-                        [.. fromPeers.Select(f => $"{f.Requirement} copied from {f.Peer} ({FleetRun.FormatBytes(f.Bytes)} in {f.Seconds:0.0} s)"), .. installed.Notes]);
+                        [.. fromPeers.Select(f => f.Bytes == 0 ? $"{f.Requirement} was still in this machine's store"
+                            : $"{f.Requirement} copied from {f.Peer} ({FleetRun.FormatBytes(f.Bytes)} in {f.Seconds:0.0} s)"), .. installed.Notes]);
                 if (installed.Installed.Count > 0 || installed.Notes.Count > 0)
                     sink.Append(new RunEvent
                     {
                         Type = EventTypes.ToolsInstalled, Host = Name,
-                        Sources = fromPeers.Count == 0 ? null
-                            : [.. fromPeers.Select(f => new TransferSource(f.Peer, f.Bytes, Math.Round(f.Seconds, 2), f.Requirement))],
+                        Sources = fromPeers.All(f => f.Bytes == 0) ? null
+                            : [.. fromPeers.Where(f => f.Bytes > 0).Select(f => new TransferSource(f.Peer, f.Bytes, Math.Round(f.Seconds, 2), f.Requirement))],
                         Reason = string.Join("; ", installed.Installed.Count > 0
                             ? [$"installed without root: {string.Join(", ", installed.Installed)}", .. installed.Notes] : installed.Notes),
                     });

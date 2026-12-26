@@ -92,6 +92,40 @@ public sealed class WorktreeTests : IDisposable
 
     private bool Has(string path) => File.Exists(Path.Combine(Wt, path));
 
+    private string InWt(string path) => Path.Combine(Wt, path);
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_change_taken_back_is_newer_than_the_build_that_had_it()
+    {
+        // MSBuild compiles again only when a source is newer than its output. The store has had "A" since the first run.
+        var (a, b) = (Entry("a.cs", "A"), Entry("a.cs", "B"));
+        File.SetLastWriteTimeUtc(_store.PathOf(a.Id), Old);
+        await Apply(a);
+        await Apply(b);
+        File.WriteAllText(InWt("a.dll"), "built from B");
+        File.SetLastWriteTimeUtc(InWt("a.dll"), DateTime.UtcNow.AddSeconds(-1));
+
+        await Apply(a);
+        Assert.Equal("A", Read("a.cs"));
+        Assert.True(File.GetLastWriteTimeUtc(InWt("a.cs")) > File.GetLastWriteTimeUtc(InWt("a.dll")));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_worktree_of_a_flock_that_kept_the_stores_timestamps_is_built_anew_once()
+    {
+        var a = Entry("a.cs", "A");
+        await Apply(a);
+        File.SetLastWriteTimeUtc(InWt("a.cs"), Old);
+        File.WriteAllText(Worktree.StatePath(Wt), $"flock-worktree 1\n{a.Mode} {a.Id} {a.Size} {Old.Ticks}\ta.cs\0");
+
+        var r = await Apply(a);
+        Assert.Equal((0, 1), (r.Written, r.Kept));
+        var touched = File.GetLastWriteTimeUtc(InWt("a.cs"));
+        Assert.True(touched > Old);
+        await Apply(a);
+        Assert.Equal(touched, File.GetLastWriteTimeUtc(InWt("a.cs")));
+    }
+
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task What_tests_left_behind_is_deleted_before_the_next_build_and_build_output_is_not()
     {

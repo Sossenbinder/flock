@@ -115,12 +115,15 @@ public sealed partial class AgentWorker
                 var ids = manifest.Entries.Where(e => folders.Contains(PackageShare.FolderOf(e.Path))).Select(e => e.Id)
                     .Distinct(StringComparer.Ordinal).Where(i => !store.Has(i)).ToList();
                 await ContentGrain.CopyAllAsync(self, peer, ids, TimeSpan.FromSeconds(20), ct);
+                var copied = manifest.SizeOf(ids.Where(store.Has));
                 await PackagesGate.WaitAsync(ct);
-                try { prep.NugetPeerBytes = await Task.Run(() => PackageShare.Install(store, packagesDir, manifest, missing), ct); }
+                try { await Task.Run(() => PackageShare.Install(store, packagesDir, manifest, missing), ct); }
                 finally { PackagesGate.Release(); }
-                (prep.NugetPeer, prep.NugetPeerSeconds) = (peer, sw.Elapsed.TotalSeconds);
+                // Nothing copied: they were deleted here, but this machine's store still had them.
+                if (copied > 0)
+                    (prep.NugetPeer, prep.NugetPeerBytes, prep.NugetPeerSeconds) = (peer, copied, sw.Elapsed.TotalSeconds);
                 logger.LogInformation("[{Name}] NuGet: {Folders} package folder(s) ({Bytes}) from {Peer} in {Seconds:0.0} s",
-                    Name, missing.Count, FleetRun.FormatBytes(prep.NugetPeerBytes), peer, sw.Elapsed.TotalSeconds);
+                    Name, missing.Count, FleetRun.FormatBytes(copied), peer, sw.Elapsed.TotalSeconds);
                 return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
@@ -132,7 +135,7 @@ public sealed partial class AgentWorker
 
     /// <summary>
     /// Copies required Playwright browsers this machine lacks from an online peer that has them (<see cref="ToolShare"/>).
-    /// Returns what it installed.
+    /// Returns what it installed, with the bytes that came from the peer (none when this machine's store still had them all).
     /// </summary>
     private async Task<List<(string Requirement, string Peer, long Bytes, double Seconds)>> FetchToolsAsync(string[] missing, CancellationToken ct)
     {
@@ -158,14 +161,17 @@ public sealed partial class AgentWorker
                     if (await grains.GetGrain<IContentGrain>(peer).ToolFolder(requirement) is not { } id || !await ContentGrain.CopyAllAsync(self, peer, [id], TimeSpan.FromSeconds(20), ct))
                         continue;
                     var manifest = Manifest.Parse(store.ReadAll(id));
-                    if (!await ContentGrain.CopyAllAsync(self, peer, [.. manifest.Ids.Where(i => !store.Has(i))], TimeSpan.FromSeconds(20), ct))
+                    var lacking = manifest.Ids.Where(i => !store.Has(i)).ToList();
+                    if (!await ContentGrain.CopyAllAsync(self, peer, lacking, TimeSpan.FromSeconds(20), ct))
                         continue;
                     await PackagesGate.WaitAsync(ct);
-                    long bytes;
-                    try { bytes = await Task.Run(() => ToolShare.Install(store, home, requirement, manifest), ct); }
+                    try
+                    {
+                        if (await Task.Run(() => ToolShare.Install(store, home, requirement, manifest), ct) == 0)
+                            continue;
+                    }
                     finally { PackagesGate.Release(); }
-                    if (bytes == 0)
-                        continue;
+                    var bytes = manifest.SizeOf(lacking);
                     _tools.Forget([requirement]);
                     logger.LogInformation("[{Name}] {Requirement}: copied from {Peer} ({Bytes}) in {Seconds:0.0} s", Name, requirement, peer,
                         FleetRun.FormatBytes(bytes), sw.Elapsed.TotalSeconds);

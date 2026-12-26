@@ -43,6 +43,13 @@ public sealed class Manifest
 
     public long TotalBytes => Entries.Sum(e => e.Size);
 
+    /// <summary>The bytes of these contents, each once however many files have it.</summary>
+    public long SizeOf(IEnumerable<string> ids)
+    {
+        var wanted = ids.ToHashSet(StringComparer.Ordinal);
+        return Entries.Where(e => wanted.Contains(e.Id)).DistinctBy(e => e.Id, StringComparer.Ordinal).Sum(e => e.Size);
+    }
+
     public byte[] Serialize()
     {
         var sb = new StringBuilder(Header);

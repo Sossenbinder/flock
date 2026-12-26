@@ -35,6 +35,16 @@ public sealed class ContentTests : IDisposable
         return repo;
     }
 
+    [Fact]
+    public void What_was_copied_counts_each_content_once_and_nothing_that_was_there()
+    {
+        var (a, b) = (ContentId.Of("a"u8), ContentId.Of("bb"u8));
+        var manifest = new Manifest([new("x/1", ManifestEntry.File, a, 1), new("x/2", ManifestEntry.File, a, 1), new("y", ManifestEntry.File, b, 2)]);
+        Assert.Equal(3, manifest.SizeOf([a, b]));
+        Assert.Equal(1, manifest.SizeOf([a, a]));
+        Assert.Equal(0, manifest.SizeOf([])); // packages deleted here come back from this machine's own store
+    }
+
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Content_ids_are_git_blob_ids_for_files_and_symlinks()
     {

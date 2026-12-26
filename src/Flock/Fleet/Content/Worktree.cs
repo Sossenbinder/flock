@@ -17,9 +17,17 @@ public sealed record MaterializeResult(int Written, int Kept, int Deleted, long 
 /// </summary>
 public static class Worktree
 {
-    private const string Header = "flock-worktree 1\n";
+    private const string Header = "flock-worktree 2\n";
+
+    /// <summary>
+    /// Written by a flock that gave files the timestamps they had in the store: a build may have taken an old version for the
+    /// new one. Its files count as changed once, so everything is built anew.
+    /// </summary>
+    private const string OldHeader = "flock-worktree 1\n";
 
     private sealed record Recorded(string Mode, string? Id, long Size, long MtimeTicks);
+
+    private const long Doubtful = -1;
 
     public static string StatePath(string worktree) => worktree.TrimEnd('/') + ".state";
 
@@ -169,9 +177,12 @@ public static class Worktree
                 continue;
             }
 
-            if (kind == Kind.File && Unchanged(full, e, old.GetValueOrDefault(e.Path)))
+            var was = old.GetValueOrDefault(e.Path);
+            if (kind == Kind.File && Unchanged(full, e, was))
             {
                 SetMode(full, e.Mode);
+                if (was is { MtimeTicks: Doubtful })
+                    File.SetLastWriteTimeUtc(full, DateTime.UtcNow);
                 kept++;
             }
             else
@@ -179,6 +190,9 @@ public static class Worktree
                 Delete(full, kind);
                 var tmp = Path.Combine(Path.GetDirectoryName(full)!, $".{Path.GetFileName(full)}.flock-tmp");
                 File.Copy(store.PathOf(e.Id), tmp, overwrite: true);
+                // Copied, too, is when the store got it. A change taken back would be older than the build that had the change,
+                // and MSBuild would keep that build.
+                File.SetLastWriteTimeUtc(tmp, DateTime.UtcNow);
                 SetMode(tmp, e.Mode);
                 File.Move(tmp, full, overwrite: true);
                 written++;
@@ -312,7 +326,8 @@ public static class Worktree
 
     private static Dictionary<string, Recorded> Parse(string text)
     {
-        if (!text.StartsWith(Header, StringComparison.Ordinal))
+        var doubtful = text.StartsWith(OldHeader, StringComparison.Ordinal);
+        if (!doubtful && !text.StartsWith(Header, StringComparison.Ordinal))
             throw new ManifestException("not a worktree state");
         var result = new Dictionary<string, Recorded>(StringComparer.Ordinal);
         foreach (var record in text[Header.Length..].Split('\0', StringSplitOptions.RemoveEmptyEntries))
@@ -321,7 +336,7 @@ public static class Worktree
             var f = tab < 0 ? [] : record[..tab].Split(' ');
             if (f.Length != 4 || !long.TryParse(f[2], out var size) || !long.TryParse(f[3], out var mtime))
                 throw new ManifestException("bad worktree state");
-            result[record[(tab + 1)..]] = new Recorded(f[0], f[1] == "-" ? null : f[1], size, mtime);
+            result[record[(tab + 1)..]] = new Recorded(f[0], f[1] == "-" ? null : f[1], size, doubtful ? Doubtful : mtime);
         }
         return result;
     }

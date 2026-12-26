@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # A made-up shop with four test projects, for screenshots and for trying flock out: 60 tests that wait instead of
-# working, three minutes in all. One is flaky; with FAIL=1 one fails for good.
+# working, one after the other as tests that share a database do: three minutes in all. One is flaky; with FAIL=1 one fails for good.
 #   sandbox/ui/shop.sh <directory>       then: cd <directory> && flock test
 set -euo pipefail
 dir="${1:?where to?}"
 mkdir -p "$dir" && cd "$dir"
 printf 'bin/\nobj/\n' > .gitignore
-cat > .flock.json <<'X' # more pieces than this suite needs, so that there is something to see
-{ "repoName": "Shop", "projects": { "Shop.Orders.Tests": { "shards": 3 }, "Shop.Billing.Tests": { "shards": 2 }, "Shop.Catalog.Tests": { "shards": 3 } } }
-X
+echo '{ "repoName": "Shop" }' > .flock.json
 cat > Directory.Build.props <<'X'
 <Project>
   <PropertyGroup>
@@ -27,6 +25,7 @@ class() { # project class milliseconds test...
   local project="$1" class="$2" ms="$3" t; shift 3
   mkdir -p "tests/$project"
   echo '<Project Sdk="Microsoft.NET.Sdk" />' > "tests/$project/$project.csproj"
+  echo '[assembly: CollectionBehavior(DisableTestParallelization = true)]' > "tests/$project/Assembly.cs"
   {
     echo "namespace $project;"
     echo "public class $class"
