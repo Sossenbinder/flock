@@ -118,6 +118,8 @@ public static class TestCommand
             scheduling = o.Scheduling(RepoSettingsFile.Load(repoRoot));
             snapshot = await Snapshot.CreateAsync(repoRoot, ct);
             Log($"snapshot {snapshot.Commit[..12]} (run {runId})");
+            if (await Retry.StopsEarlyAsync(repoRoot, snapshot.Commit, ct))
+                scheduling = scheduling with { RetryFailedTestsOnly = false };
             if (snapshot.LeftOut.Count > 0)
                 Log($"  git repositories inside this one that are no submodules, and that no solution or project here names, stay out: {string.Join(", ", snapshot.LeftOut.Take(3))}" +
                     (snapshot.LeftOut.Count > 3 ? $" and {snapshot.LeftOut.Count - 3} more" : ""));
@@ -357,7 +359,7 @@ public static class TestCommand
                 (o.Json ? log : stdout).WriteLine(hint);
 
             // Every shard as planned would be the same as flock test again (nothing built, say).
-            if (!summary.Success && !schedule.Cancelled && Results.RerunPlan(plan, schedule) is { } rerun && !rerun.Shards.SequenceEqual(plan.Shards))
+            if (!summary.Success && !schedule.Cancelled && Results.RerunPlan(plan, schedule, scheduling.RetryFailedTestsOnly) is { } rerun && !rerun.Shards.SequenceEqual(plan.Shards))
             {
                 var rerunPath = Path.Combine(localRunDir, "rerun.json");
                 await File.WriteAllTextAsync(rerunPath, PlanParser.Serialize(rerun), CancellationToken.None);

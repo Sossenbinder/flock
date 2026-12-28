@@ -42,7 +42,9 @@ public sealed class HostExecutorTests : IDisposable
             prepareWorktree: (wt, _) =>
             {
                 Directory.CreateDirectory(_dir.Combine("home", "repo", $"wt-{wt}", "src"));
-                File.WriteAllText(_dir.Combine("home", "repo", $"wt-{wt}", "src", "global.json"), "{}");
+                // Also when it is a link to one elsewhere.
+                File.WriteAllText(_dir.Combine("home", "repo", $"wt-{wt}", "shared.json"), "{}");
+                File.CreateSymbolicLink(_dir.Combine("home", "repo", $"wt-{wt}", "src", "global.json"), "../shared.json");
                 return Task.FromResult(new ScriptResult(0, "", ""));
             });
         Assert.True(await executor.PrepareAsync(Ct));
@@ -157,7 +159,8 @@ public sealed class HostExecutorTests : IDisposable
     [Theory(Timeout = TestTimeout.Ms)]
     [InlineData("<IsTestingPlatformApplication>true</IsTestingPlatformApplication><TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>", false)]
     [InlineData("<IsTestProject>true</IsTestProject>", false)]
-    [InlineData("<IsTestingPlatformApplication>true</IsTestingPlatformApplication>", true)]
+    [InlineData("<IsTestingPlatformApplication>true</IsTestingPlatformApplication>", false)]
+    [InlineData("<IsTestProject>false</IsTestProject>", true)]
     public async Task No_results_are_only_right_when_the_project_says_it_has_no_tests(string says, bool right)
     {
         // Nothing dotnet test prints is evidence: this target replaces the one that would run the tests.

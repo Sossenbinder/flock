@@ -98,7 +98,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
     /// <summary>How long a free slot leaves work to machines with less to do: they ask every second, unless they are busy otherwise.</summary>
     public static readonly TimeSpan LeaveToOthers = TimeSpan.FromSeconds(8);
 
-    private readonly Func<DateTimeOffset> _now = clock ?? (() => DateTimeOffset.UtcNow);
+    private readonly Func<DateTimeOffset> _now = clock ?? (() => SteadyTime.Passed);
 
     public RunState State => state;
 

@@ -307,7 +307,12 @@ public sealed class Remote
             # A push from a shallow clone (git clone --depth 1) is refused without this.
             [ "$(git -C "$BASE/mirror.git" config receive.shallowUpdate)" = true ] || git -C "$BASE/mirror.git" config receive.shallowUpdate true
             # A snapshot has every file as it is on disk (Snapshot.AddRawAsync): nothing converts it on its way out either.
-            mkdir -p "$BASE/mirror.git/info" && echo '* -text -filter -ident !working-tree-encoding' > "$BASE/mirror.git/info/attributes"
+            # A checkout from before that keeps what was converted, for git goes by a file's time: without its index it is written anew.
+            RAW='* -text -filter -ident !working-tree-encoding'
+            if [ "$(cat "$BASE/mirror.git/info/attributes" 2>/dev/null)" != "$RAW" ]; then
+              rm -f "$BASE/mirror.git/worktrees/"*/index
+              mkdir -p "$BASE/mirror.git/info" && echo "$RAW" > "$BASE/mirror.git/info/attributes.$$" && mv -f "$BASE/mirror.git/info/attributes.$$" "$BASE/mirror.git/info/attributes"
+            fi
             """);
         return await RunScriptAsync(script, ct);
     }
@@ -323,7 +328,8 @@ public sealed class Remote
     {
         var cmd = Cli.Wrap("git")
             .WithWorkingDirectory(repoRoot)
-            .WithArguments(["push", "--quiet", "--no-verify", MirrorUrl(repo), $"{sha}:refs/flock/{runId}"])
+            // Not the submodules' commits to where those come from (submodule.recurse, push.recurseSubmodules).
+            .WithArguments(["push", "--quiet", "--no-verify", "--no-signed", "--recurse-submodules=no", MirrorUrl(repo), $"{sha}:refs/flock/{runId}"])
             .WithValidation(CommandResultValidation.None);
         if (!Host.IsLocal)
             cmd = cmd.WithEnvironmentVariables(e => e.Set("GIT_SSH_COMMAND",

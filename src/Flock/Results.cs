@@ -336,7 +336,7 @@ public static class Results
     /// A plan that runs again only what did not pass: the failed tests of each failed shard (by fully qualified name), and
     /// whole shards that crashed, timed out or never ran. Null when everything passed.
     /// </summary>
-    public static TestPlan? RerunPlan(TestPlan plan, ScheduleResult schedule)
+    public static TestPlan? RerunPlan(TestPlan plan, ScheduleResult schedule, bool failedTestsOnly = true)
     {
         var shards = new List<Shard>();
         var finals = schedule.FinalAttempts(plan.Shards).ToDictionary(a => a.Shard.Id, StringComparer.Ordinal);
@@ -356,7 +356,7 @@ public static class Results
             }
             // As for a partial retry: only when the last attempt failed cleanly (not aborted, a readable TRX naming its
             // failures); after a crash the tests that never ran would be left out.
-            var failed = Retry.FailedTests(final);
+            var failed = failedTestsOnly ? Retry.FailedTests(final) : null;
             shards.Add(failed is { Count: > 0 }
                 ? shard with { Id = shard.Id + "-failed", Filter = Retry.Filter(failed), EstimatedSeconds = null }
                 : shard);

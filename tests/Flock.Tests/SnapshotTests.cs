@@ -317,12 +317,16 @@ public sealed class SnapshotTests
     [Theory(Timeout = TestTimeout.Ms)]
     [InlineData("ext/B", """<Solution><Project Path="ext/B/B.csproj" /></Solution>""", true)]
     [InlineData("ext/B", """Project("{9A19103F}") = "B", ".\ext\B\B.csproj", "{1}" """, true)]
+    [InlineData("ext/B", """<Import Project="$(MSBuildThisFileDirectory)../ext/B/B/x.props" />""", true, "src/App.props")]
+    [InlineData("src/ext/B", """<Solution><Project Path="ext/B/B.csproj" /></Solution>""", true, "src/App.slnx")]
+    [InlineData("ext/B", """<Solution><Project Path="../ext/B/B.csproj" /></Solution>""", true, "src/App.slnx")]
     [InlineData("a.b", """<Solution><Project Path="aXb/B.csproj" /></Solution>""", false)]
     [InlineData("tree", """<Solution><Project Path="src/tree/B.csproj" /></Solution>""", false)]
-    public async Task A_repository_inside_goes_along_when_the_solution_names_it(string path, string solution, bool along)
+    public async Task A_repository_inside_goes_along_when_the_solution_names_it(string path, string solution, bool along, string file = "App.slnx")
     {
         using var repo = await NewRepoAsync();
-        await File.WriteAllTextAsync(repo.Combine("App.slnx"), solution, Ct);
+        Directory.CreateDirectory(Path.GetDirectoryName(repo.Combine(file))!);
+        await File.WriteAllTextAsync(repo.Combine(file), solution, Ct);
         foreach (var (dir, commit) in new[] { (path, true), (path + "2", false) })
         {
             Directory.CreateDirectory(repo.Combine(dir));
@@ -339,6 +343,115 @@ public sealed class SnapshotTests
         var files = (await Git(repo.Path, "ls-tree", "-r", "--name-only", snapshot.Commit)).Split('\n');
         Assert.Equal(along, files.Contains($"{path}/B.csproj"));
         Assert.Equal(along ? [path + "2"] : [path, path + "2"], snapshot.LeftOut.Order(StringComparer.Ordinal));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_run_pushes_no_submodule_to_where_it_comes_from_and_names_what_lies_inside_one()
+    {
+        using var origin = new TempDir();
+        using var home = new TempDir();
+        using var repo = await NewRepoAsync();
+        await Git(origin.Path, "init", "-q", "--bare", "-b", "main");
+        await Git(repo.Path, "-c", "protocol.file.allow=always", "clone", "-q", origin.Path, "sub");
+        var sub = repo.Combine("sub");
+        foreach (var (name, value) in new[] { ("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false") })
+            await Git(sub, "config", name, value);
+        await File.WriteAllTextAsync(Path.Combine(sub, "a.txt"), "1", Ct);
+        await Git(sub, "add", "-A");
+        await Git(sub, "commit", "-q", "-m", "first");
+        await Git(sub, "push", "-q", "origin", "HEAD:main");
+        await Git(repo.Path, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", origin.Path, "sub");
+        await Git(repo.Path, "commit", "-q", "-m", "with it");
+        await File.WriteAllTextAsync(Path.Combine(sub, "a.txt"), "2", Ct);
+        await Git(sub, "commit", "-q", "-a", "-m", "not pushed");
+        await Git(repo.Path, "commit", "-q", "-a", "-m", "bump");
+        await Git(repo.Path, "config", "submodule.recurse", "true");
+        await Git(repo.Path, "config", "push.recurseSubmodules", "on-demand");
+        await Git(repo.Path, "init", "-q", "sub/deep");
+        var before = await Git(origin.Path, "rev-parse", "main");
+
+        var remote = new Remote(new HostConfig("local", null, 1, null), home.Path);
+        Assert.True((await remote.EnsureMirrorAsync("Repo", Ct)).Ok);
+        var snapshot = await Snapshot.CreateAsync(repo.Path, Ct);
+        var pushed = await remote.PushAsync(repo.Path, "Repo", snapshot.Commit, "run", Ct);
+
+        Assert.True(pushed.Ok, pushed.ErrorText);
+        Assert.Equal(before, await Git(origin.Path, "rev-parse", "main"));
+        Assert.Equal("2", await Git(repo.Path, "show", $"{snapshot.Commit}:sub/a.txt"));
+        Assert.Equal(["sub/deep"], snapshot.LeftOut);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_file_goes_along_as_it_is_when_only_what_git_makes_of_it_has_changed()
+    {
+        using var repo = await NewRepoAsync();
+        await Git(repo.Path, "config", "filter.f.clean", "sed 's/.*/p/'");
+        await Git(repo.Path, "config", "core.autocrlf", "true");
+        async Task WriteAsync(string name, string text)
+        {
+            await File.WriteAllTextAsync(repo.Combine(name), text, Ct);
+            File.SetLastWriteTimeUtc(repo.Combine(name), DateTime.UtcNow.AddMinutes(-1));
+        }
+        await WriteAsync(".gitattributes", "*.was filter=f\n");
+        await WriteAsync("a.was", "content\n");
+        await WriteAsync("b.txt", "x\r\ny\r\n");
+        await WriteAsync("c.will", "content\n");
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        await Snapshot.CreateAsync(repo.Path, Ct);
+
+        await Git(repo.Path, "config", "core.autocrlf", "false");
+        await Git(repo.Path, "config", "core.safecrlf", "true");
+        await WriteAsync(".gitattributes", "*.will text=auto filter=f\n");
+        await WriteAsync("mixed.txt", "x\r\ny\n");
+        await WriteAsync("q", "without\r\n");
+        await WriteAsync("\"q\"", "with\r\n");
+
+        foreach (var name in new[] { "a.was", "b.txt", "c.will", "mixed.txt", "q", "\"q\"" })
+        {
+            var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+            var blob = (await Git(repo.Path, "ls-tree", "-z", commit, "--", name)).Split(' ', '\t')[2];
+            Assert.Equal((name, new FileInfo(repo.Combine(name)).Length.ToString()), (name, await Git(repo.Path, "cat-file", "-s", blob)));
+            Assert.Equal(blob, await Git(repo.Path, "hash-object", "--no-filters", "--", repo.Combine(name)));
+        }
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_deleted_file_git_was_told_to_look_past_is_gone()
+    {
+        using var repo = await NewRepoAsync();
+        await File.WriteAllTextAsync(repo.Combine("a.cs"), "a", Ct);
+        await File.WriteAllTextAsync(repo.Combine("b.cs"), "b", Ct);
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        await Git(repo.Path, "update-index", "--skip-worktree", "a.cs");
+        File.Delete(repo.Combine("a.cs"));
+        Assert.Equal("b.cs", await Git(repo.Path, "ls-tree", "--name-only", (await Snapshot.CreateAsync(repo.Path, Ct)).Commit));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_checkout_from_before_files_went_as_they_are_is_written_anew()
+    {
+        using var repo = await NewRepoAsync();
+        using var home = new TempDir();
+        await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "*.txt text eol=crlf\n", Ct);
+        await File.WriteAllTextAsync(repo.Combine("x.txt"), "a\nb\n", Ct);
+        var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+        var remote = new Remote(new HostConfig("local", null, 1, null), home.Path);
+        async Task<string> CheckoutAsync()
+        {
+            Assert.True((await remote.PushAsync(repo.Path, "Repo", commit, "run", Ct)).Ok);
+            Assert.True((await remote.CheckoutAsync("Repo", 0, commit, Ct)).Ok);
+            return await File.ReadAllTextAsync(home.Combine("Repo", "wt-0", "x.txt"), Ct);
+        }
+        Assert.True((await remote.EnsureMirrorAsync("Repo", Ct)).Ok);
+        var attributes = home.Combine("Repo", "mirror.git", "info", "attributes");
+        File.Delete(attributes);
+        Assert.Equal("a\r\nb\r\n", await CheckoutAsync());
+        await Task.Delay(TimeSpan.FromSeconds(1.1), Ct); // git compares the content of a file as new as its index
+        await CheckoutAsync();
+        Assert.True((await remote.EnsureMirrorAsync("Repo", Ct)).Ok);
+        Assert.Equal("a\nb\n", await CheckoutAsync());
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

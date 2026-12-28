@@ -11,7 +11,7 @@ namespace Flock;
 /// </summary>
 public static partial class ExplicitTests
 {
-    private const string Marker = @"(^|[^A-Za-z0-9_])Explicit(Attribute)?[ \t]*($|[](,>])";
+    private const string Marker = @"(^|[^A-Za-z0-9_])Explicit(Attribute)?[ \t]*($|[](,>;={])";
     private const string Declaration = @"(^|[^A-Za-z0-9_])(class|Class|record|struct|type|module|Module)[ \t]+[A-Za-z_]";
 
     [GeneratedRegex(@"(?:^|\W)(?:class|record|struct|type|module)\s+(?:(?:struct|class|public|private|internal|rec)\s+)*(\w+)(.*)$", RegexOptions.IgnoreCase)]
@@ -29,9 +29,16 @@ public static partial class ExplicitTests
         var marked = await GrepAsync(repoRoot, commit, Marker, ct);
         if (marked.Count == 0)
             return new HashSet<string>();
+        var declared = await GrepAsync(repoRoot, commit, Declaration, ct);
+        // An attribute of one's own may say it, too: derived from ExplicitAttribute, or one that sets RunState.Explicit.
+        var files = marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal);
+        var own = declared.Where(d => files.Contains(d.File)).Select(d => Declared().Match(d.Line).Groups[1].Value)
+            .Where(n => n.EndsWith("Attribute", StringComparison.Ordinal) && n.Length > "Attribute".Length).Select(n => n[..^"Attribute".Length]).Distinct(StringComparer.Ordinal).ToList();
+        if (own.Count > 0)
+            marked.AddRange(await GrepAsync(repoRoot, commit, $@"(^|[^A-Za-z0-9_])({string.Join('|', own)})(Attribute)?[ \t]*($|[](,>])", ct));
         if (marked.Any(m => m.Line.Contains("assembly", StringComparison.OrdinalIgnoreCase)))
             return asked.ToHashSet(StringComparer.Ordinal);
-        return MaybeOnly(asked, marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal), await GrepAsync(repoRoot, commit, Declaration, ct));
+        return MaybeOnly(asked, marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal), declared);
     }
 
     public static IReadOnlySet<string> MaybeOnly(IEnumerable<string> classes, IReadOnlySet<string> markedFiles, IEnumerable<(string File, string Line)> declarations)
@@ -66,7 +73,7 @@ public static partial class ExplicitTests
     private static async Task<List<(string File, string Line)>> GrepAsync(string repoRoot, string commit, string pattern, CancellationToken ct)
     {
         var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot)
-            .WithArguments(["grep", "-I", "-E", "-z", "--full-name", "-e", pattern, commit, "--", ":(top)*.cs", ":(top)*.fs", ":(top)*.vb"])
+            .WithArguments(["grep", "-a", "-E", "-z", "--full-name", "-e", pattern, commit, "--", ":(top)*.cs", ":(top)*.fs", ":(top)*.vb"])
             .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
         if (r.ExitCode > 1) // 1: nothing found
             throw new GitException($"git grep failed ({r.ExitCode}): {r.StandardError.Trim()}");

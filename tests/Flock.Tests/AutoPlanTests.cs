@@ -104,7 +104,12 @@ public sealed class AutoPlanTests
             return [.. (await ExplicitTests.MaybeOnlyAsync(repo.Path, commit, ["N.Plain", "N.Slow", "N.Slow+Inner`1", "N.Child(1,\"a.b\")", "N.Gone", "N.F"], TestContext.Current.CancellationToken)).Order(StringComparer.Ordinal)];
         }
         await Git.RunAsync(repo.Path, ["init", "-q"], TestContext.Current.CancellationToken);
-        Assert.Empty(await DoubtfulAsync(("a.cs", "public class Plain { /* explicit, Explicit = true */ }")));
+        Assert.Empty(await DoubtfulAsync(("a.cs", "public class Plain { /* explicit, inExplicit = true */ }")));
+        Assert.Contains("N.Plain", await DoubtfulAsync(("a.cs", "[TestFixture(Explicit = true)] public class Plain { }")));
+        await DoubtfulAsync(("a.cs", "public class Plain { }"), ("own.cs", "class DangerAttribute : ExplicitAttribute { }"));
+        Assert.Contains("N.F", await DoubtfulAsync(("f.cs", "[Danger] class F { }")));
+        File.Delete(repo.Combine("own.cs"));
+        File.Delete(repo.Combine("f.cs"));
         Assert.Equal(["N.Child(1,\"a.b\")", "N.Gone", "N.Slow", "N.Slow+Inner`1"], await DoubtfulAsync(("b.cs", "[Test, Explicit]\nclass Slow\n{ class Inner<T> { } }"),
             ("c c.cs", "sealed class Child : Slow { }"), ("d.fs", "type F() =\n  member _.X = 1")));
         Assert.Equal(6, (await DoubtfulAsync(("e.cs", "[assembly: Explicit(\"all\")]"))).Length);
@@ -703,38 +708,58 @@ public sealed class AutoPlanTests
         Assert.Equal(["A.csproj", "B/B.csproj"], (await FindAsync("true")).Keys.Order(StringComparer.Ordinal));
     }
 
-    [Fact]
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_project_that_only_a_restore_makes_a_test_project_is_restored_and_found()
     {
         using var repo = new TempDir();
         using var feed = new TempDir();
         await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
         // A package that says of the projects that use it that they have tests, as a company's own might.
-        await using (var package = await System.IO.Compression.ZipFile.OpenAsync(feed.Combine("own.testing.1.0.0.nupkg"), System.IO.Compression.ZipArchiveMode.Create, Ct))
+        const string itHasTests = "<Project><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>";
+        foreach (var (id, version, props) in new[] { ("Own.Testing", "1.0.0", itHasTests), ("Later.Testing", "1.0.0", "<Project />"), ("Later.Testing", "2.0.0", itHasTests) })
+        {
+            await using var package = await System.IO.Compression.ZipFile.OpenAsync(feed.Combine($"{id}.{version}.nupkg".ToLowerInvariant()), System.IO.Compression.ZipArchiveMode.Create, Ct);
             foreach (var (name, text) in new[]
                      {
-                         ("Own.Testing.nuspec", """<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd"><metadata><id>Own.Testing</id><version>1.0.0</version><authors>t</authors><description>t</description></metadata></package>"""),
-                         ("build/Own.Testing.props", "<Project><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>"),
+                         ($"{id}.nuspec", $"""<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd"><metadata><id>{id}</id><version>{version}</version><authors>t</authors><description>t</description></metadata></package>"""),
+                         ($"build/{id}.props", props), ($"buildTransitive/{id}.props", props),
                      })
             {
                 await using var entry = await package.CreateEntry(name).OpenAsync(Ct);
                 await entry.WriteAsync(System.Text.Encoding.UTF8.GetBytes(text), Ct);
             }
+        }
         await File.WriteAllTextAsync(repo.Combine(".gitignore"), "obj/\npackages/\n", Ct);
         await File.WriteAllTextAsync(repo.Combine("Directory.Build.props"), $"""
             <Project><PropertyGroup><TargetFramework>net10.0</TargetFramework><RestoreSources>{feed.Path}</RestoreSources>
             <RestorePackagesPath>{repo.Combine("packages")}</RestorePackagesPath></PropertyGroup></Project>
             """, Ct);
-        foreach (var (name, package) in new[] { ("Own", "Own.Testing"), ("Broken", "Not.There") })
+        async Task ProjectAsync(string name, string reference)
         {
             Directory.CreateDirectory(repo.Combine(name));
-            await File.WriteAllTextAsync(repo.Combine(name, $"{name}.csproj"),
-                $"""<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="{package}" Version="1.0.0" /></ItemGroup></Project>""", Ct);
+            await File.WriteAllTextAsync(repo.Combine(name, $"{name}.csproj"), $"""<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>{reference}</ItemGroup></Project>""", Ct);
         }
+        await ProjectAsync("Own", """<PackageReference Include="Own.Testing" Version="1.0.0" />""");
+        await ProjectAsync("Broken", """<PackageReference Include="Not.There" Version="1.0.0" />""");
+        await ProjectAsync("Later", """<PackageReference Include="Later.Testing" Version="1.0.0" />""");
+        await ProjectAsync("ViaOwn", """<ProjectReference Include="../Own/Own.csproj" />""");
+        await ProjectAsync("ViaLater", """<ProjectReference Include="../Later/Later.csproj" />""");
+        await File.WriteAllTextAsync(repo.Combine("App.slnx"), """<Solution><Project Path="Own/Own.csproj" /></Solution>""", Ct);
         var log = new List<string>();
-        var found = await TestProjectFinder.FindAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit, repo.Combine(".flock"), log.Add, Ct);
-        Assert.True(found.Keys.SequenceEqual(["Own/Own.csproj"]), string.Join('\n', log.Concat(found.Keys)));
+        async Task FindsAsync(params string[] names)
+        {
+            log.Clear();
+            var found = await TestProjectFinder.FindAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit, repo.Combine(".flock"), log.Add, Ct);
+            Assert.True(found.Keys.Order(StringComparer.Ordinal).SequenceEqual(names.Select(n => $"{n}/{n}.csproj")), string.Join('\n', log.Concat(found.Keys)));
+        }
+        await FindsAsync("Own", "ViaOwn");
         Assert.Contains(log, l => l.StartsWith("could not restore 1 project here (Broken/Broken.csproj)", StringComparison.Ordinal));
+        // Restored, but not since the package changed.
+        await ProjectAsync("Later", """<PackageReference Include="Later.Testing" Version="2.0.0" />""");
+        await FindsAsync("Later", "Own", "ViaLater", "ViaOwn");
+        // `dotnet test` fails for a project of the solution that it cannot restore.
+        await File.WriteAllTextAsync(repo.Combine("App.slnx"), """<Solution><Project Path="Broken/Broken.csproj" /></Solution>""", Ct);
+        await FindsAsync("Broken", "Later", "Own", "ViaLater", "ViaOwn");
     }
 
     [Theory]

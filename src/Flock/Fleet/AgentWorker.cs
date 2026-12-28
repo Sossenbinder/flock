@@ -35,7 +35,7 @@ public sealed partial class AgentWorker(
     {
         lock (_ended)
         {
-            while (_ended.Count > 0 && DateTimeOffset.UtcNow - _ended.Peek() > TimeSpan.FromSeconds(4))
+            while (_ended.Count > 0 && SteadyTime.Passed - _ended.Peek() > TimeSpan.FromSeconds(4))
                 _ended.Dequeue();
             return _ended.Count;
         }
@@ -85,7 +85,7 @@ public sealed partial class AgentWorker(
                 // A draining machine finishes what it runs and joins nothing new.
                 foreach (var run in _drain ? [] : await fleet.GetActiveRuns())
                 {
-                    if (_runs.ContainsKey(run.RunId) || (_skipUntil.TryGetValue(run.RunId, out var until) && until > DateTimeOffset.UtcNow))
+                    if (_runs.ContainsKey(run.RunId) || (_skipUntil.TryGetValue(run.RunId, out var until) && until > SteadyTime.Passed))
                         continue;
                     _runs[run.RunId] = Task.Run(() => RunAsync(run, ct), CancellationToken.None);
                 }
@@ -109,7 +109,7 @@ public sealed partial class AgentWorker(
                     continue;
                 if (task.Exception is { } failure)
                     logger.LogError(failure.GetBaseException(), "run {RunId}: the agent's work on it failed", id);
-                if (SkipAfterRun(_orphaned.TryRemove(id, out _), DateTimeOffset.UtcNow) is { } until)
+                if (SkipAfterRun(_orphaned.TryRemove(id, out _), SteadyTime.Passed) is { } until)
                     _skipUntil[id] = until;
                 else
                     _skipUntil.TryAdd(id, DateTimeOffset.MaxValue);
@@ -178,7 +178,7 @@ public sealed partial class AgentWorker(
     public static DateTimeOffset? SkipAfterRun(bool orphaned, DateTimeOffset now) => orphaned ? now + TimeSpan.FromSeconds(10) : null;
 
     private void Skip(string runId, TimeSpan? @for) =>
-        _skipUntil[runId] = @for is { } t ? DateTimeOffset.UtcNow + t : DateTimeOffset.MaxValue;
+        _skipUntil[runId] = @for is { } t ? SteadyTime.Passed + t : DateTimeOffset.MaxValue;
 
     private async Task RunAsync(ActiveRun active, CancellationToken ct)
     {
@@ -410,7 +410,7 @@ public sealed partial class AgentWorker(
         if (spec.ManifestId is not { } manifestId || !ContentId.IsValid(manifestId))
             return new ScriptResult(1, "", "the run names no manifest (its client is older than fleet protocol 5)");
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var started = DateTimeOffset.UtcNow;
+        var started = SteadyTime.Passed;
         Manifest? manifest = null;
         List<string> waiting = [manifestId];
         var total = 0;
@@ -428,7 +428,7 @@ public sealed partial class AgentWorker(
             if (manifest is not null && waiting.Count == 0)
                 break;
             var lastSign = store.LastWrite > started ? store.LastWrite : started;
-            if (DateTimeOffset.UtcNow - lastSign > ContentWait)
+            if (SteadyTime.Passed - lastSign > ContentWait)
                 return new ScriptResult(1, "", $"nothing arrived from the client for {ContentWait.TotalMinutes:0} minutes " +
                     (manifest is null ? "(not even the run's manifest)" : $"({waiting.Count} of {total} files still missing)"));
             await Task.Delay(TimeSpan.FromMilliseconds(500), ct);

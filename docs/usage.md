@@ -13,9 +13,11 @@ they stay out.
 
 - **Test projects**: every `.csproj`, `.fsproj` and `.vbproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
   `Microsoft.NET.Test.Sdk`, or an application of Microsoft.Testing.Platform (which `dotnet test` runs only where `global.json`
-  selects that platform; elsewhere it fails, or with some versions ends with 0 and runs nothing. In flock both are red). In a fresh
-  clone, flock restores the projects whose packages it does not know, for any package can make a test project; when that fails it
-  says so. The answer is cached in `.flock/` until a project file, or a file one imports, changes.
+  selects that platform; elsewhere it fails, or with some versions ends with 0 and runs nothing. In flock both are red). Any package
+  can make a test project, also one of a project it references, so flock restores the others here first, as `dotnet test` would. One
+  that cannot be restored or read counts as a test project when a solution names it, or when there is no solution, and the run is
+  red: `dotnet test` fails there, too. `exclude` leaves it out. The answer is cached in `.flock/` until a project file, or a file one
+  may import, changes.
 - **Where `dotnet` runs**: at the repository's root. When the root has no `global.json`, solution or project, in the folder of the
   `global.json` above the project (`src`, usually), as you would.
 - **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
@@ -34,7 +36,9 @@ they stay out.
   every test, which can take longer than the tests. So flock remembers how long a project took in one, two or four shards, and
   stays with the quickest.
 - **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that
-  passes then counts as passed and is listed as flaky; one that is skipped then stays failed.
+  passes then counts as passed and is listed as flaky; one that is skipped then stays failed. Where a
+  framework is told to stop at the first failure (`stopOnFail`, `StopOnError`, `--fail-fast`, `--maximum-failed-tests`), the whole
+  shard runs again, for nobody knows what it left out.
 - **Time limit**: an attempt counts as hanging after 15 minutes, or four times what the shard took before if that is longer. One
   that was never timed gets an hour. `shardTimeoutMinutes` sets the 15 (and with it the hour). `dotnet test` has no limit.
 
@@ -69,8 +73,9 @@ because of the test platform:
 - **Skipped** counts every test the results file lists as not executed. With NUnit those are also inconclusive tests (`Assume`) and
   `[Explicit]` ones, which `dotnet test` leaves out of its last line. NUnit does not list `[Explicit]` tests at all when there is a
   filter, so a project that is split shows fewer skipped ones. They run in neither case.
-- **`TestingPlatformDotnetTestSupport`** (Microsoft.Testing.Platform with an SDK before 10) writes no results flock could read: such a
-  project makes the run red, with the reason.
+- **Microsoft.Testing.Platform where `global.json` does not select it**: with `TestingPlatformDotnetTestSupport` (an SDK before 10)
+  there are no results flock could read, and without it `dotnet test` may run none of the tests and end with 0. Such a project makes
+  the run red, with the reason.
 
 A shard that ended without results, or with results that cannot be read, never counts as passed, whatever its exit code.
 

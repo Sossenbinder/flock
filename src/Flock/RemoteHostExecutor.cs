@@ -373,8 +373,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         var listed = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", WorkDir).Line("""
             cd "$FLOCK_HOME/$WORKDIR" || exit 0
-            find . -maxdepth 1 -type f | cut -c3-
-            find . -mindepth 2 -name node_modules -prune -o -type f -name global.json -print | cut -c3-
+            find . -maxdepth 1 \( -type f -o -type l \) | cut -c3-
+            find . -mindepth 2 -name node_modules -prune -o \( -type f -o -type l \) -name global.json -print | cut -c3-
             """), ct);
         if (!listed.Ok)
             throw new InvalidOperationException($"could not look through the checkout: {listed.ErrorText}");
@@ -436,6 +436,10 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     public const string OldTestingPlatform = NoResultsFile + ". The project runs its tests on Microsoft.Testing.Platform through TestingPlatformDotnetTestSupport, " +
         "which writes none; with the .NET 10 SDK and \"test\": { \"runner\": \"Microsoft.Testing.Platform\" } in global.json, flock can read them";
 
+    /// <summary>The same, for one that names no way to run on VSTest at all: it finds none of its tests, and with some SDKs says nothing.</summary>
+    public const string OnlyTestingPlatform = NoResultsFile + ". The project runs its tests on Microsoft.Testing.Platform, and VSTest, which dotnet test uses here, sees none " +
+        "of them; choose it with \"test\": { \"runner\": \"Microsoft.Testing.Platform\" } in global.json, or reference Microsoft.NET.Test.Sdk and the framework's VSTest adapter";
+
     /// <summary>
     /// VSTest writes a results file even when a project has no tests. There is none only when <c>dotnet test</c> did not start it,
     /// because the project is no test project after all in a Release build: MSBuild has to say so, then there are no tests, an empty
@@ -454,8 +458,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         if (!asked.Ok || !asked.StdOut.Contains("\"IsTestProject\"", StringComparison.Ordinal) || Says("IsTestProject"))
             return NoResultsFile;
         // Its tests run through the VSTest target of an SDK before 10, which passes no logger on.
-        if (Says("IsTestingPlatformApplication") && Says("TestingPlatformDotnetTestSupport"))
-            return OldTestingPlatform;
+        if (Says("IsTestingPlatformApplication"))
+            return Says("TestingPlatformDotnetTestSupport") ? OldTestingPlatform : OnlyTestingPlatform;
         var console = localTrx + ".log";
         if (!await remote.FetchAsync(run.RunId, $"{job}.log", console, ct))
             return NoResultsFile;

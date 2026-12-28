@@ -77,7 +77,7 @@ public sealed class ContentStore
     // When each blob was last asked for or added. Kept here, not as the file's timestamp: a blob may be a hard link to an
     // installed package's file, whose timestamp a build reads.
     private readonly ConcurrentDictionary<string, DateTime> _used = new(StringComparer.Ordinal);
-    private long _lastWriteTicks = DateTimeOffset.UtcNow.UtcTicks;
+    private long _lastWriteTicks = SteadyTime.Passed.UtcTicks;
     private long _received;
 
     public ContentStore(string root)
@@ -200,7 +200,7 @@ public sealed class ContentStore
             if (chunk.Offset + raw.Length > chunk.Total)
                 return Discard(tmp);
             Interlocked.Add(ref _received, raw.Length);
-            Interlocked.Exchange(ref _lastWriteTicks, DateTimeOffset.UtcNow.UtcTicks);
+            Interlocked.Exchange(ref _lastWriteTicks, SteadyTime.Passed.UtcTicks);
             if (chunk.Offset == 0)
                 File.Delete(tmp);
             else if (!File.Exists(tmp) || new FileInfo(tmp).Length != chunk.Offset)

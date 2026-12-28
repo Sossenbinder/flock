@@ -182,7 +182,7 @@ public sealed class RunGrain(
     {
         _persistedSeq = store.State.NextSeq;
         GraceLeases();
-        store.State.ClientSeenAt = DateTimeOffset.UtcNow;
+        store.State.ClientSeenAt = SteadyTime.Passed;
         this.RegisterGrainTimer(TickAsync, _options.TickPeriod, _options.TickPeriod);
         if (store.State.Spec is not null && !store.State.Collected)
         {
@@ -196,10 +196,12 @@ public sealed class RunGrain(
         }
     }
 
-    /// <summary>After loading state (a reactivation or a reload), give every agent a full lease period to renew.</summary>
+    /// <summary>After loading state (a reactivation or a reload), give every agent a full lease period to renew. Times are this machine's from here on.</summary>
     private void GraceLeases()
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = SteadyTime.Passed;
+        foreach (var m in store.State.Machines.Values)
+            m.LeavingSince = null;
         foreach (var (id, l) in store.State.Leases.ToList())
             store.State.Leases[id] = l with { RenewedAt = now };
     }
@@ -210,6 +212,7 @@ public sealed class RunGrain(
         {
             var plan = PlanParser.Parse(spec.PlanJson);
             store.State = RunQueue.Create(spec, plan.Shards, DateTimeOffset.UtcNow);
+            store.State.ClientSeenAt = SteadyTime.Passed;
             Queue.Raw(new RunEvent { Type = EventTypes.CoordinatorActivated, Host = silo.Name, Reason = "started" });
             logger.LogInformation("run {RunId}: coordinator started on {Silo}", spec.RunId, silo.Name);
             await SaveAsync();
@@ -285,7 +288,7 @@ public sealed class RunGrain(
 
     public async Task<EventPage> GetEvents(long since, TimeSpan wait)
     {
-        store.State.ClientSeenAt = DateTimeOffset.UtcNow;
+        store.State.ClientSeenAt = SteadyTime.Passed;
         if (!Queue.Started)
             return new EventPage([], false, 0, 0, 0);
         if (_persistedSeq <= since && !Queue.Done)
@@ -335,7 +338,7 @@ public sealed class RunGrain(
         var members = membership.CurrentSnapshot.Members;
         var deadSilos = members.Values.Where(m => m.Status == SiloStatus.Dead).Select(m => m.SiloAddress.ToParsableString())
             .ToHashSet(StringComparer.Ordinal);
-        var now = DateTimeOffset.UtcNow;
+        var now = SteadyTime.Passed;
         var unregister = await MutateAsync(q =>
         {
             var before = q.State.NextSeq;
@@ -406,7 +409,7 @@ public sealed class RunGrain(
         var renewed = store.State.Leases.ToDictionary(l => l.Key, l => l.Value.RenewedAt, StringComparer.Ordinal);
         await store.ReadStateAsync();
         _persistedSeq = store.State.NextSeq;
-        var now = DateTimeOffset.UtcNow;
+        var now = SteadyTime.Passed;
         foreach (var (id, l) in store.State.Leases.ToList())
             store.State.Leases[id] = l with { RenewedAt = renewed.TryGetValue(id, out var at) ? at : now };
         if (clientSeen > store.State.ClientSeenAt)

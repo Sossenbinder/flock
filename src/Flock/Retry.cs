@@ -1,3 +1,6 @@
+using CliWrap;
+using CliWrap.Buffered;
+
 namespace Flock;
 
 /// <summary>
@@ -6,6 +9,20 @@ namespace Flock;
 /// </summary>
 public static class Retry
 {
+    /// <summary>
+    /// Whether a test framework here may be told to stop at the first failure (xUnit's <c>stopOnFail</c>, NUnit's <c>StopOnError</c>,
+    /// <c>--fail-fast</c> and <c>--maximum-failed-tests</c> on Microsoft.Testing.Platform). The results file of such a run lists what ran
+    /// and does not say that there was more, so only the whole shard can be run again.
+    /// </summary>
+    public static async Task<bool> StopsEarlyAsync(string repoRoot, string commit, CancellationToken ct)
+    {
+        var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
+            .WithArguments(["grep", "-l", "-i", "-E", "stopOnFail\"?[[:space:]]*[:>][[:space:]]*\"?true|<StopOnError>[[:space:]]*true|--?fail-fast|--?maximum-failed-tests", commit, "--",
+                ":(top,icase)*.json", ":(top,icase)*.runsettings", ":(top,icase)*.*proj", ":(top,icase)*.props", ":(top,icase)*.targets", ":(top,icase)*.rsp", ":(top,icase)*.config"])
+            .ExecuteBufferedAsync(ct);
+        return r.ExitCode == 0;
+    }
+
     /// <summary>
     /// The tests to retry after <paramref name="attempt"/>, as fully qualified names, or null for a full-shard retry:
     /// when the attempt timed out or crashed, its TRX is missing, unreadable or lists no failed test, or a failed

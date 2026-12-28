@@ -56,6 +56,21 @@ public sealed class RetryFilterTests
     public void Escapes_the_filter_operators_and_nothing_else(string name, string expected) =>
         Assert.Equal(expected, Retry.Escape(name));
 
+    [Theory]
+    [InlineData("a/xunit.runner.json", """{ "stopOnFail": true }""", true)]
+    [InlineData("a/xunit.runner.json", """{ "stopOnFail": false }""", false)]
+    [InlineData("t.runsettings", "<RunSettings><NUnit><StopOnError> true</StopOnError></NUnit></RunSettings>", true)]
+    [InlineData("Directory.Build.props", "<Project><PropertyGroup><TestingPlatformCommandLineArguments>--maximum-failed-tests 1</TestingPlatformCommandLineArguments></PropertyGroup></Project>", true)]
+    [InlineData("README.md", "stopOnFail: true, --fail-fast", false)]
+    public async Task Where_a_framework_stops_at_the_first_failure_the_whole_shard_runs_again(string file, string text, bool stops)
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], TestContext.Current.CancellationToken);
+        Directory.CreateDirectory(Path.GetDirectoryName(repo.Combine(file))!);
+        await File.WriteAllTextAsync(repo.Combine(file), text, TestContext.Current.CancellationToken);
+        Assert.Equal(stops, await Retry.StopsEarlyAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, TestContext.Current.CancellationToken)).Commit, TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public void Filter_selects_each_name_exactly()
     {

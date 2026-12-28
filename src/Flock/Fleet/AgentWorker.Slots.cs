@@ -32,14 +32,14 @@ public sealed partial class AgentWorker
                 else
                 {
                     // A load around the limit comes and goes every few seconds: worth a line now and then, not each time.
-                    if (deferredSince is null && DateTimeOffset.UtcNow - deferSaid > TimeSpan.FromMinutes(5))
+                    if (deferredSince is null && SteadyTime.Passed - deferSaid > TimeSpan.FromMinutes(5))
                     {
                         logger.LogInformation("[{Name}] slot {Slot}: leaving shards of run {RunId} to others: {Reason}", Name, slot, spec.RunId, defer);
-                        deferSaid = DateTimeOffset.UtcNow;
+                        deferSaid = SteadyTime.Passed;
                     }
-                    deferredSince ??= DateTimeOffset.UtcNow;
+                    deferredSince ??= SteadyTime.Passed;
                     // Resource-aware, but never starving: after 30 s a deferring machine takes work anyway.
-                    if (DateTimeOffset.UtcNow - deferredSince < TimeSpan.FromSeconds(30))
+                    if (SteadyTime.Passed - deferredSince < TimeSpan.FromSeconds(30))
                     {
                         Release();
                         await Task.Delay(TimeSpan.FromSeconds(1), ct);
@@ -48,7 +48,7 @@ public sealed partial class AgentWorker
                 }
 
                 TakeResult take;
-                var calledAt = DateTimeOffset.UtcNow;
+                var calledAt = SteadyTime.Passed;
                 try
                 {
                     take = await run.Take(Name, SiloId, slot);
@@ -59,7 +59,7 @@ public sealed partial class AgentWorker
                     // The outage began when the first failing call was made: a dead silo makes a call fail only after
                     // Orleans' response timeout (10 s), which would otherwise go uncounted.
                     unreachableSince ??= calledAt;
-                    if (OrphanedSince(unreachableSince.Value, DateTimeOffset.UtcNow, options.OrphanTimeout))
+                    if (OrphanedSince(unreachableSince.Value, SteadyTime.Passed, options.OrphanTimeout))
                     {
                         logger.LogWarning("run {RunId}: coordinator unreachable for {Seconds:0} s; leaving the run: {Error}",
                             spec.RunId, options.OrphanTimeout.TotalSeconds, AgentCommand.FirstLine(ex));
@@ -80,7 +80,7 @@ public sealed partial class AgentWorker
                 }
                 if (deferredSince is { } since && defer is not null)
                     logger.LogInformation("[{Name}] took {Shard} after deferring {Seconds:0} s ({Reason})", Name, take.Lease.Shard.Id,
-                        (DateTimeOffset.UtcNow - since).TotalSeconds, defer);
+                        (SteadyTime.Passed - since).TotalSeconds, defer);
                 deferredSince = null;
                 Interlocked.Increment(ref _busy);
                 try { await RunLeaseAsync(run, spec, executor, take.Lease, ct); }
@@ -88,7 +88,7 @@ public sealed partial class AgentWorker
                 {
                     Interlocked.Decrement(ref _busy);
                     lock (_ended)
-                        _ended.Enqueue(DateTimeOffset.UtcNow);
+                        _ended.Enqueue(SteadyTime.Passed);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -137,12 +137,12 @@ public sealed partial class AgentWorker
         var free = CpuLeftForAShard(me.Cpus, me.CpuLoad, Volatile.Read(ref _busy), RecentlyEnded(), options.Slots);
         if (free >= share / 2)
             return null;
-        if (DateTimeOffset.UtcNow - _fleetViewAt > TimeSpan.FromSeconds(2))
+        if (SteadyTime.Passed - _fleetViewAt > TimeSpan.FromSeconds(2))
         {
             try
             {
                 _fleetView = await grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetMachines().WaitAsync(TimeSpan.FromSeconds(5), ct);
-                _fleetViewAt = DateTimeOffset.UtcNow;
+                _fleetViewAt = SteadyTime.Passed;
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { /* keep deciding on the last view */ }
         }
@@ -176,7 +176,7 @@ public sealed partial class AgentWorker
         var revoked = false;
         var renew = Task.Run(async () =>
         {
-            var lastOk = DateTimeOffset.UtcNow;
+            var lastOk = SteadyTime.Passed;
             while (!renewing.IsCancellationRequested)
             {
                 try { await Task.Delay(TimeSpan.FromSeconds(5), renewing.Token); }
@@ -185,7 +185,7 @@ public sealed partial class AgentWorker
                 {
                     if (await run.Renew(lease.LeaseId))
                     {
-                        lastOk = DateTimeOffset.UtcNow;
+                        lastOk = SteadyTime.Passed;
                         continue;
                     }
                     if (renewing.IsCancellationRequested)
@@ -198,7 +198,7 @@ public sealed partial class AgentWorker
                     // A failed call is not a "no": the coordinator may be moving to another silo.
                     if (renewing.IsCancellationRequested)
                         return;
-                    if (DateTimeOffset.UtcNow - lastOk < options.OrphanTimeout)
+                    if (SteadyTime.Passed - lastOk < options.OrphanTimeout)
                         continue;
                     logger.LogWarning("[{Name}] {Shard}: coordinator unreachable for {Seconds:0} s; killing the attempt: {Error}",
                         Name, shard.Id, options.OrphanTimeout.TotalSeconds, AgentCommand.FirstLine(ex));
@@ -292,11 +292,11 @@ public sealed partial class AgentWorker
     /// <summary>Calls the coordinator until it answers or the orphan timeout passes. Returns null when it gave up.</summary>
     private async Task<T?> CallAsync<T>(Func<Task<T>> call, CancellationToken ct) where T : struct
     {
-        var started = DateTimeOffset.UtcNow;
+        var started = SteadyTime.Passed;
         for (var delay = 1; ; delay = Math.Min(delay * 2, 10))
         {
             try { return await call(); }
-            catch (Exception ex) when (!ct.IsCancellationRequested && DateTimeOffset.UtcNow - started < options.OrphanTimeout)
+            catch (Exception ex) when (!ct.IsCancellationRequested && SteadyTime.Passed - started < options.OrphanTimeout)
             {
                 logger.LogDebug("coordinator call failed, retrying: {Error}", ex.Message);
             }
