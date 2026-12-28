@@ -97,7 +97,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 whole = await BuildTestsAsync(ct);
                 // What was built after that looks older than what was built before it, and may have been left out of what uses it.
                 sound = whole && !clock.WentBackUntil(await remote.ClockAsync(ct));
-                if (sound && !incomplete && _notBuilt.Count == 0) // else they may be those of a project that does not build
+                if (sound && !incomplete) // once: also when they may be those of a project that does not build, for nobody can tell
                     sound = (gone = await remote.NotBuiltAgainAsync(WorkDir, ct)).Count == 0;
             }
             finally
@@ -120,7 +120,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             incomplete |= gone.Count > 0;
             if (whole && gone.Count == 0 && ++again > 4)
                 throw new InvalidOperationException("this machine's clock is set back again and again while it builds, so nobody knows what is in the build");
-            log(gone.Count > 0 ? $"[{Name}] the last run's tests changed {Scheduler.Plural(gone.Count, "built file")} that this build does not make again ({gone[0].TrimStart('.', '/')}): building everything again"
+            log(gone.Count > 0 ? $"[{Name}] this build does not make {Scheduler.Plural(gone.Count, "file")} again that the last run's tests changed or git cleaned away ({gone[0][2..]}): building everything again"
                 : whole ? $"[{Name}] this machine's clock was set back while it built: building everything again"
                 : $"[{Name}] that build did not end with an error of the compiler, so it may have left something half done: building again from nothing");
             _notBuilt.Clear();

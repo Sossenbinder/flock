@@ -412,7 +412,7 @@ public sealed class Remote
             rm -f "$WT.now"
             [ -n "$ANEW$FUTURE$UNFINISHED$OTHER" ] || { __flock_mine; exit 0; }
             : > "$WT.unfinished.moved" # should this be cut off
-            rm -rf -- "$WT.state" "$WT.built" "$WT.files" "$WT.changed" "$WT.keep" "$WT.links"
+            rm -rf -- "$WT.state" "$WT.built" "$WT.files" "$WT.changed" "$WT.links"
             mv -- "$WT" "$WT.old.$$" || exit 1
             rm -f -- "$WT".unfinished.*
             __flock_mine
@@ -481,8 +481,7 @@ public sealed class Remote
 
     /// <summary>
     /// Notes which files and folders are there once everything is built and before the first test starts; the next
-    /// <see cref="CheckoutAsync"/> deletes what has appeared since, and puts back what tests are known to change (<c>wt-N.volatile</c>):
-    /// that is copied now to <c>wt-N.keep</c>.
+    /// <see cref="CheckoutAsync"/> deletes what has appeared since.
     /// </summary>
     public async Task RecordBuiltAsync(string workDir, CancellationToken ct)
     {
@@ -490,16 +489,6 @@ public sealed class Remote
             WT="$FLOCK_HOME/$WORKDIR"
             # The last line tells that the disk had room for all of it.
             cd "$WT" && { __flock_files; echo ./; } > "$WT.files.new" && [ "$(head -n 1 "$WT.files.new")$(tail -n 1 "$WT.files.new")" = ../ ] || exit 1
-            rm -rf -- "$WT.keep"
-            if [ -s "$WT.volatile" ]; then
-              while IFS= read -r FILE; do
-                [ -e "$FILE" ] || [ -L "$FILE" ] || continue
-                mkdir -p "$WT.keep/${FILE%/*}"
-                if [ -L "$FILE" ]; then ln -s -- "$(readlink "$FILE")" "$WT.keep/$FILE"
-                elif [ -d "$FILE" ]; then mkdir -p "$WT.keep/$FILE"
-                else cp -p "$FILE" "$WT.keep/$FILE" || rm -f "$WT.keep/$FILE"; fi
-              done < "$WT.volatile" 2>/dev/null
-            fi
             mv -f "$WT.files.new" "$WT.files"
             """), ct);
         if (!r.Ok)
@@ -507,8 +496,9 @@ public sealed class Remote
     }
 
     /// <summary>
-    /// The built files that tests had changed or deleted for the first time, so that there was no copy to put back, and that this build
+    /// The built files that were gone before this build, because tests had changed or deleted them or git cleans them away, and that it
     /// did not make again: a target of the project's own may go by a note in <c>obj</c>. Those that are back are forgotten.
+    /// No copy of them is kept to put back: it would hide that nothing makes them any more.
     /// </summary>
     public async Task<IReadOnlyList<string>> NotBuiltAgainAsync(string workDir, CancellationToken ct)
     {
@@ -540,37 +530,30 @@ public sealed class Remote
               done
               if [ "$(head -n 1 "$WT.files" 2>/dev/null)" = . ]; then
                 # What the last run's tests left here goes, as Fleet.Worktree does it: a test that looks for a file finds the one from last time.
-                # A folder of theirs goes as a whole. What they changed is put back, or goes, too: a build copies it again when it is not there.
+                # A folder of theirs goes as a whole. So does what they changed, for a build copies it again only when it is not there.
                 WRITTEN=-cnewer; find "$WT.files" -cnewer "$WT.files" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
                 (
                   cd "$WT" && __flock_files > "$WT.there" && __flock_files ! -type d "$WRITTEN" "$WT.files" > "$WT.touched" &&
                   LC_ALL=C awk 'NR == FNR { built[$0]; next } !($0 in built) { came[$0]; up = $0; sub("/[^/]*$", "", up); if (!(up in came)) print }' "$WT.files" "$WT.there" > "$WT.left" &&
-                  { echo ./; git -c core.quotePath=false ls-files | sed 's|^|./|'; } > "$WT.tracked" && # those the checkout below brings back
-                  { LC_ALL=C awk 'NR == FNR { built[$0]; next } $0 in built' "$WT.files" "$WT.touched"
-                    LC_ALL=C awk 'NR == FNR { there[$0]; next } !($0 in there)' "$WT.there" "$WT.files"; } |
-                    LC_ALL=C awk 'NR == FNR { tracked[$0]; next } !($0 in tracked)' "$WT.tracked" - > "$WT.lost" &&
-                  __flock_remove "$WT.left" && __flock_remove "$WT.touched" && ROOT="$(pwd -P)" &&
-                  while IFS= read -r FILE; do
-                    KEPT="$WT.keep/$FILE"
-                    if [ -e "$KEPT" ] || [ -L "$KEPT" ]; then
-                      mkdir -p "${FILE%/*}"
-                      case "$(cd -P "${FILE%/*}" && pwd)/" in "$ROOT"/*) ;; *) continue ;; esac
-                      if [ -L "$KEPT" ]; then ln -s -- "$(readlink "$KEPT")" "$FILE"
-                      elif [ -d "$KEPT" ]; then mkdir -p "$FILE"
-                      elif [ ! -e "$FILE" ] && [ ! -L "$FILE" ]; then cp -p "$KEPT" "$FILE" || rm -f "$FILE"; fi
-                    fi
-                    [ -e "$FILE" ] || [ -L "$FILE" ] || printf '%s\n' "$FILE" >> "$WT.changed"
-                  done < "$WT.lost" 2>/dev/null || exit 1
-                  cat "$WT.lost" "$WT.volatile" 2>/dev/null | LC_ALL=C sort -u > "$WT.volatile.new" && mv -f "$WT.volatile.new" "$WT.volatile"
+                  { echo ./; git -c core.quotePath=false ls-files | sed 's|^|./|'; } > "$WT.tracked" &&
+                  __flock_remove "$WT.left" && __flock_remove "$WT.touched"
                 ) || exit 1
+              else
+                rm -f "$WT.files"
               fi
-              rm -f "$WT.left" "$WT.there" "$WT.touched" "$WT.tracked" "$WT.lost" "$WT.files"
               git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || {
                 find "$WT" -type d ! -perm -700 -exec chmod u+rwx {} \; # a test left a folder nobody may write to
                 git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
               }
+              if [ -f "$WT.files" ]; then # what was built and is gone, but for what the last commit had
+                (
+                  cd "$WT" && __flock_files > "$WT.there" &&
+                  LC_ALL=C awk 'FILENAME == ARGV[1] { do known[$0]; while (sub("/[^/]*$", "") && $0 != ".") ; next } FILENAME == ARGV[2] { known[$0]; next } !($0 in known)' "$WT.tracked" "$WT.there" "$WT.files" >> "$WT.changed"
+                ) || exit 1
+              fi
+              rm -f "$WT.left" "$WT.there" "$WT.touched" "$WT.tracked" "$WT.files"
             else
-              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.files" "$WT.changed" "$WT.keep" "$WT.links"
+              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.files" "$WT.changed" "$WT.links"
               git -C "$MIRROR" worktree prune
               git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA" || exit 1
             fi

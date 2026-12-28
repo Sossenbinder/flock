@@ -58,7 +58,8 @@ flock runs `dotnet test` itself, so a test passes or fails for the same reasons.
 repositories and after random changes ([sandbox/compare](../sandbox/compare/README.md)). What remains different, on purpose or
 because of the test platform:
 
-- **Retries**: a test that fails and then passes makes `dotnet test` red and flock green, listed as flaky. `--no-retry` ends that.
+- **Retries**: a test that fails and then passes makes `dotnet test` red and flock green, listed as flaky. So does a shard whose test
+  process crashes or takes too long and that passes as a whole the second time; it is listed below the table. `--no-retry` ends that.
 - **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
   own build and CI still say it.
 - **Every test project** of the repository runs, also one that the solution leaves out. `exclude` in `.flock.json` leaves it out here too.
@@ -78,7 +79,8 @@ because of the test platform:
   project without tests hooks after `VSTest`, and those in the outer build of a project with several frameworks, do not run.
 - **What an earlier build left** in the output is there in the next one, as in your own folder: a file that a target of the project's
   own copied stays after its source is deleted, where a fresh clone does not have it. Before the next build,
-  what tests left there is deleted and what they changed is put back; not in `obj`, `node_modules` and folders with a dot (`.next`), and
+  what tests left or changed there is deleted. When the build does not make a changed file again (a target of your own with a stamp
+  in `obj`), flock says which and builds everything anew, for each run in which that happens. Not in `obj`, `node_modules` and folders with a dot (`.next`), and
   on this machine and SSH hosts not while a [warm environment](warm-env.md) runs there.
 - **A results file name of the project's own** (`--report-trx-filename` in `TestingPlatformCommandLineArguments`) makes the run red;
   the message names the option.

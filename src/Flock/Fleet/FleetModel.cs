@@ -10,13 +10,14 @@ public static class FleetProtocol
     /// <summary>Agents refuse runs whose client speaks another protocol version (shown as <c>hostSkipped</c>).</summary>
 #if FLEET_PROTOCOL_NEXT
     // Only for the sandbox's version-skew scenario: dotnet publish -p:FleetProtocolNext=true.
-    public const int Version = 6;
+    public const int Version = 7;
 #else
     // 2: shards carry required tools; Join reports what a machine lacks.
     // 3: run and fleet grains carry a placement filter on silo metadata (transient machines); an older silo has neither.
     // 4: a run may push its code over SSH (RunSpec.Push): the agent then waits for the pushed ref instead of fetching.
     // 5: code travels through the machines' content grains (RunSpec.ManifestId), not git.
-    public const int Version = 5;
+    // 6: NUnit is asked for classes by exact name (FleetShard.ByClass). An older agent would select others, so that together they leave tests out.
+    public const int Version = 6;
 #endif
 
     /// <summary>

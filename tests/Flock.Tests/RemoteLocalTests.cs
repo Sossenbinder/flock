@@ -302,6 +302,8 @@ public sealed class RemoteLocalTests : IDisposable
         await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
         await File.WriteAllTextAsync(repo.Combine(".gitignore"), "bin/\nobj/\n", Ct);
         await File.WriteAllTextAsync(repo.Combine("a.txt"), "one\n", Ct);
+        Directory.CreateDirectory(repo.Combine("old"));
+        await File.WriteAllTextAsync(repo.Combine("old", "b.txt"), "b\n", Ct);
         var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
         await _remote.EnsureMirrorAsync("shop", Ct);
         await _remote.PushAsync(repo.Path, "shop", commit, "run", Ct);
@@ -312,7 +314,11 @@ public sealed class RemoteLocalTests : IDisposable
             File.WriteAllText(Path.Combine(wt, file), text);
         }
         string[] Left() => [.. Directory.EnumerateFiles(wt, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(wt, f)).Where(f => f != ".git").Order(StringComparer.Ordinal)];
-        async Task CheckoutAsync() => Assert.True((await _remote.CheckoutAsync("shop", 0, commit, Ct)).Ok);
+        async Task CheckoutAsync()
+        {
+            var r = await _remote.CheckoutAsync("shop", 0, commit, Ct);
+            Assert.True(r.Ok, r.ErrorText);
+        }
 
         await CheckoutAsync();
         Write("bin/a.dll");
@@ -338,7 +344,7 @@ public sealed class RemoteLocalTests : IDisposable
         var locked = Path.Combine(wt, "bin", "out put", "deep");
         File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         await CheckoutAsync();
-        Assert.Equal([".gitignore", "a.txt", "bin/a.dll", "bin/tmp\n../neighbour.txt", "obj/a.cache", "obj/later.cache"], Left());
+        Assert.Equal([".gitignore", "a.txt", "bin/a.dll", "bin/tmp\n../neighbour.txt", "obj/a.cache", "obj/later.cache", "old/b.txt"], Left());
         Assert.Equal(["empty", "tmp\n.."], Directory.EnumerateDirectories(Path.Combine(wt, "bin")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
         Assert.True(File.Exists(_home.Combine("shop", "neighbour.txt")));
         // A build may not make again what went.
@@ -348,28 +354,25 @@ public sealed class RemoteLocalTests : IDisposable
         Write("bin/gone.txt");
         Assert.Empty(await _remote.NotBuiltAgainAsync("shop/wt-0", Ct));
 
-        // From now on there is a copy to put back.
-        File.SetLastWriteTimeUtc(Path.Combine(wt, "bin", "data 1.txt"), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        // Nor what git cleans away because it does not ignore it; what the checkout brings back itself is no matter, nor what the commit has no more.
+        Write("made/out.txt");
+        Directory.CreateSymbolicLink(Path.Combine(wt, "bin", "source"), wt); // cleaning goes through no link
         await _remote.RecordBuiltAsync("shop/wt-0", Ct);
         await Task.Delay(20, Ct);
-        Write("bin/data 1.txt", "changed again");
-        File.Delete(Path.Combine(wt, "bin", "gone.txt"));
-        File.WriteAllText(Path.Combine(wt, "a.txt"), "changed as well"); // the checkout's business
+        File.WriteAllText(Path.Combine(wt, "a.txt"), "changed as well");
+        Directory.Delete(Path.Combine(wt, "old"), recursive: true);
         await CheckoutAsync();
-        Assert.Equal("x", File.ReadAllText(Path.Combine(wt, "bin", "data 1.txt")));
-        Assert.Equal(2020, File.GetLastWriteTimeUtc(Path.Combine(wt, "bin", "data 1.txt")).Year);
-        Assert.True(File.Exists(Path.Combine(wt, "bin", "gone.txt")));
         Assert.Equal("one\n", File.ReadAllText(Path.Combine(wt, "a.txt")));
+        Assert.Equal(["./made", "./made/out.txt"], (await _remote.NotBuiltAgainAsync("shop/wt-0", Ct)).Order(StringComparer.Ordinal));
+        Write("made/out.txt");
         Assert.Empty(await _remote.NotBuiltAgainAsync("shop/wt-0", Ct));
-        // Not through a link that leads elsewhere.
         await _remote.RecordBuiltAsync("shop/wt-0", Ct);
-        await Task.Delay(20, Ct);
-        Directory.CreateDirectory(_home.Combine("outside"));
-        Directory.Delete(Path.Combine(wt, "bin"), recursive: true);
-        Directory.CreateSymbolicLink(Path.Combine(wt, "bin"), _home.Combine("outside"));
+        File.Delete(repo.Combine("old", "b.txt"));
+        commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+        await _remote.PushAsync(repo.Path, "shop", commit, "run2", Ct);
         await CheckoutAsync();
-        Assert.Empty(Directory.EnumerateFileSystemEntries(_home.Combine("outside")));
-        Assert.Equal("x", File.ReadAllText(Path.Combine(wt, "bin", "data 1.txt")));
+        Assert.False(Directory.Exists(Path.Combine(wt, "old")));
+        Assert.Equal(["./made", "./made/out.txt"], (await _remote.NotBuiltAgainAsync("shop/wt-0", Ct)).Order(StringComparer.Ordinal));
 
         // A folder nobody may read, while the list is made.
         Directory.CreateDirectory(Path.Combine(wt, "bin", "unreadable"));

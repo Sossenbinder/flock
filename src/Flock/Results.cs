@@ -165,6 +165,10 @@ public static partial class Trx
 /// When the final attempt was a partial retry: how many tests (fully qualified names) it ran. Null when it ran the
 /// whole shard.
 /// </param>
+/// <param name="RetriedAfter">
+/// When it passed, but an earlier attempt ended without naming a failed test (its test process crashed, it took too long): how that
+/// one ended. <c>dotnet test</c> would have failed. Null when only a machine was lost.
+/// </param>
 public sealed record ShardSummary(
     string Id,
     string Project,
@@ -179,7 +183,8 @@ public sealed record ShardSummary(
     string? Trx,
     string? Error,
     int Flaky = 0,
-    int? RetriedTests = null);
+    int? RetriedTests = null,
+    string? RetriedAfter = null);
 
 /// <param name="Name">As the framework shows it: with its class (xUnit) or without (MSTest, NUnit, TUnit).</param>
 public sealed record FailedTest(string Shard, string Host, string Name, string? Message, string? Class = null)
@@ -247,7 +252,7 @@ public static class Results
                 final.Shard.Id, final.Shard.Project, final.Host, outcome.ToString().ToLowerInvariant(), attempts.Count,
                 Math.Round(attempts.Sum(a => a.Duration.TotalSeconds), 1), results?.Passed ?? 0, results?.Failed ?? 0, results?.Skipped ?? 0,
                 final.ExitCode, final.TrxPath is null ? null : Path.GetRelativePath(resultsDirectory, final.TrxPath), error,
-                results?.Flaky.Count() ?? 0, final.RetriedTests?.Count));
+                results?.Flaky.Count() ?? 0, final.RetriedTests?.Count, outcome == AttemptOutcome.Passed ? HowItEndedBefore(attempts) : null));
 
             if (results is not null && outcome != AttemptOutcome.Passed)
                 failedTests.AddRange(results.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message, t.ClassName)));
@@ -268,6 +273,21 @@ public static class Results
         return new RunSummary(runId, commit, success, success ? 0 : 1, schedule.Cancelled,
             Math.Round(duration.TotalSeconds, 1), hosts, shards, schedule.NotRun.Select(s => s.Id).ToList(), failedTests,
             resultsDirectory, flakyTests);
+    }
+
+    /// <summary>How an attempt failed that names no failed test, or null: those that do are listed as flaky.</summary>
+    private static string? HowItEndedBefore(IReadOnlyList<ShardAttempt> attempts)
+    {
+        foreach (var a in attempts.SkipLast(1))
+        {
+            if (a.Outcome == AttemptOutcome.TimedOut)
+                return $"timed out after {a.Duration.TotalSeconds:0} s on {a.Host}";
+            if (a.Outcome != AttemptOutcome.Failed || a.CannotRunHere || a.TrxPath is not null && File.Exists(a.TrxPath) && Unreadable(a) is null && Trx.Load(a.TrxPath).Failed > 0)
+                continue;
+            var line = Lines(a.Output).FirstOrDefault(l => Trx.AbortedMarker().IsMatch(l))?.Trim() ?? $"exit code {a.ExitCode?.ToString() ?? "?"} without a failed test";
+            return $"{(line.Length > 200 ? line[..200] + "…" : line)} (on {a.Host})";
+        }
+        return null;
     }
 
     private static string? Unreadable(ShardAttempt a)
@@ -416,6 +436,15 @@ public static class Results
                 w.WriteLine($"  {t.FullName}  [{t.Shard}]");
         }
 
+        var secondTry = s.Shards.Where(x => x.RetriedAfter is not null).ToList();
+        if (secondTry.Count > 0)
+        {
+            w.WriteLine();
+            w.WriteLine("Passed only on the second try, as a whole (dotnet test would have failed; counted as passed):");
+            foreach (var x in secondTry)
+                w.WriteLine($"  {x.Id}: {x.RetriedAfter}");
+        }
+
         // Shards that failed for one reason (a project that does not build, a missing runtime) say it once.
         foreach (var g in s.Shards.Where(x => x.Error is not null and not "cancelled").GroupBy(x => (x.Host, x.Error)))
         {
@@ -430,8 +459,14 @@ public static class Results
         var flakyCount = s.Shards.Sum(x => x.Flaky);
         // "894 passed, 0 failed" alone would not say why the run is red.
         var unfinished = s.Success || s.Cancelled ? 0 : s.NotRun.Count + s.Shards.Count(x => x.Outcome != "passed" && x.Failed == 0);
-        w.WriteLine($"{verdict}: {(unfinished > 0 ? $"{Scheduler.Plural(unfinished, "shard")} did not run to the end; " : "")}{s.Shards.Sum(x => x.Passed)} passed{(flakyCount > 0 ? $" ({flakyCount} flaky)" : "")}, {s.Shards.Sum(x => x.Failed)} failed, " +
+        w.WriteLine($"{verdict}: {(unfinished > 0 ? $"{Scheduler.Plural(unfinished, "shard")} did not run to the end; " : "")}{s.Shards.Sum(x => x.Passed)} passed{Notes(flakyCount, secondTry.Count)}, {s.Shards.Sum(x => x.Failed)} failed, " +
                     $"{s.Shards.Sum(x => x.Skipped)} skipped in {s.DurationSeconds:0}s (run {s.RunId}, results in {s.ResultsDirectory})");
+    }
+
+    private static string Notes(int flaky, int shards)
+    {
+        string[] notes = [.. flaky > 0 ? [$"{flaky} flaky"] : Array.Empty<string>(), .. shards > 0 ? [$"{Scheduler.Plural(shards, "shard")} only on the second try"] : Array.Empty<string>()];
+        return notes.Length == 0 ? "" : $" ({string.Join(", ", notes)})";
     }
 
     private static IEnumerable<string> Lines(string? message) =>

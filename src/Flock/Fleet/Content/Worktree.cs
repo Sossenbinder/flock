@@ -80,10 +80,6 @@ public static class Worktree
     /// <summary>See <see cref="Remote.NotBuiltAgainAsync"/>.</summary>
     private static string ChangedPath(string worktree) => worktree.TrimEnd('/') + ".changed";
 
-    /// <summary>The files that tests are known to change, and a copy of them as they were built (<see cref="Remote.RecordBuiltAsync"/>).</summary>
-    private static string VolatilePath(string worktree) => worktree.TrimEnd('/') + ".volatile";
-    private static string KeepPath(string worktree) => worktree.TrimEnd('/') + ".keep";
-
     private const string BuiltHeader = "flock-built 2";
 
     /// <summary>
@@ -108,36 +104,7 @@ public static class Worktree
             w.Write(BuiltHeader + "\0\0");
             Walk(root, root, (file, relative) => w.Write($"{relative}\0{State(file)}\0"));
         }
-        if (Directory.Exists(KeepPath(root)))
-            Directory.Delete(KeepPath(root), recursive: true);
-        if (File.Exists(VolatilePath(root)))
-            foreach (var relative in File.ReadAllLines(VolatilePath(root)))
-                CopyEntry(root, KeepPath(root), relative);
         File.Move(tmp, BuiltPath(root), overwrite: true);
-    }
-
-    /// <summary>A file, link or folder from one tree to its place in another, unless something is there or the way leads through a symlink.</summary>
-    private static void CopyEntry(string from, string to, string relative)
-    {
-        var (source, target) = (new FileInfo(Path.Combine(from, relative)), Path.Combine(to, relative));
-        try
-        {
-            for (var above = Path.GetDirectoryName(target)!; above.Length > to.Length; above = Path.GetDirectoryName(above)!)
-                if (new DirectoryInfo(above).LinkTarget is not null)
-                    return;
-            if (Path.Exists(target) || !Path.Exists(source.FullName) && source.LinkTarget is null)
-                return;
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            if (source.LinkTarget is { } link)
-                File.CreateSymbolicLink(target, link);
-            else if (Directory.Exists(source.FullName))
-                Directory.CreateDirectory(target);
-            else
-            {
-                source.CopyTo(target); // with its time
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { try { File.Delete(target); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
     }
 
     /// <summary>Tells a file from what it was; a copy may have brought an older time along.</summary>
@@ -195,12 +162,7 @@ public static class Worktree
         if (known && !inUse)
         {
             changed.AddRange(built.Keys.Where(f => f != BuiltHeader && !there.Contains(f) && !written.ContainsKey(f)));
-            changed.RemoveAll(f => f.Contains('\n'));
-            foreach (var file in changed)
-                CopyEntry(KeepPath(root), root, file);
-            File.AppendAllLines(ChangedPath(root), changed.Where(f => !Path.Exists(Path.Combine(root, f))).Select(f => "./" + f));
-            var before = File.Exists(VolatilePath(root)) ? File.ReadAllLines(VolatilePath(root)) : [];
-            File.WriteAllLines(VolatilePath(root), before.Union(changed, StringComparer.Ordinal).Order(StringComparer.Ordinal));
+            File.AppendAllLines(ChangedPath(root), changed.Where(f => !f.Contains('\n')).Select(f => "./" + f));
         }
         // Only now: an interrupted clean-up is finished by the next one. The build about to start makes its own list.
         File.Delete(BuiltPath(root));

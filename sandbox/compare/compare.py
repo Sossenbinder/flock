@@ -288,7 +288,7 @@ class Compare:
             if code == "timeout" or (code == 0) not in {c == 0 for c in codes}:  # flock ends with 1 where Microsoft.Testing.Platform has 2 or 8
                 found.append(f"exit code: dotnet test {sorted(map(str, codes))}, flock {code}")
             shards = len(summary["shards"]) if summary else 0
-            retried = [f["name"] for f in (summary or {}).get("flakyTests") or []]
+            retried = [f["name"] for f in (summary or {}).get("flakyTests") or []] + [f"{s['id']}: {s['retriedAfter']}" for s in (summary or {}).get("shards") or [] if s.get("retriedAfter")]
             report["runs"][mode] = {"exit": code, "tests": len(results), "outcomes": collections.Counter(o for _, o in results), "shards": shards,
                                     "machines": sorted({s["host"] for s in summary["shards"]}) if summary else [], "passedOnRetry": retried,
                                     "differences": found, "skippedByDotnetTestAndNotListed": unlisted, "flakyWithDotnetTest": again}

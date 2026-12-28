@@ -441,6 +441,19 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         var table = new StringWriter();
         Results.PrintTable(summary, table);
         Assert.Contains("passed (attempt 2: retried the whole shard)", table.ToString());
+        Assert.Null(summary.Shards[0].RetriedAfter); // the test it names is listed
+
+        // A crash that names no test: dotnet test is red, so it is said.
+        var died = new FakeHost((_, attempt, name) => attempt == 1
+            ? new ShardExecution(1, TrxFile.Write(_dir.Combine("died-" + name), [TrxFile.Pass("Ns.A", "Other")]), "x\nThe active test run was aborted. Reason: Test host process crashed\n")
+            : new ShardExecution(0, TrxFile.Write(_dir.Combine("died-" + name), [TrxFile.Pass("Ns.A", "Other")]), null));
+        summary = Results.Summarize("r", "c", [Shop], await new Scheduler([died]).RunAsync([Shop], Ct), TimeSpan.FromSeconds(9), _dir.Path, []);
+        Assert.True(summary.Success);
+        Assert.StartsWith("The active test run was aborted. Reason: Test host process crashed (on ", summary.Shards[0].RetriedAfter);
+        table = new StringWriter();
+        Results.PrintTable(summary, table);
+        Assert.Contains("Passed only on the second try", table.ToString());
+        Assert.Contains("PASSED: 1 passed (1 shard only on the second try), 0 failed", table.ToString());
 
         var timedOut = new TimeoutHost();
         schedule = await new Scheduler([timedOut], new SchedulerOptions { ShardTimeout = TimeSpan.FromMilliseconds(50) }).RunAsync([Shop], Ct);
