@@ -45,7 +45,7 @@ public static partial class TestingPlatform
 
     /// <summary>The packages that tell the framework apart, as an extended regular expression for <c>grep</c> on project.assets.json.</summary>
     public const string PackagePattern =
-        """"(xunit\.v3\.[a-z0-9.-]+|TUnit\.Engine|NUnit3TestAdapter|MSTest\.TestAdapter|Microsoft\.Testing\.Extensions\.(TrxReport|VSTestBridge))/[0-9][^"]*"""";
+        """"(xunit\.v3\.(core|runner\.inproc)[a-z0-9.-]*|TUnit\.Engine|NUnit3TestAdapter|MSTest\.TestAdapter|Microsoft\.Testing\.Extensions\.(TrxReport|VSTestBridge))/[0-9][^"]*"""";
 
     /// <param name="packages">Lines <c>name/version</c>, quoted or not.</param>
     public static TestApp Describe(IEnumerable<string> packages)
@@ -73,10 +73,6 @@ public static partial class TestingPlatform
         if (shard.Framework is not null)
             cmd.AddRange(["-f", shard.Framework]);
         cmd.AddRange(["--results-directory", Remote.RunDirToken, "--no-ansi", "--no-progress"]);
-        // 8: no test ran. With a filter that is no failure, as with VSTest: the shard's classes are gone. A whole project
-        // without tests fails, as it does with plain `dotnet test`.
-        if (shard.Filter is not null)
-            cmd.AddRange(["--ignore-exit-code", "8"]);
         if (app is { Trx: true, Kind: TestAppKind.XunitV3 })
             cmd.AddRange(["--report-xunit-trx", "--report-xunit-trx-filename", trxFileName]);
         else if (app.Trx)

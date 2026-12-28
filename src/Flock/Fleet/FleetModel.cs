@@ -94,6 +94,7 @@ public sealed record FleetShard(string Id, string Project, string? Filter, doubl
 /// <param name="Push">Unused since protocol 5; kept for the field layout.</param>
 /// <param name="ManifestId">The snapshot's <see cref="Manifest"/>, as a blob the client sends each machine's
 /// <see cref="IContentGrain"/> (protocol 5).</param>
+/// <param name="Repository">See <see cref="Git.RepositoryAsync"/>.</param>
 [GenerateSerializer, Immutable]
 public sealed record RunSpec(
     string RunId,
@@ -112,7 +113,8 @@ public sealed record RunSpec(
     bool RetryFailedTestsOnly,
     string[]? Machines,
     bool Push = false,
-    string? ManifestId = null);
+    string? ManifestId = null,
+    string? Repository = null);
 
 /// <summary>A shard attempt handed to an agent. <see cref="Tests"/>: a partial retry's tests; null runs the whole shard.</summary>
 [GenerateSerializer, Immutable]

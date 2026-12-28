@@ -74,6 +74,7 @@ jobs:
             9.0.x
             10.0.x
       - run: ./install.sh
+      - run: python3 sandbox/compare/edges.py "$RUNNER_TEMP/edges"
       - run: python3 sandbox/compare/steps.py "$RUNNER_TEMP/steps" --minutes 6
 
   # A fleet of two agents on arm64 (containers: GitHub's arm64 machines have no KVM for the virtual ones below).

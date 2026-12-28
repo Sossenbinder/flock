@@ -63,6 +63,8 @@ public sealed class RetryFilterTests
     [InlineData("Directory.Build.props", "<Project><PropertyGroup><TestingPlatformCommandLineArguments>--maximum-failed-tests 1</TestingPlatformCommandLineArguments></PropertyGroup></Project>", true)]
     [InlineData("a/a.csproj", "<Project><PropertyGroup><TestingPlatformCommandLineArguments>--stop-on-fail on</TestingPlatformCommandLineArguments></PropertyGroup></Project>", true)]
     [InlineData("tests.settings.xml", "<RunSettings><NUnit><StopOnError>true</StopOnError></NUnit></RunSettings>", true)]
+    [InlineData("a.runsettings", "<RunSettings><NUnit><StopOnError>\n  true\n</StopOnError></NUnit></RunSettings>", true)]
+    [InlineData("a/Main.cs", "return await TestApplication.RunAsync([.. args, \"--stop-on-fail\", \"on\"]);", true)]
     [InlineData("README.md", "stopOnFail: true, --fail-fast", false)]
     public async Task Where_a_framework_stops_at_the_first_failure_the_whole_shard_runs_again(string file, string text, bool stops)
     {
@@ -138,6 +140,9 @@ public sealed class RetrySelectionTests : IDisposable
         Assert.Null(Retry.FailedTests(Failed(TrxFile.Write(_dir.Combine("aborted.trx"), [TrxFile.Fail("Ns.A", "X")], summaryOutcome: "Aborted"))));
         Assert.Null(Retry.FailedTests(Failed(clean, output: "Test Run Aborted.\nThe active test run was aborted. Reason: Test host process crashed")));
 
+        // Nobody can read how it ended.
+        Assert.Null(Retry.FailedTests(Failed(clean, output: "Fehler!      : Fehler:     1, erfolgreich:     0\n" + Remote.OtherLanguage)));
+
         // Timed out or lost: says nothing reliable about the tests.
         Assert.Null(Retry.FailedTests(Failed(clean, outcome: AttemptOutcome.TimedOut)));
         Assert.Null(Retry.FailedTests(Failed(clean, outcome: AttemptOutcome.HostLost)));
@@ -166,7 +171,25 @@ public sealed class RetrySelectionTests : IDisposable
     {
         var trx = TrxFile.Write(_dir.Combine("errors.trx"), [TrxFile.Fail("Ns.A", "X")], errors: 1);
         Assert.True(Trx.Load(trx).Aborted);
+        Assert.Equal(1, Trx.Load(trx).Unlisted);
         Assert.Null(Retry.FailedTests(Failed(trx)));
+    }
+
+    [Fact]
+    public void A_project_may_not_be_without_tests_in_all_its_shards()
+    {
+        var plan = new[] { new Shard("a", "A.csproj", "x", null), new Shard("b", "A.csproj", "y", null), new Shard("c", "C.csproj", "x", null) };
+        File.WriteAllText(_dir.Combine("none.trx"), Trx.Empty);
+        RunSummary Summarize(params int[] exitCodes) => Results.Summarize("r", "c", plan,
+            new ScheduleResult([.. plan.Zip(exitCodes, (s, e) => new ShardAttempt(s, "local", 1, AttemptOutcome.Passed, TimeSpan.Zero, e, _dir.Combine("none.trx"), null))], [], [], false),
+            TimeSpan.Zero, _dir.Path, []);
+        Assert.True(Summarize(8, 0, 0).Success);
+        Assert.True(Summarize(0, 0, 8).Success); // with a filter of the repository's own
+        var none = Summarize(8, 8, 0);
+        Assert.False(none.Success);
+        Assert.Equal(1, none.ExitCode);
+        Assert.Equal(["failed", "failed", "passed"], none.Shards.Select(s => s.Outcome));
+        Assert.Contains("no test ran in the 2 parts of A.csproj", none.Shards[0].Error);
     }
 
     [Fact]

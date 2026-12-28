@@ -26,11 +26,11 @@ public sealed class BashScript
     /// PATH (<c>command -p</c>), so this tool, installed as <c>flock</c> in ~/.dotnet/tools, cannot shadow it.
     /// </summary>
     private const string Portable = """
-        # Sets REPLACED to text $3 with every $1 as $2. Not ${text//token/"value"}: the bash 3.2 of macOS keeps those quotes.
+        # Sets __FLOCK_REPLACED to text $3 with every $1 as $2. Not ${text//token/"value"}: the bash 3.2 of macOS keeps those quotes.
         __flock_replace() {
-          local rest="$3"; REPLACED=""
-          while [[ "$rest" == *"$1"* ]]; do REPLACED="$REPLACED${rest%%"$1"*}$2"; rest="${rest#*"$1"}"; done
-          REPLACED="$REPLACED$rest"
+          local rest="$3"; __FLOCK_REPLACED=""
+          while [[ "$rest" == *"$1"* ]]; do __FLOCK_REPLACED="$__FLOCK_REPLACED${rest%%"$1"*}$2"; rest="${rest#*"$1"}"; done
+          __FLOCK_REPLACED="$__FLOCK_REPLACED$rest"
         }
         if [ "$(uname -s)" = Darwin ]; then
           command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }

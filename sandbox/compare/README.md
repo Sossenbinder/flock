@@ -1,6 +1,6 @@
 # Does flock report what `dotnet test` reports?
 
-Three scripts that try to show it does not. They need Python 3, the .NET SDK and an installed `flock`.
+Four scripts that try to show it does not. They need Python 3, the .NET SDK and an installed `flock`.
 
 ## `compare.py`: a repository, both ways
 
@@ -17,6 +17,45 @@ flaky, one whose name changes (random data, addresses) is compared by number. Th
 
 A repository from the internet runs its code during the build already. Compare those in a virtual machine or a container that holds no
 credentials; [`../vms`](../vms/README.md) starts three.
+
+### Compared so far
+
+In December 2026, on virtual machines with Linux and x64, each repository as it was then. "Same" means: every test with the same
+outcome and the same number of cases, and the same exit code, with every project whole, with every project split, and on a fleet of
+two machines.
+
+| Repository | Tests | Runs on | |
+| --- | --- | --- | --- |
+| Humanizer | 192,597 | xUnit v3, MTP | same |
+| NodaTime | 48,561 | NUnit | same, 10 fail in both |
+| MathNet.Numerics, `-f net8.0` | 22,529 | NUnit | same; when split, `[Explicit]` tests are not listed as skipped |
+| Newtonsoft.Json | 7,222 | NUnit | same, 12 fail in both |
+| SharpCompress, `-f net10.0` | 6,023 | xUnit v3, MTP | same |
+| Shouldly | 3,371 | xUnit v3 and TUnit, MTP | same |
+| Spectre.Console | 2,884 | xUnit | same |
+| NSubstitute, `-f net10.0` | 2,700 | NUnit | same; without `-f`, `dotnet test` fails on Linux and flock leaves .NET Framework out |
+| Tomlyn | 2,001 | NUnit, MSTest | same |
+| Scriban | 1,732 | NUnit | same, 1 fails in both |
+| FsUnit (F#) | 946 | NUnit, MSTest, xUnit v3 | same |
+| SmartEnum | 862 | xUnit | same |
+| Moq | 834 | xUnit | same |
+| SharpZipLib | 428 | NUnit | same; when split, 13 `[Explicit]` tests are not listed as skipped |
+| FsCheck (F#) | 366 | xUnit, NUnit, MSTest | same, red in both |
+| CliWrap | 142 | TUnit | same |
+| Visual Basic samples of dotnet/samples | 33 | MSTest, NUnit, xUnit | same |
+
+Kiota and Mapperly could not be compared: `dotnet test` itself does not get through them on the machine that was used, and flock's run
+is red as well.
+
+## `edges.py`: what test frameworks lose
+
+```sh
+sandbox/compare/edges.py /some/new/directory
+```
+
+Makes two small repositories and gives them to `compare.py`. One has NUnit tests with names that a filter loses (control characters,
+quotes, `[Explicit]`, inconclusive ones). The other has xUnit v3 tests that cannot even start; xUnit v3 3.2 writes a results file for
+them without naming them and ends with 0. CI runs it on every push.
 
 ## `steps.py`: always the code in the working tree
 

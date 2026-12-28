@@ -110,6 +110,7 @@ public static class TestCommand
         if (!File.Exists(selfIgnore))
             await File.WriteAllTextAsync(selfIgnore, "*\n", ct);
 
+        var repository = Git.RepositoryAsync(repoRoot, ct); // takes a moment with a long history, so next to the rest
         SnapshotResult snapshot;
         SchedulerOptions scheduling;
         string? baseRunsettings = null;
@@ -174,7 +175,7 @@ public static class TestCommand
             }
         }
 
-        var run = new RunContext(runId, plan, repoRoot, snapshot.Commit, localRunDir, baseRunsettings, envKey, envKeyError);
+        var run = new RunContext(runId, plan, repoRoot, snapshot.Commit, localRunDir, baseRunsettings, envKey, envKeyError, await repository);
 
         // The event log is written for every run, UI or not; nothing below depends on a UI process.
         using var events = RunEventLog.Create(o.StateDir ?? StateDir.Default, runId, repoRoot, plan.RepoName, Log);

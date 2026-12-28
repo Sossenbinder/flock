@@ -13,7 +13,7 @@ public sealed record MaterializeResult(int Written, int Kept, int Deleted, long 
 /// from the machine's <see cref="ContentStore"/>, touching only what changed: an unchanged file keeps its timestamp, so
 /// the next build stays incremental. What it wrote last time (id, size, timestamp per path) is kept next to the
 /// worktree in <c>wt-N.state</c>; a path that left the manifest is deleted. Build output stays; what the last run's tests
-/// left behind goes (<see cref="RecordBuilt"/>).
+/// left behind or changed goes (<see cref="RecordBuilt"/>).
 /// </summary>
 public static class Worktree
 {
@@ -103,10 +103,13 @@ public static class Worktree
         if (!File.Exists(BuiltPath(root)))
             return (0, 0);
         var built = File.ReadAllText(BuiltPath(root)).Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        // What they changed goes as well, for a build copies it again only when it is not there; not under a warm environment that runs here.
+        var before = File.GetLastWriteTimeUtc(BuiltPath(root));
+        var inUse = EnvironmentRunsIn(root);
         var (files, bytes) = (0, 0L);
         Walk(root, root, (file, relative) =>
         {
-            if (built.Contains(relative) || written.ContainsKey(relative))
+            if (written.ContainsKey(relative) || built.Contains(relative) && (inUse || file.LinkTarget is not null || file.LastWriteTimeUtc <= before))
                 return;
             try
             {
@@ -116,11 +119,33 @@ public static class Worktree
                 files++;
                 bytes += size;
             }
+            catch (UnauthorizedAccessException) when (MakeWritable(file.DirectoryName!)) { file.Delete(); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a container's file, owned by root: stays */ }
         });
         // Only now: an interrupted clean-up is finished by the next one. The build about to start makes its own list.
         File.Delete(BuiltPath(root));
         return (files, bytes);
+    }
+
+    private static bool EnvironmentRunsIn(string root)
+    {
+        var environments = Path.Combine(Path.GetDirectoryName(root)!, "env");
+        var name = $"{Path.GetFileName(Path.GetDirectoryName(root))}/{Path.GetFileName(root)}";
+        try { return Directory.Exists(environments) && Directory.GetDirectories(environments).Select(d => Path.Combine(d, "worktree")).Any(f => File.Exists(f) && File.ReadAllText(f).Trim() == name); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    /// <summary>A test may leave a folder nobody may write to.</summary>
+    private static bool MakeWritable(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+            return false;
+        try
+        {
+            File.SetUnixFileMode(directory, File.GetUnixFileMode(directory) | UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>Every file and symlink below <paramref name="dir"/> except in caches; never follows a symlink, skips what it may not read.</summary>

@@ -67,7 +67,10 @@ public sealed class Remote
         // session of its own, so nothing ever reused them: each build left up to one idle process of 100 MB per CPU.
         s.Line("export MSBUILDDISABLENODEREUSE=1");
         // flock reads what dotnet prints (errors, crashes, tests when there is no TRX).
-        s.Line("export DOTNET_CLI_UI_LANGUAGE=en");
+        s.Line("""
+            __FLOCK_LANGUAGE="${DOTNET_CLI_UI_LANGUAGE-}"
+            export DOTNET_CLI_UI_LANGUAGE=en
+            """);
 
         if (Host.Dotnet is { } dotnet)
         {
@@ -101,6 +104,9 @@ public sealed class Remote
 
     // ---------------------------------------------------------------- jobs (setsid + pidfile)
 
+    /// <summary>At the end of what a failed job printed, when <c>dotnet</c> did not speak English: flock cannot read it.</summary>
+    public const string OtherLanguage = "(dotnet printed this in another language than English, so a retry runs everything again)";
+
     /// <summary>Token in job command arguments that is replaced with the host's absolute run directory.</summary>
     public const string RunDirToken = "@FLOCK_RUN_DIR@";
 
@@ -116,14 +122,20 @@ public sealed class Remote
     /// <see cref="OperationCanceledException"/>. <paramref name="environment"/> is exported to the job.
     /// </summary>
     /// <param name="builds">The worktree the job builds in: marked until the build has come to its end (<see cref="StartWorktreeAsync"/>).</param>
+    /// <param name="ownLanguage">The job sees the language settings flock was started with: tests may look at them.</param>
     public async Task<JobResult> RunJobAsync(string runId, string job, string workDir, IReadOnlyList<string> command,
         IReadOnlyDictionary<string, string>? files, CancellationToken ct,
-        IReadOnlyDictionary<string, string>? environment = null, string? builds = null)
+        IReadOnlyDictionary<string, string>? environment = null, string? builds = null, bool ownLanguage = false)
     {
+        // Every variable here is called __FLOCK_…: the shell would hand a new value of LOG or JOB on to tests whose user exported one.
         var script = NewScript()
-            .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir).Var("BUILDS", builds ?? "")
-            .Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
-            .Array("CMD", command);
+            .Var("__FLOCK_RUN_ID", runId).Var("__FLOCK_JOB", job).Var("__FLOCK_WORKDIR", workDir).Var("__FLOCK_BUILDS", builds ?? "")
+            .Var("__FLOCK_RUN_DIR_TOKEN", RunDirToken).Var("__FLOCK_HOME_TOKEN", FlockHomeToken)
+            .Array("__FLOCK_CMD", command);
+        if (ownLanguage)
+            script.Var("__FLOCK_OTHER", OtherLanguage).Line("""
+                if [ -n "$__FLOCK_LANGUAGE" ]; then DOTNET_CLI_UI_LANGUAGE="$__FLOCK_LANGUAGE"; else unset DOTNET_CLI_UI_LANGUAGE; fi
+                """);
         foreach (var (name, value) in environment ?? new Dictionary<string, string>())
         {
             if (!EnvFile.IsValidVariableName(name))
@@ -133,10 +145,10 @@ public sealed class Remote
         script
             .Line("""
                 __flock_exit() { echo "__FLOCK_JOB_EXIT=$1"; exit "$1"; }
-                RUN_DIR="$FLOCK_HOME/runs/$RUN_ID"
-                mkdir -p "$RUN_DIR" || __flock_exit 96
-                PIDFILE="$RUN_DIR/$JOB.pid"; CANCEL="$RUN_DIR/$JOB.cancel"; LOG="$RUN_DIR/$JOB.log"
-                [ -e "$CANCEL" ] && __flock_exit 143
+                __FLOCK_RUN_DIR="$FLOCK_HOME/runs/$__FLOCK_RUN_ID"
+                mkdir -p "$__FLOCK_RUN_DIR" || __flock_exit 96
+                __FLOCK_PIDFILE="$__FLOCK_RUN_DIR/$__FLOCK_JOB.pid"; __FLOCK_CANCEL="$__FLOCK_RUN_DIR/$__FLOCK_JOB.cancel"; __FLOCK_LOG="$__FLOCK_RUN_DIR/$__FLOCK_JOB.log"
+                [ -e "$__FLOCK_CANCEL" ] && __flock_exit 143
                 # When memory runs out, the kernel takes the tests before the agent, the desktop or anything else here.
                 [ "$(cat /proc/self/oom_score_adj 2>/dev/null || echo 1000)" -ge 500 ] || echo 500 2>/dev/null > /proc/self/oom_score_adj || true
                 """);
@@ -145,40 +157,43 @@ public sealed class Remote
             if (!PlanParser.SafeName().IsMatch(name))
                 throw new ArgumentException($"unsafe job file name '{name}'", nameof(files));
             // Content is decoded by builtins and a pipe, never passed as an exec argument (ARG_MAX/MAX_ARG_STRLEN).
-            script.Var("FLOCK_FILE", name)
-                .Line("__flock_d '" + BashScript.B64(content) + "' > \"$RUN_DIR/$FLOCK_FILE\" || __flock_exit 95");
+            script.Var("__FLOCK_FILE", name)
+                .Line("__flock_d '" + BashScript.B64(content) + "' > \"$__FLOCK_RUN_DIR/$__FLOCK_FILE\" || __flock_exit 95");
         }
         script.Line("""
-                cd "$FLOCK_HOME/$WORKDIR" || __flock_exit 97
-                i=0
-                while [ "$i" -lt "${#CMD[@]}" ]; do
-                  __flock_replace "$RUN_DIR_TOKEN" "$RUN_DIR" "${CMD[$i]}"
-                  __flock_replace "$FLOCK_HOME_TOKEN" "$FLOCK_HOME" "$REPLACED"
-                  CMD[$i]="$REPLACED"; i=$((i + 1))
+                cd "$FLOCK_HOME/$__FLOCK_WORKDIR" || __flock_exit 97
+                __FLOCK_I=0
+                while [ "$__FLOCK_I" -lt "${#__FLOCK_CMD[@]}" ]; do
+                  __flock_replace "$__FLOCK_RUN_DIR_TOKEN" "$__FLOCK_RUN_DIR" "${__FLOCK_CMD[$__FLOCK_I]}"
+                  __flock_replace "$__FLOCK_HOME_TOKEN" "$FLOCK_HOME" "$__FLOCK_REPLACED"
+                  __FLOCK_CMD[$__FLOCK_I]="$__FLOCK_REPLACED"; __FLOCK_I=$((__FLOCK_I + 1))
                 done
-                MARK=
-                if [ -n "$BUILDS" ]; then
-                  MARK="$FLOCK_HOME/$BUILDS.unfinished.$RUN_ID.$JOB"
-                  echo "$PIDFILE" > "$MARK" || __flock_exit 95
+                __FLOCK_MARK=
+                if [ -n "$__FLOCK_BUILDS" ]; then
+                  __FLOCK_MARK="$FLOCK_HOME/$__FLOCK_BUILDS.unfinished.$__FLOCK_RUN_ID.$__FLOCK_JOB"
+                  echo "$__FLOCK_PIDFILE" > "$__FLOCK_MARK" || __flock_exit 95
                 fi
                 # A shell starts background commands with SIGINT and SIGQUIT ignored, and everything below them inherits that:
                 # tests that interrupt a child process would fail here and pass under a plain dotnet test.
                 ( trap - INT QUIT
                   __flock_setsid bash -c 'echo $$ > "$1"; [ -e "$2" ] && exit 143; shift 2; exec "$@"' flock-job \
-                    "$PIDFILE" "$CANCEL" "${CMD[@]}" ) > "$LOG" 2>&1 < /dev/null &
-                FLOCK_CHILD=$!
-                wait "$FLOCK_CHILD"; FLOCK_RC=$?
-                rm -f "$PIDFILE"
+                    "$__FLOCK_PIDFILE" "$__FLOCK_CANCEL" "${__FLOCK_CMD[@]}" ) > "$__FLOCK_LOG" 2>&1 < /dev/null &
+                __FLOCK_CHILD=$!
+                wait "$__FLOCK_CHILD"; __FLOCK_RC=$?
+                rm -f "$__FLOCK_PIDFILE"
                 # Compilers and NuGet write nothing half when they find an error. After any other one (a tool the build starts was
                 # killed or failed, the disk is full) a file may be there that the next build takes for finished.
-                if [ -n "$MARK" ]; then
-                  SOUND=': error (CS|FS|BC|RZ|NU|NETSDK|CA|IDE|SYSLIB)[0-9]+|: error MSB(1003|1009|4019|4025|4236)' # those: it could not begin
-                  if [ "$FLOCK_RC" -eq 0 ] || { [ "$FLOCK_RC" -lt 128 ] && [ ! -e "$CANCEL" ] && grep -qE "$SOUND" "$LOG" \
-                      && ! grep -E ': error ' "$LOG" | grep -qvE "$SOUND" && ! grep -q 'No space left on device' "$LOG"; }; then rm -f "$MARK"
+                if [ -n "$__FLOCK_MARK" ]; then
+                  __FLOCK_SOUND=': error (CS|FS|BC|RZ|NU|NETSDK|CA|IDE|SYSLIB)[0-9]+|: error MSB(1003|1009|4019|4025|4236)' # those: it could not begin
+                  if [ "$__FLOCK_RC" -eq 0 ] || { [ "$__FLOCK_RC" -lt 128 ] && [ ! -e "$__FLOCK_CANCEL" ] && grep -qE "$__FLOCK_SOUND" "$__FLOCK_LOG" \
+                      && ! grep -E ': error ' "$__FLOCK_LOG" | grep -qvE "$__FLOCK_SOUND" && ! grep -q 'No space left on device' "$__FLOCK_LOG"; }; then rm -f "$__FLOCK_MARK"
                   else echo __FLOCK_JOB_UNFINISHED; fi
                 fi
-                [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG" >&2
-                __flock_exit "$FLOCK_RC"
+                if [ "$__FLOCK_RC" -ne 0 ]; then
+                  tail -n 80 "$__FLOCK_LOG" >&2
+                  case "${DOTNET_CLI_UI_LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in ''|C|C.*|POSIX|en*) ;; *) echo "${__FLOCK_OTHER-}" >&2 ;; esac
+                fi
+                __flock_exit "$__FLOCK_RC"
                 """);
 
         // The local ssh/bash process is only killed after the remote job has been killed (or after a grace period),
@@ -361,14 +376,17 @@ public sealed class Remote
     /// It is deleted, too, when the last run was cut off while it wrote files or built there (<c>wt-N.unfinished.*</c>). NuGet, killed
     /// between its two files, takes the packages of one version for those of the next; a source file nobody listed yet would
     /// be compiled into every later build.
+    /// And it is deleted when another repository was there: they share it when their folders have the same name, and what one built would
+    /// stay among the other's output.
     /// Returns why it was deleted (null: it was not), and the machine's clock to compare with <see cref="ClockAsync"/> after the build.
     /// </summary>
     /// <param name="now">For tests: what counts as now.</param>
-    public async Task<(string? Deleted, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct, DateTimeOffset? now = null)
+    /// <param name="repository">Tells one repository from another (<see cref="Git.RepositoryAsync"/>).</param>
+    public async Task<(string? Deleted, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct, DateTimeOffset? now = null, string? repository = null)
     {
         var before = await ClockAsync(ct);
         // Moved away first: what cannot be deleted (files a container wrote as root) must not stay in the way of the next checkout.
-        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Var("NOW", now?.ToLocalTime().ToString("yyyyMMddHHmm.ss", System.Globalization.CultureInfo.InvariantCulture) ?? "").Line("""
+        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Var("REPOSITORY", repository ?? "").Var("NOW", now?.ToLocalTime().ToString("yyyyMMddHHmm.ss", System.Globalization.CultureInfo.InvariantCulture) ?? "").Line("""
             WT="$FLOCK_HOME/$WORKDIR"
             for OLD in "$WT".old.*; do [ -e "$OLD" ] && rm -rf -- "$OLD" 2>/dev/null; done
             UNFINISHED=; ROOT="$(cd -P "$WT" 2>/dev/null && pwd)"
@@ -382,21 +400,24 @@ public sealed class Remote
               CWD="$(readlink "/proc/$PID/cwd" 2>/dev/null || lsof -a -p "$PID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" # macOS has no /proc
               case "$CWD/" in "$ROOT"/*) kill -KILL -- "-$PID" 2>/dev/null; sleep 1 ;; esac
             done
+            OTHER=; [ -z "$REPOSITORY" ] || [ ! -f "$WT.repository" ] || [ "$(cat "$WT.repository")" = "$REPOSITORY" ] || OTHER=1
+            [ -z "$REPOSITORY" ] || echo "$REPOSITORY" > "$WT.repository" || exit 1
             [ -d "$WT" ] || { rm -f -- "$WT".unfinished.*; exit 0; }
             : > "$WT.now" || exit 1
             [ -z "$NOW" ] || touch -t "$NOW" "$WT.now" || exit 1
             WRITTEN=-cnewer; find "$WT.now" -cnewer "$WT.now" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
             FUTURE="$(find "$WT" -name node_modules -prune -o -type f "$WRITTEN" "$WT.now" -print 2>/dev/null | head -n 1)"
             rm -f "$WT.now"
-            [ -n "$ANEW$FUTURE$UNFINISHED" ] || exit 0
+            [ -n "$ANEW$FUTURE$UNFINISHED$OTHER" ] || exit 0
             mv -- "$WT" "$WT.old.$$" || exit 1
-            rm -rf -- "$WT.state" "$WT.built" "$WT.links" "$WT".unfinished.*
+            rm -rf -- "$WT.state" "$WT.built" "$WT.files" "$WT.links" "$WT".unfinished.*
             rm -rf -- "$WT.old.$$" 2>/dev/null
             # What a warm environment serves from there is gone: it starts again.
             for FROM in "${WT%/*}"/env/*/worktree; do
               [ -f "$FROM" ] && [ "$(cat "$FROM")" = "$WORKDIR" ] && rm -f -- "$FROM" "${FROM%/*}/env.json"
             done
-            if [ -n "$UNFINISHED" ]; then printf 'the last run was cut off while it wrote or built here'
+            if [ -n "$OTHER" ]; then printf 'another repository in a folder of the same name was tested here before (repoName in .flock.json gives one a place of its own)'
+            elif [ -n "$UNFINISHED" ]; then printf 'the last run was cut off while it wrote or built here'
             elif [ -n "$FUTURE" ]; then printf '%s' "${FUTURE#"$WT/"} is from the future: this machine's clock was set back since the last run"; fi
             """), ct);
         if (!r.Ok)
@@ -430,6 +451,25 @@ public sealed class Remote
             && double.TryParse(now, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.TryParse(up, System.Globalization.CultureInfo.InvariantCulture, out var u) ? n - u : null, 0);
     }
 
+    /// <summary>The files below the current directory without those that are caches, whoever wrote them (<c>Fleet.Worktree</c>).</summary>
+    private const string FilesOfWorktree = """
+        __flock_files() { find . \( -name obj -o -name node_modules -o -name '.?*' \) -prune -o \( -type f -o -type l \) "$@" -print; }
+        """;
+
+    /// <summary>
+    /// Notes which files are there once everything is built and before the first test starts; the next <see cref="CheckoutAsync"/> deletes
+    /// what has appeared since.
+    /// </summary>
+    public async Task RecordBuiltAsync(string workDir, CancellationToken ct)
+    {
+        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Line(FilesOfWorktree).Line("""
+            WT="$FLOCK_HOME/$WORKDIR"
+            cd "$WT" && __flock_files > "$WT.files.new" && mv -f "$WT.files.new" "$WT.files"
+            """), ct);
+        if (!r.Ok)
+            throw new InvalidOperationException($"could not list what was built: {r.ErrorText}");
+    }
+
     /// <summary>
     /// Checks out <paramref name="sha"/> detached in worktree <c>wt-&lt;index&gt;</c>, creating it on first use. MSBuild sees a
     /// linked file with the timestamp of the link, so a link is then made as new as its file, and what lies in a linked directory
@@ -437,14 +477,29 @@ public sealed class Remote
     /// </summary>
     public async Task<ScriptResult> CheckoutAsync(string repo, int index, string sha, CancellationToken ct)
     {
-        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line("""
+        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line(FilesOfWorktree).Line("""
             BASE="$FLOCK_HOME/$REPO"; MIRROR="$BASE/mirror.git"; WT="$BASE/$WT_NAME"
             : > "$WT.unfinished.files" || exit 1
             # An agent on this machine makes a repository of its own there.
             if [ -e "$WT/.git" ] && [ "$(cd "$WT" && cd -P "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd)" = "$(cd -P "$MIRROR" && pwd)" ]; then
-              git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
+              if [ -f "$WT.files" ]; then
+                # What the last run's tests left here goes, as Fleet.Worktree does it: a test that looks for a file finds the one from last time.
+                (cd "$WT" && __flock_files | awk 'NR == FNR { built[$0]; next } !($0 in built)' "$WT.files" - > "$WT.left") || exit 1
+                # And what they changed, for a build copies it again only when it is not there; not under a warm environment that runs here.
+                IN_USE=; for FROM in "$BASE"/env/*/worktree; do [ -f "$FROM" ] && [ "$(cat "$FROM")" = "$REPO/$WT_NAME" ] && IN_USE=1; done
+                [ -n "$IN_USE" ] || (cd "$WT" && __flock_files -newer "$WT.files" >> "$WT.left")
+                while IFS= read -r LEFT; do [ -w "$WT/${LEFT%/*}" ] || chmod u+rwx "$WT/${LEFT%/*}"; rm -f -- "$WT/$LEFT"; done < "$WT.left"
+                sed 's|/[^/]*$||' "$WT.left" | sort -ru | while IFS= read -r DIR; do
+                  while [ "$DIR" != . ] && rmdir "$WT/$DIR" 2>/dev/null; do DIR="${DIR%/*}"; done
+                done
+                rm -f "$WT.left" "$WT.files"
+              fi
+              git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || {
+                chmod -R u+rwX "$WT" # a test left a folder nobody may write to
+                git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
+              }
             else
-              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.links"
+              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.files" "$WT.links"
               git -C "$MIRROR" worktree prune
               git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA" || exit 1
             fi

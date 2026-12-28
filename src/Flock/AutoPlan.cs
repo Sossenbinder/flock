@@ -234,7 +234,7 @@ public static class AutoPlan
                 continue;
             }
             count = bins.Length;
-            var rest = bins.OrderBy(b => b.classes.Count).Last();
+            var rest = bins.FirstOrDefault(b => b.classes.Any(Unlistable)) is { classes: not null } odd ? odd : bins.OrderBy(b => b.classes.Count).Last();
             var listed = bins.Where(b => !ReferenceEquals(b.classes, rest.classes)).ToList();
             var n = 0;
             foreach (var b in listed)
@@ -291,6 +291,12 @@ public static class AutoPlan
 
     public static bool RunsHere(string framework) => Regex.IsMatch(framework, @"^net(coreapp)?\d+\.\d+(-linux.*)?$", RegexOptions.IgnoreCase);
 
+    /// <summary>
+    /// Fixtures whose names NUnit's filter cannot take apart, <c>TestFixture(TestName = "Fast path")</c> or one with a quote in its arguments.
+    /// They stay together (<see cref="ClassGroups"/>) in the shard of what the others do not list, so no filter names them.
+    /// </summary>
+    private static bool Unlistable(string className) => className.Any(c => c is '"' or '\\' || char.IsWhiteSpace(c) || char.IsControl(c));
+
     private static string Combine(string? baseFilter, string part) => baseFilter is null ? part : $"({baseFilter})&({part})";
 
     /// <summary>
@@ -304,7 +310,7 @@ public static class AutoPlan
         for (var i = 0; i < classes.Count; i++)
             for (var j = 0; j < classes.Count; j++)
                 // VSTest's ~ compares without case.
-                if (i != j && (classes[j] + ".").Contains(classes[i] + ".", StringComparison.OrdinalIgnoreCase))
+                if (i != j && (Unlistable(classes[i]) && Unlistable(classes[j]) || (classes[j] + ".").Contains(classes[i] + ".", StringComparison.OrdinalIgnoreCase)))
                     parent[Find(i)] = Find(j);
         return Enumerable.Range(0, classes.Count).GroupBy(Find)
             .Select(g => (IReadOnlyList<string>)g.Select(i => classes[i]).Order(StringComparer.Ordinal).ToList())

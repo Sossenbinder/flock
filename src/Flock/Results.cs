@@ -23,7 +23,11 @@ public sealed record TestCaseResult(string Name, string? ClassName, string Outco
 /// <see cref="Tests"/>.
 /// </param>
 /// <param name="Adapter">What ran the tests, as the TRX names it (<c>executor://…/xunit.v3/3.2.2</c>).</param>
-public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests, bool Aborted = false, string? Adapter = null)
+/// <param name="Unlisted">
+/// How many errors it counts without naming them. xUnit v3 3.2, asked for a results file, leaves out a theory without data or a
+/// test whose arguments do not fit, ends with exit code 0, and says so nowhere else.
+/// </param>
+public sealed record TrxReport(IReadOnlyList<TestCaseResult> Tests, bool Aborted = false, string? Adapter = null, int Unlisted = 0)
 {
     public int Passed => Tests.Count(t => t.Outcome == "Passed");
     public int Failed => Tests.Count(t => IsFailure(t.Outcome));
@@ -107,14 +111,15 @@ public static partial class Trx
         }
 
         var summary = root.Element(ns + "ResultSummary");
+        // xUnit v3 on Microsoft.Testing.Platform only counts what went wrong outside a test (a fixture's Dispose).
+        var unlisted = ((int?)summary?.Element(ns + "Counters")?.Attribute("error") ?? 0) - tests.Count(t => t.Outcome == "Error");
         var aborted = (string?)summary?.Attribute("outcome") == "Aborted"
             || (int?)summary?.Element(ns + "Counters")?.Attribute("aborted") > 0
-            // xUnit v3 on Microsoft.Testing.Platform only counts what went wrong outside a test (a fixture's Dispose).
-            || (int?)summary?.Element(ns + "Counters")?.Attribute("error") > tests.Count(t => t.Outcome == "Error")
+            || unlisted > 0
             || summary?.Descendants(ns + "RunInfo").Any(i =>
                 (string?)i.Attribute("outcome") == "Error" ? EndedEarly(i.Value) : AbortedMarker().IsMatch(i.Value)) == true
             || summary?.Element(ns + "Output")?.Element(ns + "StdOut")?.Value is { } stdout && AbortedMarker().IsMatch(stdout);
-        return new TrxReport(tests, aborted, root.Descendants(ns + "TestMethod").Select(m => (string?)m.Attribute("adapterTypeName")).FirstOrDefault());
+        return new TrxReport(tests, aborted, root.Descendants(ns + "TestMethod").Select(m => (string?)m.Attribute("adapterTypeName")).FirstOrDefault(), Math.Max(0, unlisted));
     }
 
     /// <summary>Written by TUnit, as its TRX names the adapter.</summary>
@@ -248,6 +253,15 @@ public static class Results
                 failedTests.AddRange(results.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message, t.ClassName)));
             if (results is not null)
                 flakyTests.AddRange(results.Flaky.Select(t => new FlakyTest(final.Shard.Id, t.Name, t.ClassName)));
+        }
+
+        // A shard may find none of its tests, a project may not: `dotnet test` fails for it.
+        foreach (var parts in plan.GroupBy(s => (s.Project, s.Framework)).Where(g => g.Count() > 1))
+        {
+            var ids = parts.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            var of = shards.Where(s => ids.Contains(s.Id)).ToList();
+            if (of.Count == ids.Count && of.All(s => s is { Outcome: "passed", ExitCode: ShardExecution.NoTests }))
+                shards = [.. shards.Select(s => ids.Contains(s.Id) ? s with { Outcome = "failed", Error = $"no test ran in the {of.Count} parts of {s.Project}{Shard.FrameworkSuffix(parts.Key.Framework)}; {ShardExecution.NoTestsFails}" } : s)];
         }
 
         var success = schedule.AllPassed(plan) && shards.All(s => s.Outcome == "passed");

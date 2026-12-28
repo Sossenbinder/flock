@@ -296,6 +296,101 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_the_last_runs_tests_left_in_a_checkout_or_changed_is_gone_before_the_next()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        await File.WriteAllTextAsync(repo.Combine(".gitignore"), "bin/\nobj/\n", Ct);
+        await File.WriteAllTextAsync(repo.Combine("a.txt"), "one\n", Ct);
+        var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+        await _remote.EnsureMirrorAsync("shop", Ct);
+        await _remote.PushAsync(repo.Path, "shop", commit, "run", Ct);
+        var wt = _home.Combine("shop", "wt-0");
+        void Write(string file, string text = "x")
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(wt, file))!);
+            File.WriteAllText(Path.Combine(wt, file), text);
+        }
+        string[] Left() => [.. Directory.EnumerateFiles(wt, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(wt, f)).Where(f => f != ".git").Order(StringComparer.Ordinal)];
+        async Task CheckoutAsync() => Assert.True((await _remote.CheckoutAsync("shop", 0, commit, Ct)).Ok);
+
+        await CheckoutAsync();
+        Write("bin/a.dll");
+        Write("bin/data 1.txt");
+        Write("obj/a.cache");
+        await _remote.RecordBuiltAsync("shop/wt-0", Ct);
+        await Task.Delay(20, Ct);
+        Write("bin/report.html");
+        Write("bin/out put/deep/video.ts");
+        Write("bin/data 1.txt", "changed");
+        Write("obj/later.cache");
+        var locked = Path.Combine(wt, "bin", "out put", "deep");
+        File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        await CheckoutAsync();
+        Assert.Equal([".gitignore", "a.txt", "bin/a.dll", "obj/a.cache", "obj/later.cache"], Left());
+        Assert.False(Directory.Exists(Path.Combine(wt, "bin", "out put")));
+
+        // A build that did not get as far as the tests: nothing is known.
+        Write("bin/half.dll");
+        await CheckoutAsync();
+        Assert.Contains("bin/half.dll", Left());
+
+        // A warm environment runs here: it may have changed its own files.
+        Directory.CreateDirectory(_home.Combine("shop", "env", "key"));
+        File.WriteAllText(_home.Combine("shop", "env", "key", "worktree"), "shop/wt-0\n");
+        await _remote.RecordBuiltAsync("shop/wt-0", Ct);
+        await Task.Delay(20, Ct);
+        Write("bin/half.dll", "changed");
+        Write("bin/report.html");
+        await CheckoutAsync();
+        Assert.Contains("bin/half.dll", Left());
+        Assert.DoesNotContain("bin/report.html", Left());
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Another_repository_of_the_same_name_does_not_build_on_the_output_of_the_first()
+    {
+        var wt = _home.Combine("shop", "wt-0");
+        async Task<string?> DeletedAsync(string? repository)
+        {
+            Directory.CreateDirectory(wt);
+            return (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct, repository: repository)).Deleted;
+        }
+        Assert.Null(await DeletedAsync("one"));
+        Assert.Null(await DeletedAsync("one"));
+        Assert.Null(await DeletedAsync(null)); // a shallow clone: nobody knows
+        Assert.Contains("another repository", await DeletedAsync("two"));
+        Assert.False(Directory.Exists(wt));
+        Assert.Null(await DeletedAsync("two"));
+
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        Assert.Null(await Git.RepositoryAsync(repo.Path, Ct));
+        foreach (var message in new[] { "first", "second" })
+            await Git.RunAsync(repo.Path, ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", message], Ct);
+        Assert.Equal(await Git.RunAsync(repo.Path, ["rev-parse", "HEAD~1"], Ct), await Git.RepositoryAsync(repo.Path, Ct));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Tests_see_the_variables_and_the_language_of_their_user()
+    {
+        string[] names = ["LOG", "JOB", "WORKDIR", "RUN_ID", "RUN_DIR", "CMD", "MARK", "BUILDS", "CANCEL", "PIDFILE", "REPLACED", "i"];
+        var environment = names.ToDictionary(n => n, _ => "mine");
+        async Task<string> SeesAsync(bool ownLanguage, string script)
+        {
+            Assert.Equal(0, (await _remote.RunJobAsync("run", "local.see", ".", ["sh", "-c", script], null, Ct, environment, ownLanguage: ownLanguage)).ExitCode);
+            return File.ReadAllText(_home.Combine("runs", "run", "local.see.log")).Trim();
+        }
+        Assert.Equal(string.Join('\n', names.Select(_ => "mine")), await SeesAsync(true, $"printenv {string.Join(' ', names)}"));
+        Assert.Equal(Environment.GetEnvironmentVariable("DOTNET_CLI_UI_LANGUAGE") ?? "none", await SeesAsync(true, "echo ${DOTNET_CLI_UI_LANGUAGE-none}"));
+        Assert.Equal("en", await SeesAsync(false, "echo $DOTNET_CLI_UI_LANGUAGE"));
+
+        environment["LC_ALL"] = "de_DE.UTF-8";
+        Assert.EndsWith(Remote.OtherLanguage, (await _remote.RunJobAsync("run", "local.see", ".", ["false"], null, Ct, environment, ownLanguage: true)).OutputTail);
+        Assert.DoesNotContain(Remote.OtherLanguage, (await _remote.RunJobAsync("run", "local.see", ".", ["false"], null, Ct, environment)).OutputTail);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_checkout_makes_what_changed_newer_than_the_last_build_also_behind_links()
     {
         var repo = _home.Combine("src");

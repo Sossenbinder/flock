@@ -62,6 +62,20 @@ public static class Git
         return r.StandardOutput;
     }
 
+    /// <summary>
+    /// The repository's first commit, the same in every clone: it tells apart two whose folders have the same name, which then share a
+    /// place on every machine. Null when nobody can tell (a shallow clone, no commit yet).
+    /// </summary>
+    public static async Task<string?> RepositoryAsync(string repoRoot, CancellationToken ct)
+    {
+        try
+        {
+            return await RunAsync(repoRoot, ["rev-parse", "--is-shallow-repository"], ct) != "false" ? null
+                : (await RunAsync(repoRoot, ["rev-list", "--max-parents=0", "HEAD"], ct)).Split('\n').Min(StringComparer.Ordinal);
+        }
+        catch (GitException) { return null; }
+    }
+
     public static async Task<string> TopLevelAsync(string dir, CancellationToken ct) =>
         await RunAsync(dir, ["rev-parse", "--show-toplevel"], ct);
 }

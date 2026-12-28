@@ -196,6 +196,21 @@ public sealed class WorktreeTests : IDisposable
         Assert.False(Path.Exists(Path.Combine(Wt, "src", "bin", "out")));
         Assert.True(File.Exists(_dir.Combine("outside", "precious")));
         Assert.True(Has("src/a.cs") && Has("src/bin/a.dll") && Has("src/bin/keep/data.json") && Has("src/obj/later.cache") && Has("web/node_modules/pkg/index.js") && Has("web/.next/server/page.js"));
+
+        // What they changed goes as well, for the build copies it anew; unless a warm environment runs here.
+        Worktree.RecordBuilt(Wt);
+        await Task.Delay(20);
+        Write("src/bin/keep/data.json", "changed");
+        Assert.Equal(1, (await Apply(snapshot)).Leftovers);
+        Assert.False(Has("src/bin/keep/data.json"));
+        Write("src/bin/keep/data.json");
+        Worktree.RecordBuilt(Wt);
+        await Task.Delay(20);
+        Write("src/bin/keep/data.json", "changed");
+        var environment = Path.Combine(Path.GetDirectoryName(Wt)!, "env", "key");
+        Directory.CreateDirectory(environment);
+        File.WriteAllText(Path.Combine(environment, "worktree"), $"{Path.GetFileName(Path.GetDirectoryName(Wt))}/{Path.GetFileName(Wt)}\n");
+        Assert.Equal(0, (await Apply(snapshot)).Leftovers);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

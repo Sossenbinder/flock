@@ -12,7 +12,8 @@ public sealed record RunContext(
     string LocalRunDir,
     string? BaseRunsettings,
     string? EnvKey = null,
-    string? EnvKeyError = null);
+    string? EnvKeyError = null,
+    string? Repository = null);
 
 /// <summary>Host-side work for one run: worktree lock, push, checkout, build, and shard attempts.</summary>
 /// <param name="prepareWorktree">
@@ -106,6 +107,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             if (sound)
             {
                 _envVariables = await envTask;
+                if (prepareWorktree is null) // else the agent does it, once it has installed what the tests need
+                    await remote.RecordBuiltAsync(WorkDir, ct);
                 return true;
             }
             if (!whole && ++cutOff > 6)
@@ -147,7 +150,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// <summary>The run's files into the worktree. Returns the machine's clock from before.</summary>
     private async Task<Remote.ClockReading> WriteWorktreeAsync(bool anew, CancellationToken ct)
     {
-        var (deleted, clock) = await remote.StartWorktreeAsync(WorkDir, anew, ct);
+        var (deleted, clock) = await remote.StartWorktreeAsync(WorkDir, anew, ct, repository: run.Repository);
         if (deleted is not null && !anew)
             log($"[{Name}] {deleted}, so everything is built again");
         var written = prepareWorktree is not null ? await prepareWorktree(_lease!.Index, ct) : await remote.CheckoutAsync(Repo, _lease!.Index, run.Commit, ct);
@@ -427,11 +430,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         var app = _testApps?.GetValueOrDefault(shard.Project);
         IReadOnlyList<string> command;
         IReadOnlyDictionary<string, string>? files;
+        bool noTestsFails;
         try
         {
             var settings = run.BaseRunsettings;
             if (run.Plan.Runsettings is null && shard.Filter is not null && app is null) // Microsoft.Testing.Platform does not look at them
                 settings = await OwnRunsettingsAsync(shard.Project, shard.Framework, ct);
+            noTestsFails = RunSettings.NoTestsFails(settings);
             var here = shard with { Project = At(shard.Project).Project };
             var planned = run.Plan.Runsettings is { } named ? string.Concat(Enumerable.Repeat("../", At(shard.Project).Dir.Count(c => c == '/') - WorkDir.Count(c => c == '/'))) + named : null;
             (command, files) = app is null
@@ -446,7 +451,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         if (app is { Trx: false }) // its output is read
             environment = new Dictionary<string, string>(environment, StringComparer.Ordinal) { ["DOTNET_CLI_UI_LANGUAGE"] = "en" };
 
-        var result = await remote.RunJobAsync(run.RunId, job, At(shard.Project).Dir, command, files, ct, environment);
+        var result = await remote.RunJobAsync(run.RunId, job, At(shard.Project).Dir, command, files, ct, environment, ownLanguage: true);
         if (result.HostLost)
             throw new HostLostException(result.OutputTail);
 
@@ -458,7 +463,20 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             return new ShardExecution(result.ExitCode, null, missing) { CannotRunHere = true };
         if (result.ExitCode == 0 && !fetched && (app is null ? await WhyNoResultsAsync(shard, job, localTrx, ct) : NoResultsFile) is { } why)
             return new ShardExecution(0, null, why) { ResultsMissing = true };
-        return new ShardExecution(result.ExitCode, fetched || result.ExitCode == 0 ? localTrx : null, result.ExitCode == 0 ? null : result.OutputTail);
+        if (result.ExitCode == 0 && Unlisted(localTrx) is > 0 and var unlisted)
+            return new ShardExecution(0, localTrx, $"dotnet test ended with exit code 0, but its results file counts {Scheduler.Plural(unlisted, "error")} that it does not name. " +
+                "xUnit.net v3 3.2 does this for a theory without data or a test whose arguments do not fit: without a results file (dotnet test) it shows them, and version 4 always does") { ResultsMissing = true };
+        var exit = result.ExitCode;
+        if (shard.Filter is not null && (exit == ShardExecution.NoTests && app is not null || exit == 0 && app is null && noTestsFails && NoResults(localTrx)))
+        {
+            // The project's classes in this shard are gone, or skipped. Microsoft.Testing.Platform may write no results then.
+            if (!fetched)
+                await File.WriteAllTextAsync(localTrx, Trx.Empty, ct);
+            return NothingRan(localTrx) ? new ShardExecution(ShardExecution.NoTests, localTrx, null) : new ShardExecution(1, localTrx, result.OutputTail);
+        }
+        if (exit == ShardExecution.NoTests) // a whole project without tests
+            return new ShardExecution(1, fetched ? localTrx : null, ShardExecution.NoTestsFails + "\n" + result.OutputTail);
+        return new ShardExecution(exit, fetched || exit == 0 ? localTrx : null, exit == 0 ? null : result.OutputTail);
     }
 
     /// <summary>Why a shard is no pass although <c>dotnet test</c> ended with 0.</summary>
@@ -535,6 +553,18 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             _ownRunsettings.TryRemove((project, framework), out _); // a cancelled or failed answer is not kept
             throw;
         }
+    }
+
+    private static int Unlisted(string trx)
+    {
+        try { return Trx.Load(trx).Unlisted; }
+        catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { return 0; } // Results says that it cannot be read
+    }
+
+    private static bool NothingRan(string trx)
+    {
+        try { return Trx.Load(trx) is { Passed: 0, Failed: 0, Aborted: false }; }
+        catch (Exception ex) when (ex is IOException or FormatException or System.Xml.XmlException) { return false; }
     }
 
     private static bool NoResults(string? trx)

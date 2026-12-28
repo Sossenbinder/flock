@@ -219,7 +219,7 @@ public sealed partial class AgentWorker(
         logger.LogInformation("run {RunId}: joined ({Repo}, commit {Commit}, {Shards} shards)", spec.RunId, plan.RepoName, spec.Commit[..12], plan.Shards.Count);
         var remote = new Remote(new HostConfig(Name, null, options.Slots, options.Dotnet), options.FlockHome);
         var context = new RunContext(spec.RunId, plan, RepoRoot: "", spec.Commit, Path.Combine(options.ResultsDir, spec.RunId),
-            spec.BaseRunsettings, spec.EnvKey, spec.EnvKeyError);
+            spec.BaseRunsettings, spec.EnvKey, spec.EnvKeyError, spec.Repository);
         await using var sink = new GrainEventSink(run, logger);
         var extra = new Dictionary<string, string>(StringComparer.Ordinal) { ["FLOCK_AGENT"] = Name };
         var prep = new PrepareTimes();

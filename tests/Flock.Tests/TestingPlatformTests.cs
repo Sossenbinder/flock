@@ -22,17 +22,27 @@ public sealed class TestingPlatformTests
     }
 
     [Fact]
+    public void The_assertions_of_xunit_alone_make_no_xunit_project()
+    {
+        var pattern = new System.Text.RegularExpressions.Regex(TestingPlatform.PackagePattern);
+        Assert.DoesNotMatch(pattern, "\"xunit.v3.assert/3.2.2\"");
+        Assert.DoesNotMatch(pattern, "\"xunit.v3.extensibility.core/3.2.2\"");
+        Assert.Matches(pattern, "\"xunit.v3.core/3.2.2\"");
+        Assert.Matches(pattern, "\"xunit.v3.core.mtp-v2/3.2.2\"");
+        Assert.Matches(pattern, "\"xunit.v3.runner.inproc.console/4.0.3\"");
+    }
+
+    [Fact]
     public void Msbuild_style_frameworks_take_the_filter_in_a_runsettings_file()
     {
         var shard = new Shard("s1", "A/A.csproj", "Category!=Slow", null, Framework: "net10.0");
         var (cmd, files) = TestingPlatform.ShardCommand(new TestApp(TestAppKind.Runsettings, true), shard, "job", "s1.trx", "base.runsettings", "<RunSettings><X /></RunSettings>");
-        Assert.Equal("dotnet test --project A/A.csproj --no-build -c Release -f net10.0 --results-directory @FLOCK_RUN_DIR@ --no-ansi --no-progress --ignore-exit-code 8 " +
+        Assert.Equal("dotnet test --project A/A.csproj --no-build -c Release -f net10.0 --results-directory @FLOCK_RUN_DIR@ --no-ansi --no-progress " +
                      "--report-trx --report-trx-filename s1.trx --settings @FLOCK_RUN_DIR@/job.runsettings", string.Join(' ', cmd));
         Assert.Contains("Category!=Slow", files!["job.runsettings"]);
         Assert.Contains("<X />", files["job.runsettings"]);
         var (whole, none) = TestingPlatform.ShardCommand(new TestApp(TestAppKind.Runsettings, false), shard with { Filter = null }, "job", "s1.trx", "base.runsettings", null);
         Assert.Null(none);
-        // Without a filter "no test ran" (exit code 8) stays the failure it is.
         Assert.EndsWith("--no-ansi --no-progress --output Detailed --settings base.runsettings", string.Join(' ', whole));
     }
 

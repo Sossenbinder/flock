@@ -285,7 +285,7 @@ class Compare:
             found += [f"{' '.join(k)} (names change): dotnet test {[g[k] for g in groups[:-1]]} cases, flock {groups[-1][k]}"
                       for k in sorted(loose) if groups[-1][k] not in [g[k] for g in groups[:-1]]]
             codes = {c for c, _ in base}
-            if code not in codes:
+            if code == "timeout" or (code == 0) not in {c == 0 for c in codes}:  # flock ends with 1 where Microsoft.Testing.Platform has 2 or 8
                 found.append(f"exit code: dotnet test {sorted(map(str, codes))}, flock {code}")
             shards = len(summary["shards"]) if summary else 0
             retried = [f["name"] for f in (summary or {}).get("flakyTests") or []]

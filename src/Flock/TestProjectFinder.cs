@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using CliWrap;
 using CliWrap.Buffered;
 
@@ -19,7 +20,7 @@ public static partial class TestProjectFinder
     /// or, when it is not known, next time.
     /// </param>
     /// <param name="Projects">Test projects with their target frameworks.</param>
-    private sealed record Cache(string Key, SortedDictionary<string, List<string>> Projects, SortedDictionary<string, string?>? Guessed = null, SortedSet<string>? RollForward = null);
+    private sealed record Cache(string Key, SortedDictionary<string, List<string>> Projects, SortedDictionary<string, string?>? Guessed = null, SortedSet<string>? RollForward = null, string? Note = null);
 
     /// <summary>Each test project with its target frameworks (empty: unknown).</summary>
     /// <param name="rollForward">Projects whose tests may run on another major version than the one they target.</param>
@@ -54,8 +55,10 @@ public static partial class TestProjectFinder
                                           p[1].EndsWith("nuget.config", StringComparison.OrdinalIgnoreCase) || IsSolution(p[1]) ||
                                           p[1].EndsWith(RuntimeConfigTemplate, StringComparison.Ordinal)))
             .ToList();
+        // A condition may ask whether some other file exists (xunit.runner.json); it will hardly ask for one of the sources.
+        var names = files.Select(p => p[1]).Where(p => Path.GetExtension(p).ToLowerInvariant() is not (".cs" or ".fs" or ".vb" or ".md" or ".razor" or ".cshtml" or ".ts" or ".tsx" or ".js" or ".css" or ".png" or ".svg"));
         // Another build of flock may answer differently.
-        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append(typeof(TestProjectFinder).Module.ModuleVersionId.ToString()).Concat(named ?? [])))));
+        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Concat(names).Append(typeof(TestProjectFinder).Module.ModuleVersionId.ToString()).Concat(named ?? [])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
         Cache? cached = null;
         try
@@ -66,7 +69,11 @@ public static partial class TestProjectFinder
         catch (JsonException) { }
         var again = cached?.Guessed?.Where(g => g.Value is null || File.Exists(g.Value)).Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
         if (cached is not null && again is null or { Count: 0 })
-            return Answer(cached!.Projects, cached.RollForward);
+        {
+            if (cached!.Note is { } note)
+                log(note);
+            return Answer(cached.Projects, cached.RollForward);
+        }
 
         var csprojs = named ?? relevant.Select(p => p[1]).Where(IsProjectFile).ToList();
         // MSBuild's answers stay until a project file changes; answers read from a file (no restore yet, or no dotnet)
@@ -165,9 +172,13 @@ public static partial class TestProjectFinder
                 found[p] = [];
             log($"{solution.File} names {Scheduler.Plural(missing.Count, "project")} that {(missing.Count == 1 ? "is" : "are")} not there, or ignored by git: {Some(missing)}");
         }
+        var otherwise = solution is not { Otherwise: > 0 } o ? null : $"note: Release of {o.File} is another configuration or platform for {Scheduler.Plural(o.Otherwise, "project")}; " +
+            "flock builds every project as Release and for the platform it names itself, so `dotnet test` may run them differently";
+        if (otherwise is not null)
+            log(otherwise);
         var projects = new SortedDictionary<string, List<string>>(found, StringComparer.Ordinal);
         FlockDir.Ensure(flockDir);
-        AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, new(guessed, StringComparer.Ordinal), [.. rolls.Keys]), Results.Json));
+        AtomicFile.Write(cacheFile, JsonSerializer.Serialize(new Cache(key, projects, new(guessed, StringComparer.Ordinal), [.. rolls.Keys], otherwise), Results.Json));
         return Answer(projects, [.. rolls.Keys]);
 
         static Found Answer(SortedDictionary<string, List<string>> p, SortedSet<string>? roll) =>
@@ -196,7 +207,8 @@ public static partial class TestProjectFinder
     }
 
     /// <summary>What <c>dotnet test</c> would test in this repository, and which of it is not in the snapshot.</summary>
-    private sealed record Solution(string File, IReadOnlySet<string> Projects, IReadOnlyList<string> Missing);
+    /// <param name="Otherwise">How many of them it does not build as Release for any CPU (<see cref="BuiltOtherwise"/>).</param>
+    private sealed record Solution(string File, IReadOnlySet<string> Projects, IReadOnlyList<string> Missing, int Otherwise);
 
     private static bool IsSolution(string file) => Path.GetExtension(file).ToLowerInvariant() is ".sln" or ".slnx";
 
@@ -212,26 +224,70 @@ public static partial class TestProjectFinder
         if (solutions.Count == 0)
             return null;
         var projects = new HashSet<string>(StringComparer.Ordinal);
+        var otherwise = 0;
         foreach (var solution in solutions)
         {
             var text = await Git.RunAsync(repoRoot, ["cat-file", "blob", $"{commit}:{solution}"], ct);
             var folder = Path.Combine("/", Path.GetDirectoryName(solution)!);
-            foreach (var path in ProjectsIn(text, solution.EndsWith("x", StringComparison.OrdinalIgnoreCase)))
+            var listed = ProjectsIn(text, solution.EndsWith("x", StringComparison.OrdinalIgnoreCase));
+            // `dotnet test` fails for one it cannot read, with conflict markers in it, say. Which of several it would take, nobody knows.
+            if (solutions.Count == 1 && listed is null)
+                throw new PlanException($"{solution} is not valid XML or lists a project twice, so dotnet cannot read it either");
+            otherwise += BuiltOtherwise(text, solution.EndsWith("x", StringComparison.OrdinalIgnoreCase));
+            foreach (var path in listed ?? [])
                 projects.Add(Path.GetRelativePath("/", Path.GetFullPath(Path.Combine(folder, path.Replace('\\', '/')))));
         }
         var there = files.ToHashSet(OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        return new(solutions[0], projects, solutions.Count == 1 ? [.. projects.Where(p => !there.Contains(p)).Order(StringComparer.Ordinal)] : []);
+        return new(solutions[0], projects, solutions.Count == 1 ? [.. projects.Where(p => !there.Contains(p)).Order(StringComparer.Ordinal)] : [], solutions.Count == 1 ? otherwise : 0);
     }
 
-    /// <summary>The C#, F# and Visual Basic projects a solution lists, as it writes them.</summary>
-    public static IEnumerable<string> ProjectsIn(string solution, bool xml)
+    /// <summary>
+    /// How many of its projects a solution, asked for Release, builds in another configuration, for another platform than any CPU, or not at all.
+    /// </summary>
+    public static int BuiltOtherwise(string solution, bool xml)
+    {
+        static bool Any(string? platform) => platform is null || platform.Replace(" ", "").Equals("AnyCPU", StringComparison.OrdinalIgnoreCase);
+        // MSBuild's choice when nobody names one.
+        static string Platform(IReadOnlyList<string> all) => all.Count == 0 || all.Any(p => Any(p)) ? "Any CPU" : all.FirstOrDefault(p => p == "Mixed Platforms") ?? all[0];
+        if (!xml)
+        {
+            var platform = Platform([.. ReleasePlatform().Matches(solution).Select(m => m.Groups[1].Value)]);
+            var projects = ProjectWithId().Matches(solution).Where(m => IsProjectFile(m.Groups[1].Value)).Select(m => m.Groups[2].Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return ActiveConfiguration().Matches(solution).Count(m => projects.Contains(m.Groups[1].Value) && m.Groups[2].Value == platform && !(m.Groups[3].Value == "Release" && Any(m.Groups[4].Value)));
+        }
+        XElement? root;
+        try { root = XDocument.Parse(solution.TrimStart('\uFEFF')).Root; }
+        catch (System.Xml.XmlException) { return 0; }
+        var chosen = Platform([.. root!.Elements("Configurations").Elements("Platform").Select(p => (string?)p.Attribute("Name") ?? "")]);
+        bool Applies(XElement rule) => (((string?)rule.Attribute("Solution") ?? "*|*").Split('|') is [var c, var p]) && c is "*" or "Release" && (p == "*" || p == chosen || Any(p) && Any(chosen));
+        return root.Descendants("Project").Where(p => IsProjectFile((string?)p.Attribute("Path") ?? "")).Count(p => p.Elements().Where(Applies).Any(r => (r.Name.LocalName, (string?)r.Attribute("Project")) switch
+        {
+            ("BuildType", var type) => type != "Release",
+            ("Platform", var platform) => !Any(platform),
+            ("Build", var build) => "false".Equals(build, StringComparison.OrdinalIgnoreCase),
+            _ => false,
+        }));
+    }
+
+    [GeneratedRegex(@"^[ \t]*Release\|([^=\r\n]+?)[ \t]*=", RegexOptions.Multiline)]
+    private static partial Regex ReleasePlatform();
+
+    [GeneratedRegex(@"^[ \t]*Project\([^)\r\n]*\)[ \t]*=[ \t]*""[^""\r\n]*""[ \t]*,[ \t]*""([^""\r\n]+)""[ \t]*,[ \t]*""([^""\r\n]+)""", RegexOptions.Multiline)]
+    private static partial Regex ProjectWithId();
+
+    [GeneratedRegex(@"^[ \t]*(\{[^}\r\n]+\})\.Release\|([^.\r\n]+)\.ActiveCfg[ \t]*=[ \t]*([^|\r\n]+)\|([^\r\n]*?)[ \t]*\r?$", RegexOptions.Multiline)]
+    private static partial Regex ActiveConfiguration();
+
+    /// <summary>The C#, F# and Visual Basic projects a solution lists, as it writes them; null when <c>dotnet</c> cannot read it.</summary>
+    public static IReadOnlyList<string>? ProjectsIn(string solution, bool xml)
     {
         try
         {
-            return (xml ? System.Xml.Linq.XDocument.Parse(solution.TrimStart('\uFEFF')).Descendants().Where(e => e.Name.LocalName == "Project").Select(e => (string?)e.Attribute("Path") ?? "")
+            var listed = (xml ? XDocument.Parse(solution.TrimStart('\uFEFF')).Descendants().Where(e => e.Name.LocalName == "Project").Select(e => (string?)e.Attribute("Path") ?? "")
                 : ProjectLine().Matches(solution).Select(m => m.Groups[1].Value)).Where(IsProjectFile).ToList();
+            return xml && listed.Distinct(StringComparer.OrdinalIgnoreCase).Count() < listed.Count ? null : listed;
         }
-        catch (System.Xml.XmlException) { return []; } // `dotnet` will say so
+        catch (System.Xml.XmlException) { return null; }
     }
 
     [GeneratedRegex(@"^[ \t]*Project\([^)\r\n]*\)[ \t]*=[ \t]*""[^""\r\n]*""[ \t]*,[ \t]*""([^""\r\n]+)""", RegexOptions.Multiline)]
@@ -296,7 +352,7 @@ public static partial class TestProjectFinder
                 var answer = Evaluated(r.StandardOutput);
                 // With several frameworks, the project as a whole need not know: what Microsoft.NET.Test.Sdk 18 says, say, it
                 // says for each framework only, and it may have tests in one of them.
-                if (answer == false && Property(r.StandardOutput, "TargetFrameworks").Length > 0)
+                if (answer == false && Property(r.StandardOutput, "TargetFramework").Length == 0)
                     foreach (var framework in frameworks.Where(AutoPlan.RunsHere))
                     {
                         if (await AskAsync($"-p:TargetFramework={framework}") is not { ExitCode: 0 } one || Evaluated(one.StandardOutput) != true)
@@ -353,9 +409,9 @@ public static partial class TestProjectFinder
     private static List<string> Split(string frameworks) =>
         frameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
-    /// <summary>The target frameworks in MSBuild's <c>-getProperty</c> answer; empty when it names none.</summary>
+    /// <summary>The target frameworks in MSBuild's <c>-getProperty</c> answer; empty when it names none. With both, MSBuild builds the single one.</summary>
     public static List<string> Frameworks(string json) =>
-        Split(Property(json, "TargetFrameworks") is { Length: > 0 } several ? several : Property(json, "TargetFramework"));
+        Split(Property(json, "TargetFramework") is { Length: > 0 } one ? one : Property(json, "TargetFrameworks"));
 
     public static string Property(string json, string name)
     {

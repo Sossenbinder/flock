@@ -14,8 +14,9 @@ public static class Retry
     public static async Task<bool> StopsEarlyAsync(string repoRoot, string commit, CancellationToken ct)
     {
         // In whatever file: a wrong guess costs a longer retry, no more.
-        string[] sources = ["cs", "fs", "vb", "md", "yml", "yaml", "js", "ts", "sh", "ps1"];
-        return (await Git.GrepAsync(repoRoot, ["-l", "-a", "-i", "stop-?on-?(fail|error)\"?[[:space:]]*[:=>]?[[:space:]]*\"?(true|on|1|[$])|--?fail-fast|--?maximum-failed-tests", commit, "--",
+        // The value may be on the next line, or in a Main of one's own.
+        string[] sources = ["md", "yml", "yaml", "js", "ts", "sh", "ps1"];
+        return (await Git.GrepAsync(repoRoot, ["-l", "-a", "-i", "stop-?on-?(fail|error)\"?[[:space:]]*[:=>]?[[:space:]]*\"?(true|on|1|[$]|,|$)|fail-fast|maximum-failed-tests", commit, "--",
             ":(top)", .. sources.Select(s => $":(top,exclude,icase)*.{s}"), .. Git.NotMedia], ct)).Length > 0;
     }
 
@@ -29,6 +30,9 @@ public static class Retry
         if (attempt.Outcome != AttemptOutcome.Failed || attempt.TrxPath is null || !File.Exists(attempt.TrxPath))
             return null;
         if (attempt.Output is { } output && Trx.AbortedMarker().IsMatch(output))
+            return null;
+        // How it ended cannot be read out of it.
+        if (attempt.Output?.Contains(Remote.OtherLanguage, StringComparison.Ordinal) == true)
             return null;
         // 1: VSTest's failed tests. 2: Microsoft.Testing.Platform's. Anything else ended early (a crash, an abort, a signal).
         // A crash on Microsoft.Testing.Platform can exit 1 too; its TRX tells (Trx.EndedEarly).

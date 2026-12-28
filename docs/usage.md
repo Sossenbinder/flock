@@ -62,23 +62,30 @@ because of the test platform:
 - **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
   own build and CI still say it.
 - **Every test project** of the repository runs, also one that the solution leaves out. `exclude` in `.flock.json` leaves it out here too.
-- **Frameworks** that do not run on Linux are left out, and the plan says which; `dotnet test` on Linux fails on them.
+- **Frameworks** that do not run on Linux (`net48`, `net10.0-windows`) are left out, and the plan says which. `dotnet test` on Linux
+  fails on most of them; a project with `EnableWindowsTargeting` can run there, and flock leaves it out all the same.
   With `-f` or `frameworks`, the plan names the projects that have none of them.
 - **`-c Release`**, always.
 - **A project split into shards** runs its classes in several processes. Tests that depend on what another class left in a static
   field, a file or a port can pass split and fail whole, or the other way round. `"shards": 1` for the project in `.flock.json`
   keeps it whole. Options a project passes to the testing platform itself (`TestingPlatformCommandLineArguments`), such as
-  `--minimum-expected-tests` or `--settings`, count for each shard and can make a split project red.
+  `--minimum-expected-tests` or `--settings`, count for each shard and can make a split project red. `TestSessionTimeout` is for each
+  shard as well.
 - **Projects are built by themselves**, not through the solution, so `$(SolutionDir)` is not set; `dotnet test` on a project does the
-  same.
+  same. What only the solution says does not count: a project it builds in Debug or for x64 when asked for Release (the plan has a
+  note then), one it does not build at all, and dependencies between projects that are not references. Targets that a
+  project without tests hooks after `VSTest`, and those in the outer build of a project with several frameworks, do not run.
+- **What an earlier build left** in the output is there in the next one, as in your own folder: a file that a target of the project's
+  own copied stays after its source is deleted, where a fresh clone does not have it.
+- **A results file name of the project's own** (`--report-trx-filename` in `TestingPlatformCommandLineArguments`) makes the run red;
+  the message names the option.
 - **git in the checkout**: there is no history to ask. Tests that call `git describe` or look for a directory `.git`, and builds that
   take their version from tags (MinVer), see a repository of one commit. The commit is not in `InformationalVersion` either.
   Files above the repository (a `Directory.Build.props` or `nuget.config` there) and empty directories are not in the checkout.
 - **Ignored files stay behind**: the tests run in a checkout below `~/.flock`, on every machine, also this one. What `.gitignore` names
   is not there, and the path is another.
 - **Skipped** counts every test the results file lists as not executed. With NUnit those are also inconclusive tests (`Assume`) and
-  `[Explicit]` ones, which `dotnet test` leaves out of its last line. NUnit does not list `[Explicit]` tests at all when there is a
-  filter, so a project that is split shows fewer skipped ones. They run in neither case.
+  `[Explicit]` ones, which `dotnet test` leaves out of its last line.
 - **Microsoft.Testing.Platform where `global.json` does not select it**: with `TestingPlatformDotnetTestSupport` (an SDK before 10)
   there are no results flock could read, and without it `dotnet test` may run none of the tests and end with 0. Such a project makes
   the run red, with the reason.

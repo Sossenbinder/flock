@@ -45,7 +45,7 @@ public static class FleetRun
         var spec = new RunSpec(run.RunId, run.Plan.RepoName, run.Commit, planJson, run.BaseRunsettings, run.EnvKey, run.EnvKeyError,
             "", "", FleetProtocol.FlockVersion, FleetProtocol.Version,
             scheduling.ShardTimeout.TotalSeconds, scheduling.MaxAttempts, scheduling.RetryFailedTestsOnly,
-            o.Hosts is { Count: > 0 } only ? only.ToArray() : null, ManifestId: content.ManifestId);
+            o.Hosts is { Count: > 0 } only ? only.ToArray() : null, ManifestId: content.ManifestId, Repository: run.Repository);
         if (!await RetryAsync(() => grain.Start(spec), "start the run", log, ct))
             return new FleetRunResult(null, [], ct.IsCancellationRequested ? ExitCodes.Cancelled : ExitCodes.Failed);
         // Which online machines already have the code, before any of them joins: the first to join copies from them.

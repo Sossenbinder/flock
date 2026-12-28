@@ -52,9 +52,17 @@ public interface ISchedulerObserver
 /// <summary>Raw result of one shard attempt as reported by a host.</summary>
 public sealed record ShardExecution(int ExitCode, string? TrxPath, string? Output)
 {
-    public bool Succeeded => ExitCode == 0 && !ResultsMissing;
+    /// <summary>
+    /// The exit code of a part of a project that found none of its tests, where <c>dotnet test</c> fails for a project without any. It is
+    /// a pass, for its classes may be gone; that no part found one is not (<see cref="Results.Summarize"/>).
+    /// </summary>
+    public const int NoTests = 8; // Microsoft.Testing.Platform's
 
-    /// <summary>It ended with exit code 0 but left no results, so it is no pass (<see cref="RemoteHostExecutor.NoResultsFile"/>).</summary>
+    public const string NoTestsFails = "dotnet test fails for a project without tests";
+
+    public bool Succeeded => ExitCode is 0 or NoTests && !ResultsMissing;
+
+    /// <summary>It ended with exit code 0 but left no results, or some that say otherwise, so it is no pass (<see cref="RemoteHostExecutor.NoResultsFile"/>).</summary>
     public bool ResultsMissing { get; init; }
 
     /// <summary>This host cannot run the shard (its project does not build here, a runtime is missing): only another host is worth a retry.</summary>

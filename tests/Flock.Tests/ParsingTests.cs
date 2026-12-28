@@ -147,7 +147,7 @@ public sealed class RunSettingsTests
 
         var doc = XDocument.Parse(xml);
         var config = doc.Root!.Element("RunConfiguration")!;
-        Assert.Equal(filter, config.Element("TestCaseFilter")!.Value);
+        Assert.Equal($"({filter})&(TestCategory!=flock-none)", config.Element("TestCaseFilter")!.Value);
         Assert.Equal("2", config.Element("EnvironmentVariables")!.Element("MALLOC_ARENA_MAX")!.Value);
         Assert.NotNull(doc.Root.Element("DataCollectionRunSettings"));
         Assert.Contains("<!-- Cap glibc's", xml);
@@ -165,12 +165,23 @@ public sealed class RunSettingsTests
         var doc = XDocument.Parse(RunSettings.WithFilter(null, "Category=Unit"));
 
         Assert.Equal("RunSettings", doc.Root!.Name.LocalName);
-        Assert.Equal("Category=Unit", doc.Root.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
+        Assert.Equal("(Category=Unit)&(TestCategory!=flock-none)", doc.Root.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
     }
 
     [Fact]
     public void Reads_a_file_with_a_byte_order_mark() =>
-        Assert.Contains("<TestCaseFilter>A=1</TestCaseFilter>", RunSettings.WithFilter("\uFEFF" + BaseRunsettings, "A=1").Replace("&amp;", "&"));
+        Assert.Contains("<TestCaseFilter>(A=1)&(TestCategory!=flock-none)</TestCaseFilter>", RunSettings.WithFilter("\uFEFF" + BaseRunsettings, "A=1").Replace("&amp;", "&"));
+
+    [Fact]
+    public void Is_written_as_UTF_8_whatever_the_base_was_in() =>
+        Assert.StartsWith("<?xml version=\"1.0\" encoding=\"utf-8\"?>", RunSettings.WithFilter("<?xml version=\"1.0\" encoding=\"utf-16\"?><RunSettings />", "A=1"));
+
+    [Theory]
+    [InlineData("<RunSettings><RunConfiguration><TreatNoTestsAsError> True </TreatNoTestsAsError></RunConfiguration></RunSettings>", true)]
+    [InlineData("<RunSettings><RunConfiguration><TreatNoTestsAsError>false</TreatNoTestsAsError></RunConfiguration></RunSettings>", false)]
+    [InlineData("<RunSettings />", false)]
+    [InlineData(null, false)]
+    public void Knows_whether_a_project_without_tests_fails(string? xml, bool fails) => Assert.Equal(fails, RunSettings.NoTestsFails(xml));
 
     [Fact]
     public void Adds_RunConfiguration_when_the_base_has_none()
@@ -178,7 +189,7 @@ public sealed class RunSettingsTests
         var doc = XDocument.Parse(RunSettings.WithFilter("<RunSettings><MSTest /></RunSettings>", "A=1"));
 
         Assert.NotNull(doc.Root!.Element("MSTest"));
-        Assert.Equal("A=1", doc.Root.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
+        Assert.Equal("(A=1)&(TestCategory!=flock-none)", doc.Root.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
     }
 
     [Fact]
@@ -186,7 +197,7 @@ public sealed class RunSettingsTests
     {
         var xml = RunSettings.WithFilter("<RunSettings><RunConfiguration><TestCaseFilter>Category!=Slow</TestCaseFilter></RunConfiguration></RunSettings>", "A=1|A=2");
 
-        Assert.Equal("(Category!=Slow)&(A=1|A=2)", XDocument.Parse(xml).Root!.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
+        Assert.Equal("(Category!=Slow)&(A=1|A=2)&(TestCategory!=flock-none)", XDocument.Parse(xml).Root!.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
     }
 
     [Fact]
@@ -198,7 +209,7 @@ public sealed class RunSettingsTests
 
         var xml = RunSettings.WithFilter(BaseRunsettings, filter);
 
-        Assert.Equal(filter, XDocument.Parse(xml).Root!.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
+        Assert.Equal($"({filter})&(TestCategory!=flock-none)", XDocument.Parse(xml).Root!.Element("RunConfiguration")!.Element("TestCaseFilter")!.Value);
     }
 
     [Theory]

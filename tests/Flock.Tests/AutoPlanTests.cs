@@ -131,7 +131,31 @@ public sealed class AutoPlanTests
         Assert.Equal([@"a\A.csproj", @"b b\B.vbproj"], TestProjectFinder.ProjectsIn(
             "Microsoft Visual Studio Solution File\r\n# Project(\"{1}\") = \"Old\", \"Old.csproj\", \"{2}\"\r\nProject(\"{1}\") = \"A\", \"a\\A.csproj\", \"{3}\"\r\n\tEndProject\r\n" +
             "\tProject(\"{1}\")=\"B\",\"b b\\B.vbproj\", \"{4}\"\r\nProject(\"{5}\") = \"docs\", \"docs\", \"{6}\"\r\n", xml: false));
-        Assert.Empty(TestProjectFinder.ProjectsIn("<Solution>", xml: true));
+        Assert.Null(TestProjectFinder.ProjectsIn("<Solution>", xml: true));
+        Assert.Null(TestProjectFinder.ProjectsIn("<Solution><Project Path=\"A.csproj\" /><Folder Name=\"/a/\"><Project Path=\"A.csproj\" /></Folder></Solution>", xml: true));
+    }
+
+    [Theory]
+    [InlineData("""<Solution><Project Path="A.csproj" /></Solution>""", 0)]
+    [InlineData("""<Solution><Project Path="A.csproj"><BuildType Solution="Debug|*" Project="Release" /><Platform Solution="*|x64" Project="x64" /></Project></Solution>""", 0)]
+    [InlineData("""<Solution><Project Path="A.csproj"><BuildType Solution="Release|*" Project="Debug" /></Project></Solution>""", 1)]
+    [InlineData("""<Solution><Project Path="A.csproj"><Build Project="false" /></Project><Project Path="web.esproj"><Build Project="false" /></Project></Solution>""", 1)]
+    [InlineData("""<Solution><Configurations><Platform Name="x64" /></Configurations><Project Path="A.csproj"><Platform Project="x64" /></Project></Solution>""", 1)]
+    [InlineData("""<Solution><Configurations><Platform Name="Any CPU" /><Platform Name="x64" /></Configurations><Project Path="A.csproj"><Platform Solution="*|x64" Project="x64" /></Project></Solution>""", 0)]
+    [InlineData("Release|Any CPU:Release|Any CPU", 0)]
+    [InlineData("Release|Any CPU:Release|Any CPU,Release|x64:Release|x64", 0)]
+    [InlineData("Release|x64:Release|x64", 1)]
+    [InlineData("Release|Any CPU:Debug|Any CPU", 1)]
+    public void A_solution_may_build_a_project_otherwise_than_as_Release_for_any_CPU(string solution, int count)
+    {
+        var xml = solution[0] == '<';
+        if (!xml)
+        {
+            var maps = solution.Split(',').Select(m => m.Split(':')).ToList();
+            solution = "Project(\"{1}\") = \"A\", \"A.csproj\", \"{A-1}\"\r\nEndProject\r\nProject(\"{2}\") = \"docs\", \"docs\", \"{D-1}\"\r\nEndProject\r\nGlobal\r\n" +
+                string.Concat(maps.Select(m => $"\t\t{m[0]} = {m[0]}\r\n")) + string.Concat(maps.Select(m => $"\t\t{{A-1}}.{m[0]}.ActiveCfg = {m[1]}\r\n\t\t{{A-1}}.{m[0]}.Build.0 = {m[1]}\r\n"));
+        }
+        Assert.Equal(count, TestProjectFinder.BuiltOtherwise(solution, xml));
     }
 
     [Fact]
@@ -206,6 +230,18 @@ public sealed class AutoPlanTests
         Assert.Contains(groups, g => g.SequenceEqual(["Integration.Tests.A", "Tests.A"]));
         Assert.Contains(groups, g => g.SequenceEqual(["Tests.B"]));
         Assert.Contains(groups, g => g.SequenceEqual(["Tests.AB"]));
+    }
+
+    [Fact]
+    public void A_fixture_whose_name_NUnits_filter_cannot_read_is_in_no_filter()
+    {
+        var store = new TimingStore();
+        string[] odd = ["Fast path", "Ns.F(\"x\\\"y\")"];
+        store.Projects["T.csproj"] = new TimingStore.ProjectTimings { Classes = new(((string[])["Ns.A", "Ns.B", "Ns.C", "Ns.D", .. odd]).ToDictionary(c => c, _ => 10.0), StringComparer.Ordinal), Shards = [new(60, 60)] };
+        var shards = AutoPlan.Build("r", new RepoSettings { Projects = new Dictionary<string, ProjectSettings> { ["T"] = new(3) } }, ["T.csproj"], store).Plan.Shards;
+        Assert.Equal(3, shards.Count);
+        Assert.All(shards, s => Assert.DoesNotMatch("Fast|Ns.F", s.Filter));
+        Assert.DoesNotContain("FullyQualifiedName~", shards[^1].Filter);
     }
 
     [Fact]
@@ -725,6 +761,15 @@ public sealed class AutoPlanTests
         var found = await FindAsync("false");
         Assert.Equal(["net9.0", "net10.0"], Assert.Single(found).Value);
         Assert.Equal(["A.csproj", "B/B.csproj"], (await FindAsync("true")).Keys.Order(StringComparer.Ordinal));
+        // A file that only has to be there.
+        Assert.Single(await FindAsync("$([System.IO.File]::Exists('$(MSBuildThisFileDirectory)tests.json'))"));
+        await File.WriteAllTextAsync(repo.Combine("tests.json"), "{}", Ct);
+        Assert.Equal(2, (await FindAsync("$([System.IO.File]::Exists('$(MSBuildThisFileDirectory)tests.json'))")).Count);
+        // Two answers to one question: MSBuild builds the single framework.
+        await File.WriteAllTextAsync(repo.Combine("Directory.Build.props"), "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>", Ct);
+        Assert.Equal(["net10.0"], (await FindAsync("true"))["A.csproj"]);
+        await File.WriteAllTextAsync(repo.Combine("all.slnx"), "<Solution>\n<<<<<<< HEAD\n</Solution>", Ct);
+        Assert.Contains("all.slnx is not valid XML or", (await Assert.ThrowsAsync<PlanException>(() => FindAsync("true "))).Message);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
