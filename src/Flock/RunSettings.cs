@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace Flock;
@@ -6,7 +7,7 @@ namespace Flock;
 /// Builds the per-shard runsettings file. Shard filters can be far larger than the 128 KiB Linux allows for a single
 /// exec argument, so the filter travels as <c>RunConfiguration/TestCaseFilter</c> instead of <c>--filter</c>.
 /// </summary>
-public static class RunSettings
+public static partial class RunSettings
 {
     public const string Minimal = "<RunSettings />";
 
@@ -17,6 +18,21 @@ public static class RunSettings
     /// without any filter. The other adapters take a property they do not know for one that is different.
     /// </summary>
     public const string Always = "TestCategory!=flock-none";
+
+    /// <summary>
+    /// The filter of a shard that flock planned (<see cref="Shard.ByClass"/>), for a project with NUnit alone: <c>~Ns.A.</c> becomes
+    /// <c>=Ns.A</c>, which NUnit takes for the class with all its tests. For <c>~</c> it makes a regular expression of each class and
+    /// tries them all on each test: 400 s instead of 100 s for the 21,000 tests of MathNet.Numerics.
+    /// <c>=</c> and <c>!=</c> are opposites, so every test still runs in one of the shards, whatever its class is called.
+    /// </summary>
+    public static string ExactClasses(string filter)
+    {
+        var classes = filter.LastIndexOf(")&(", StringComparison.Ordinal) is >= 0 and var at ? at + 3 : 0; // after a filter of the user's
+        return filter[..classes] + ContainsClass().Replace(filter[classes..], "FullyQualifiedName$1=$2");
+    }
+
+    [GeneratedRegex(@"FullyQualifiedName(!?)~((?:\\.|[^\\|&()])+)\.(?=[|&)]|$)")]
+    private static partial Regex ContainsClass();
 
     /// <summary><c>TreatNoTestsAsError</c>.</summary>
     public static bool NoTestsFails(string? xml)

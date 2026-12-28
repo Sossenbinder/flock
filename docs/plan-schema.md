@@ -38,6 +38,7 @@ tests. Example: [`samples/plan.json`](../samples/plan.json).
 | `filter` | string or null | no | VSTest filter expression. With VSTest it is passed on unchanged. On Microsoft.Testing.Platform it is passed on or translated, see below. Null or missing runs the whole project. |
 | `framework` | string or null | no | The target framework to build and test (`net10.0`), for a project with several. Null or missing: the project as it is. |
 | `runtime` | string or null | no | The target framework whose runtime the tests need (`net8.0`). A machine without that runtime says so before it builds and leaves the shard to others. flock fills it in, except for projects that set `RollForward`. |
+| `byClass` | boolean | no | flock's own plans say here that the filter ends with a list of classes (`FullyQualifiedName~Ns.A.`). For a project with NUnit alone they are then asked for by their exact names (`FullyQualifiedName=Ns.A`), which NUnit finds much faster. |
 | `estimatedSeconds` | number or null | no | Expected duration, `>= 0`. Shards run longest first; null sorts after every known estimate, keeping plan order among themselves. |
 | `requires` | array of strings | no | Tools this shard needs, in addition to the plan's `requires` (same syntax). |
 

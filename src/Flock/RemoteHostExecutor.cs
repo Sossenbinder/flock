@@ -40,6 +40,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private readonly Dictionary<(string Project, string? Framework), string> _notBuilt = [];
     /// <summary>What each project's own run settings say, asked once, when its first shard with a filter starts.</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Project, string? Framework), Lazy<Task<string?>>> _ownRunsettings = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<bool>>> _onlyNUnit = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _shardIndex = run.Plan.Shards
         .Select((s, i) => (s.Id, i)).ToDictionary(x => x.Id, x => x.i, StringComparer.Ordinal);
 
@@ -450,6 +451,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 settings = await OwnRunsettingsAsync(shard.Project, shard.Framework, ct);
             noTestsFails = RunSettings.NoTestsFails(settings);
             var here = shard with { Project = At(shard.Project).Project };
+            if (shard is { ByClass: true, Filter: { } byClass } && app is null or { Kind: TestAppKind.Runsettings } && await OnlyNUnitAsync(shard.Project, ct))
+                here = here with { Filter = RunSettings.ExactClasses(byClass) };
             var planned = run.Plan.Runsettings is { } named ? string.Concat(Enumerable.Repeat("../", At(shard.Project).Dir.Count(c => c == '/') - WorkDir.Count(c => c == '/'))) + named : null;
             (command, files) = app is null
                 ? ShardCommand(here, job, trx, planned, settings)
@@ -532,6 +535,29 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             return NoResultsFile;
         await File.WriteAllTextAsync(localTrx, Trx.Empty, ct);
         return null;
+    }
+
+    /// <summary>Whether NUnit's is the only test adapter among a project's packages. The answer is the same on every machine: the packages are.</summary>
+    private async Task<bool> OnlyNUnitAsync(string project, CancellationToken ct)
+    {
+        var asked = _onlyNUnit.GetOrAdd(project, _ => new(async () =>
+        {
+            var r = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", At(project).Dir).Var("PROJECT", At(project).Project).Line("""
+                cd "$FLOCK_HOME/$WORKDIR" || exit 1
+                ASSETS="$(dirname -- "$PROJECT")/obj/project.assets.json"
+                [ -f "$ASSETS" ] || ASSETS="$(dotnet msbuild "$PROJECT" -nologo -getProperty:ProjectAssetsFile)" || exit 1
+                grep -oiE '"([a-z0-9._-]*(TestAdapter|TestSdk|VisualStudio)|TUnit\.Engine|xunit\.v3\.core[a-z0-9.-]*)/[0-9]' "$ASSETS" | tr -d '"' | sed 's|/[0-9]$||' | sort -fu
+                """), ct);
+            if (!r.Ok)
+                throw new PlanException($"could not find out which test framework {project} uses: {Tail(r.ErrorText, 3)}");
+            return r.StdOut.Trim().Equals("NUnit3TestAdapter", StringComparison.OrdinalIgnoreCase);
+        }));
+        try { return await asked.Value.WaitAsync(ct); }
+        catch
+        {
+            _onlyNUnit.TryRemove(project, out _); // a cancelled or failed answer is not kept
+            throw;
+        }
     }
 
     /// <summary>

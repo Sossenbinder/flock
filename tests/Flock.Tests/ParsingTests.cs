@@ -177,6 +177,13 @@ public sealed class RunSettingsTests
         Assert.StartsWith("<?xml version=\"1.0\" encoding=\"utf-8\"?>", RunSettings.WithFilter("<?xml version=\"1.0\" encoding=\"utf-16\"?><RunSettings />", "A=1"));
 
     [Theory]
+    [InlineData("FullyQualifiedName~Ns.A.", "FullyQualifiedName=Ns.A")]
+    [InlineData("FullyQualifiedName~Ns.A.|FullyQualifiedName~Ns.B+C.", "FullyQualifiedName=Ns.A|FullyQualifiedName=Ns.B+C")]
+    [InlineData("(FullyQualifiedName~Ns.|Name~x.)&(FullyQualifiedName!~Ns.A\\(1.5,\"\\|\"\\).&FullyQualifiedName!~Ns.B<Int32>.)", "(FullyQualifiedName~Ns.|Name~x.)&(FullyQualifiedName!=Ns.A\\(1.5,\"\\|\"\\)&FullyQualifiedName!=Ns.B<Int32>)")]
+    [InlineData("FullyQualifiedName=Ns.A.Test|FullyQualifiedName=Ns.B.Test\\(\\)", "FullyQualifiedName=Ns.A.Test|FullyQualifiedName=Ns.B.Test\\(\\)")] // a retry
+    public void NUnit_gets_the_exact_names_of_the_classes(string planned, string exact) => Assert.Equal(exact, RunSettings.ExactClasses(planned));
+
+    [Theory]
     [InlineData("<RunSettings><RunConfiguration><TreatNoTestsAsError> True </TreatNoTestsAsError></RunConfiguration></RunSettings>", true)]
     [InlineData("<RunSettings><RunConfiguration><TreatNoTestsAsError>false</TreatNoTestsAsError></RunConfiguration></RunSettings>", false)]
     [InlineData("<RunSettings />", false)]

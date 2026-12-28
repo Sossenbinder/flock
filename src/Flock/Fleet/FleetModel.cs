@@ -79,11 +79,11 @@ public sealed record MachineView(MachineStatus Status, bool Online);
 
 /// <summary>One shard of the plan, as the run grain keeps it.</summary>
 [GenerateSerializer, Immutable]
-public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds, string[]? Requires = null, string? Framework = null)
+public sealed record FleetShard(string Id, string Project, string? Filter, double? EstimatedSeconds, string[]? Requires = null, string? Framework = null, bool ByClass = false)
 {
-    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds, Requires, Framework);
+    public Shard ToShard() => new(Id, Project, Filter, EstimatedSeconds, Requires, Framework, ByClass: ByClass);
 
-    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires?.ToArray(), s.Framework);
+    public static FleetShard From(Shard s) => new(s.Id, s.Project, s.Filter, s.EstimatedSeconds, s.Requires?.ToArray(), s.Framework, s.ByClass);
 }
 
 /// <summary>Everything an agent needs to take part in a run. Sent once by the client to <see cref="IRunGrain.Start"/>.</summary>

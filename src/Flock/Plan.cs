@@ -26,8 +26,9 @@ public sealed record EnvironmentSpec(string AppHost, int ReadyTimeoutSeconds = E
 /// The framework whose shared runtime the tests need (<c>net8.0</c>), when flock's own plan knows it: a machine without it says so
 /// before it builds (<see cref="MissingRuntime"/>). Null: unknown, or the project may roll forward to a newer major version.
 /// </param>
+/// <param name="ByClass">The filter ends with flock's own list of classes (<see cref="RunSettings.ExactClasses"/>).</param>
 public sealed record Shard(string Id, string Project, string? Filter, double? EstimatedSeconds, IReadOnlyList<string>? Requires = null, string? Framework = null,
-    string? Runtime = null)
+    string? Runtime = null, bool ByClass = false)
 {
     /// <summary>The csproj file name without extension, and the framework when the shard names one; keys class-timings.json.</summary>
     public string ProjectStem => Path.GetFileNameWithoutExtension(Project.Split('/')[^1]) + FrameworkSuffix(Framework);
@@ -79,6 +80,7 @@ public static partial class PlanParser
         public List<string?>? Requires { get; set; }
         public string? Framework { get; set; }
         public string? Runtime { get; set; }
+        public bool ByClass { get; set; }
     }
 
     /// <summary>The plan in the format <see cref="Parse"/> reads (docs/plan-schema.md).</summary>
@@ -88,7 +90,7 @@ public static partial class PlanParser
             plan.RepoName,
             plan.Runsettings,
             Environment = plan.Environment is { } e ? new { e.AppHost, e.ReadyTimeoutSeconds } : null,
-            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Framework, s.Runtime, s.Filter, s.EstimatedSeconds, s.Requires }),
+            Shards = plan.Shards.Select(s => new { s.Id, s.Project, s.Framework, s.Runtime, s.Filter, ByClass = s.ByClass ? true : (bool?)null, s.EstimatedSeconds, s.Requires }),
         }, WriteOptions) + "\n";
 
     private static readonly JsonSerializerOptions WriteOptions = new()
@@ -150,7 +152,7 @@ public static partial class PlanParser
                 .Distinct(StringComparer.Ordinal).ToList();
             shards.Add(new Shard(s.Id, s.Project, string.IsNullOrEmpty(s.Filter) ? null : s.Filter, estimate,
                 requires.Count == 0 ? null : requires, ParseFramework(s.Framework, $"{where}.framework"),
-                ParseFramework(s.Runtime, $"{where}.runtime")));
+                ParseFramework(s.Runtime, $"{where}.runtime"), s.ByClass));
         }
 
         return new TestPlan(raw.RepoName, raw.Runsettings, shards, ParseEnvironment(raw.Environment));

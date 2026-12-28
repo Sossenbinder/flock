@@ -240,10 +240,10 @@ public static class AutoPlan
             foreach (var b in listed)
                 shards.Add(New(NewId($"{name}-{++n}"),
                     Combine(settings.Filter, string.Join("|", b.classes.Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName~{Retry.Escape(c + ".")}"))),
-                    b.seconds));
+                    b.seconds) with { ByClass = true });
             shards.Add(New(NewId($"{name}-{++n}"),
                 Combine(settings.Filter, string.Join("&", listed.SelectMany(b => b.classes).Order(StringComparer.Ordinal).Select(c => $"FullyQualifiedName!~{Retry.Escape(c + ".")}"))),
-                rest.seconds));
+                rest.seconds) with { ByClass = true });
             notes.Add($"{Label(project)}{suffix} in {count} shards by the class timings of earlier runs");
         }
 
