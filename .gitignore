@@ -12,3 +12,4 @@ sandbox/.out/
 *.pfx
 sandbox/fleet/.state/
 sandbox/ui/.state/
+__pycache__/
