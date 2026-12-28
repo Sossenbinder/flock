@@ -120,7 +120,12 @@ public static class AgentCommand
             var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
             using (var either = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.ApplicationStopping))
             {
-                try { await Task.Delay(Timeout.Infinite, either.Token); }
+                try
+                {
+                    await StoreForgotAsync(async c => await FleetDiagnostics.ReadAsync(cfg, tls, c) is { StoreProblem: null } r && r.Members.All(m => m.Protocol != FleetProtocol.Version),
+                        TimeSpan.FromSeconds(30), either.Token);
+                    logger.LogWarning("agent {Name}: the store has lost the fleet's member list (was its data deleted?)", name);
+                }
                 catch (OperationCanceledException) { }
             }
             var stopping = host.StopAsync(CancellationToken.None);
@@ -135,6 +140,20 @@ public static class AgentCommand
             try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { break; }
         }
         return ExitCodes.Passed;
+    }
+
+    /// <summary>
+    /// Returns once the store has twice in a row answered without any member of the fleet. Orleans does not join again by itself
+    /// when its member list is gone; it would write to nothing for ever, and no client would find the agent.
+    /// </summary>
+    public static async Task StoreForgotAsync(Func<CancellationToken, Task<bool>> noMembers, TimeSpan every, CancellationToken ct)
+    {
+        for (var times = 0; times < 2;)
+        {
+            await Task.Delay(every, ct);
+            try { times = await noMembers(ct) ? times + 1 : 0; }
+            catch (Exception) when (!ct.IsCancellationRequested) { times = 0; }
+        }
     }
 
     /// <summary>

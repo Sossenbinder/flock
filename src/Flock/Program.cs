@@ -279,6 +279,11 @@ catch (Exception ex) when (ex is Flock.Fleet.FleetConfigException or Flock.Fleet
     Console.Error.WriteLine($"flock: {ex.Message}");
     return ExitCodes.Usage;
 }
+catch (System.ComponentModel.Win32Exception ex) when (ex.Message.Contains("file path 'git'", StringComparison.Ordinal) || ex.Message.Contains("file path 'bash'", StringComparison.Ordinal))
+{
+    Console.Error.WriteLine("flock: git and bash have to be installed here; one of them is not on the PATH");
+    return ExitCodes.Usage;
+}
 catch (Exception ex)
 {
     Console.Error.WriteLine($"flock: unexpected error, please report it:\n{ex}");

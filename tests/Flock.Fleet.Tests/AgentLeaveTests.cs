@@ -31,4 +31,14 @@ public sealed class AgentLeaveTests
             Assert.True(await leaving);
         }
     }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task An_agent_the_store_has_forgotten_notices_but_not_one_whose_store_is_only_away()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Queue<Func<bool>> answers = new([() => false, () => true, () => throw new IOException("away"), () => true, () => false, () => true, () => true]);
+        await AgentCommand.StoreForgotAsync(_ => Task.FromResult(answers.Dequeue()()), TimeSpan.FromMilliseconds(1), ct);
+        Assert.Empty(answers);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AgentCommand.StoreForgotAsync(_ => Task.FromResult(true), TimeSpan.FromMinutes(1), Ending));
+    }
 }

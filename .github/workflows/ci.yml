@@ -60,6 +60,22 @@ jobs:
           ~/.dotnet/tools/flock test | tee run.log
           grep '^PASSED: 24 passed (4 flaky), 0 failed' run.log
 
+  # Random changes to a small solution; after each, flock has to report what `dotnet test` reports in a fresh copy (sandbox/compare).
+  # The seed is new every time and printed: `steps.py DIR --seed N` repeats a run.
+  random-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - run: ./install.sh
+      - run: python3 sandbox/compare/steps.py "$RUNNER_TEMP/steps" --minutes 6
+
   # A fleet of two agents on arm64 (containers: GitHub's arm64 machines have no KVM for the virtual ones below).
   fleet-arm64:
     runs-on: ubuntu-24.04-arm
@@ -101,7 +117,7 @@ jobs:
   # machine cut off in the middle of a run and back, a power loss, an update (sandbox/vms).
   machines:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       FLOCK_VMS: ${{ github.workspace }}/../vms
     steps:
@@ -115,6 +131,8 @@ jobs:
         run: sandbox/vms/vms.sh up
       - name: Set them up and use them
         run: sandbox/vms/e2e.sh
+      - name: Random changes, each result against a fresh copy
+        run: sandbox/vms/e2e.sh random
       - name: What the agents say
         if: failure()
         run: for m in server desktop; do echo "== $m"; sandbox/vms/vms.sh ssh $m 'journalctl --user -u flock-agent -n 200 --no-pager' || true; done

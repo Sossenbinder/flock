@@ -70,7 +70,8 @@ A repository can check in `.flock.json` with its defaults (every field optional)
 | macOS, both processors | yes | no, it says so | no warm environments. A Mac as the one that sends work to [SSH hosts](ssh-hosts.md) is untried |
 | Windows | no, it says so | no | inside WSL 2 it is a Linux |
 
-A Linux needs what .NET 10 needs (ICU above all), `bash`, `git` and util-linux. Alpine is untried.
+A Linux needs what .NET 10 needs (ICU above all), `bash`, `git` and util-linux. Alpine works after
+`apk add bash git util-linux` (BusyBox has a `setsid` and a `flock` of its own, but they lack options); a fleet's agent is untried there.
 
 ## Private NuGet feeds
 

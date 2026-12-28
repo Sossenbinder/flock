@@ -57,6 +57,24 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Every_test_belongs_to_a_shard_whatever_it_is_called_and_a_known_class_to_exactly_one()
+    {
+        for (var seed = 0; seed < 300; seed++)
+        {
+            var r = new Random(seed);
+            string Name() => string.Concat(Enumerable.Range(0, r.Next(1, 4)).Select(_ => r.GetItems(["A", "a", "B", "Tests", "+", "`1", "(1,\"x|y\")", " ", "ß", "\\", "&", "=x", "!", "~", "_", "[System.Int32]", "."], 1)[0])).Trim('.', ' ') is { Length: > 0 } n ? n : "C";
+            string Class() => string.Join('.', Enumerable.Range(0, r.Next(1, 4)).Select(_ => Name()));
+            var known = Enumerable.Range(0, r.Next(2, 25)).Select(_ => Class()).Distinct().ToList();
+            var settings = new RepoSettings(Projects: new Dictionary<string, ProjectSettings> { ["T"] = new(Shards: r.Next(2, 6)) });
+            var shards = AutoPlan.Build("Demo", settings, ["T/T.csproj"], Timings("T", known.ToDictionary(c => c, _ => (double)r.Next(100)), (110, 200), (210, 400))).Plan.Shards;
+            int In(string test) => shards.Count(s => s.Filter is not { } f || TestingPlatform.Parse(f)!.All(any => any.Any(c =>
+                test.Contains(c.Value, StringComparison.OrdinalIgnoreCase) == (c.Operator == "~"))));
+            Assert.All(known, c => Assert.True(In($"{c}.{Name()}(1)") >= 1 && In($"{c}.M") == 1, $"seed {seed}: {c}"));
+            Assert.All(Enumerable.Range(0, 20).Select(_ => $"{Class()}.{Name()}"), t => Assert.True(In(t) >= 1, $"seed {seed}: {t}"));
+        }
+    }
+
+    [Fact]
     public void Start_up_never_outweighs_the_work_of_a_shard()
     {
         // A large project as measured: 49 s start-up, 0.276 s of wall per class second, 4,096 class seconds.

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Random changes to a small solution; after each one, `flock test` must report what `dotnet test` reports in a fresh copy of the tree.
 
-    steps.py DIR [--steps 30] [--seed N] [--minutes M] [--fleet] [--disturb 'command'...]
+    steps.py DIR [--steps 30] [--seed N] [--minutes M] [--fleet] [--frameworks net10.0,…] [--disturb 'command'...] [--often 0.15] [--may-fail]
 
 Everything a build can get wrong is part of a test's name: constants compiled into another project, embedded resources, copied
 files, symlink targets, package versions, properties. So an old value shows as another test, whether or not a test fails.
 The steps: edit, undo, rename, delete, touch, older timestamps, same timestamp, branches, stash, commits, package versions,
 Directory.Build.props, resources, symlinks, projects and frameworks added and removed, code that does not compile; and between them
-runs cancelled half-way and the --disturb commands (an agent restarted or killed).
+runs cancelled or killed half-way and the --disturb commands (an agent restarted or killed; break.sh has more).
+With --may-fail a run during a --disturb command may also end red without a red test; it may not be green with another result, or
+hang, and the next run has to be right again.
 Ends at the first difference with status 1. The same seed gives the same steps (the moment of a cancel is a time, so it may differ)."""
 import argparse, os, random, re, shutil, signal, subprocess, sys, time
 import xml.sax.saxutils as X
@@ -184,7 +186,7 @@ class Repo:
         t = self.r.choice(self.dirs("tests")); f = f"tests/{t}/{t}.csproj"; v = self.r.choice(["13.0.1", "13.0.2", "13.0.3"])
         self.write(f, re.sub(r'("Newtonsoft\.Json" Version=)"[^"]+"', rf'\1"{v}"', self.read(f))); return f"{t} {v}"
     def frameworks(self):
-        t = self.r.choice(self.dirs("tests")); f = f"tests/{t}/{t}.csproj"; v = ";".join(self.r.sample(FRAMEWORKS, self.r.choice([1, 1, 2])))
+        t = self.r.choice(self.dirs("tests")); f = f"tests/{t}/{t}.csproj"; v = ";".join(self.r.sample(FRAMEWORKS, min(len(FRAMEWORKS), self.r.choice([1, 1, 2]))))
         self.write(f, re.sub(r"<TargetFrameworks>[^<]+", "<TargetFrameworks>" + v, self.read(f))); return f"{t} {v}"
     def add_project(self):
         top, name = self.r.choice([("src", "Lib"), ("tests", "T")]); free = [i for i in range(4) if not os.path.exists(self.path(top, f"{name}{i}"))]
@@ -248,35 +250,40 @@ def fresh(repo, d):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir"); p.add_argument("--steps", type=int, default=30); p.add_argument("--seed", type=int); p.add_argument("--minutes", type=float, default=1e9)
-    p.add_argument("--fleet", action="store_true"); p.add_argument("--disturb", action="append", default=[]); p.add_argument("--flock", default=os.path.expanduser("~/.dotnet/tools/flock"))
+    p.add_argument("--fleet", action="store_true"); p.add_argument("--frameworks", default=",".join(FRAMEWORKS), help="the ones whose runtime is installed"); p.add_argument("--disturb", action="append", default=[]); p.add_argument("--often", type=float, default=0.15); p.add_argument("--may-fail", action="store_true"); p.add_argument("--flock", default=os.path.expanduser("~/.dotnet/tools/flock"))
     a = p.parse_args()
+    FRAMEWORKS[:] = a.frameworks.split(",")
     seed = a.seed if a.seed is not None else random.SystemRandom().randrange(10 ** 6)
     rng, chance = random.Random(seed), random.Random(seed + 1)
     repo = Repo(os.path.abspath(a.dir), rng)
     repo.create()
     runner = compare.Compare(argparse.Namespace(checkout=repo.root, out=repo.root + ".out", solution=None, flock=a.flock, timeout=900, shards=2, framework=None))
-    started, tests, broken, cancelled = time.time(), 0, 0, 0
+    started, tests, broken, cancelled, failed = time.time(), 0, 0, 0, 0
     print(f"seed {seed}", flush=True)
     for n in range(a.steps):
         if time.time() - started > a.minutes * 60:
             break
         what = [repo.step() for _ in range(rng.choice([1, 1, 2, 3]))] if n else ["the first run"]
-        disturb = ""
-        if a.disturb and chance.random() < 0.15:
-            command = chance.choice(a.disturb); subprocess.Popen(command, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); disturb = f" [{command}]"
+        disturb = stopped = ""
+        if a.disturb and chance.random() < a.often:
+            for command in chance.sample(a.disturb, min(len(a.disturb), chance.choice([1, 1, 2]) if a.may_fail else 1)):
+                command = command.replace("WAIT", str(chance.randrange(0, 25))).replace("FOR", str(chance.choice([3, 10, 25, 60])))
+                subprocess.Popen(command, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); disturb += f" [{command}]"
         mode = "--fleet" if a.fleet else "--local"
         if n and chance.random() < 0.12:
             wait = chance.uniform(0.5, 15); c = subprocess.Popen([a.flock, "test", mode], cwd=repo.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try: c.wait(wait)
             except subprocess.TimeoutExpired:
-                c.send_signal(signal.SIGINT); cancelled += 1; disturb += f" [cancelled after {wait:.1f} s"; t = time.time()
-                try: code = c.wait(150); disturb += f", exit {code} {time.time() - t:.0f} s later]"
+                with_ = chance.choice([signal.SIGINT, signal.SIGINT, signal.SIGTERM, signal.SIGKILL]); c.send_signal(with_); cancelled += 1; stopped = f" [{with_.name} after {wait:.1f} s"; t = time.time()
+                try: code = c.wait(150); stopped += f", exit {code} {time.time() - t:.0f} s later]"
                 except subprocess.TimeoutExpired: c.kill(); print(f"step {n}: DIFFERENT: a cancelled run did not end within 150 s"); return 1
+        what[-1] += stopped
         before = set(runner.runs())
         with open(repo.root + ".flock.txt", "w") as log:
+            began = time.time()
             flock = subprocess.Popen([a.flock, "test", mode, "--json"], cwd=repo.root, stdout=log, stderr=subprocess.STDOUT)
             code, expected, output = fresh(repo, repo.root + ".fresh")
-            try: got = flock.wait(900)
+            try: got = flock.wait(max(1, 900 - (time.time() - began)))
             except subprocess.TimeoutExpired: flock.kill(); got = "timeout"
         new = sorted(set(runner.runs()) - before)
         results, summary, problems = runner.read_run(new[-1], compare.json.load(open(os.path.join(new[-1], "summary.json")))) if new and os.path.exists(os.path.join(new[-1], "summary.json")) else ([], None, ["no summary"])
@@ -286,13 +293,17 @@ def main():
         lines = [f"{compare.Compare.show(t)}: fresh copy {dict(want.get(t, {}))}, flock {dict(have.get(t, {}))}" for t in sorted(set(want) | set(have), key=str) if want.get(t) != have.get(t)] if compiles else []
         if (code == 0) != (got == 0): lines.append(f"exit code: fresh copy {code}, flock {got}")
         if compiles: lines += problems
+        note = ""
+        if lines and disturb and a.may_fail and got not in (0, "timeout"):
+            said = [l for l in open(repo.root + ".flock.txt", errors="replace").read().splitlines() if re.search(r"FAILED|flock:|dropped|lost|not here|did not", l)][-4:]
+            lines, failed, note = [], failed + 1, f"; red, exit {got}: " + " | ".join(l.strip()[:220] for l in said)
         tests += len(results); broken += not compiles
-        print(f"step {n} ({time.time() - started:.0f} s): {'; '.join(what)}{disturb}: {len(results)} tests{'' if code == 0 else ', red' if compiles else ', does not compile'}{'' if not lines else ' DIFFERENT'}", flush=True)
+        print(f"step {n} ({time.time() - started:.0f} s): {'; '.join(what)}{disturb}: {len(results)} tests{'' if code == 0 else ', red' if compiles else ', does not compile'}{note}{'' if not lines else ' DIFFERENT'}", flush=True)
         if lines:
             print("\n".join("  " + l for l in lines[:20])); print(f"seed {seed}, step {n}; the tree is in {repo.root}, the fresh copy in {repo.root}.fresh, flock's output in {repo.root}.flock.txt")
             if not expected: print(output[-1500:])
             return 1
-    print(f"SAME: seed {seed}, {n + 1} steps, {tests} test results compared, {broken} trees that do not compile, {cancelled} runs cancelled, {(time.time() - started) / 60:.0f} minutes")
+    print(f"SAME: seed {seed}, {n + 1} steps, {tests} test results compared, {broken} trees that do not compile, {cancelled} runs cancelled, {failed} red because of a breakage, {(time.time() - started) / 60:.0f} minutes")
     return 0
 
 

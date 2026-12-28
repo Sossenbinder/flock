@@ -474,7 +474,7 @@ public static partial class HostSetup
         echo "user=$(id -un)"
         for p in pacman apt-get dnf zypper apk; do if command -v "$p" >/dev/null 2>&1; then echo "pm=$p"; break; fi; done
         echo "git=$(git --version 2>/dev/null | awk '{print $3}')"
-        [ "$(uname -s)" = Darwin ] || for t in flock setsid; do command -pv "$t" >/dev/null 2>&1 || command -v "$t" >/dev/null 2>&1 || echo "missing=$t"; done
+        for t in $(__flock_missing); do echo "missing=$t"; done
         command -v tar >/dev/null 2>&1 || echo "missing=tar"
         for t in curl wget; do command -v "$t" >/dev/null 2>&1 && echo "fetch=$t"; done
         if ! command -v docker >/dev/null 2>&1; then

@@ -36,10 +36,13 @@ public sealed class BashScript
           command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }
           __flock_util() { perl -e 'use Fcntl ":flock"; my ($wait, $fd) = @ARGV; open(my $f, ">&=", $fd) or exit 1; my $until = time + $wait; until (flock($f, LOCK_EX | LOCK_NB)) { exit 1 if time >= $until; select(undef, undef, undef, 0.2) }' "$([ "$1" = -w ] && echo "$2" || echo 0)" "${!#}"; }
           __flock_setsid() { exec perl -MPOSIX -e 'POSIX::setsid(); $SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV; exit 127' "$@"; }
+          __flock_missing() { :; }
           __flock_load() { echo "$(sysctl -n vm.loadavg | tr -d '{}' | awk '{ print $1 }' | tr , .) $(sysctl -n hw.ncpu)"; }
         else
           if command -pv flock >/dev/null 2>&1; then __flock_util() { command -p flock "$@"; }; else __flock_util() { flock "$@"; }; fi
           __flock_setsid() { exec setsid -w "$@"; }
+          # Tried, not looked up: BusyBox (Alpine) has tools of these names without the options.
+          __flock_missing() { __flock_util --version >/dev/null 2>&1 || echo flock; setsid -w true 2>/dev/null || echo setsid; }
           __flock_load() { local l1; read -r l1 _ < /proc/loadavg; echo "$l1 $(nproc)"; }
         fi
         """;

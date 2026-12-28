@@ -2,7 +2,8 @@
 # docs/fleet.md on three virtual machines, from nothing, as CI runs it: add-machine over SSH with its root steps, doctor, a run, an
 # agent restart, a machine cut off in the middle of a run and back, a power cut, an update. About seven minutes. Every check
 # that fails ends it with status 1. Needs what vms.sh needs; the machines stay up afterwards (vms.sh down).
-#   e2e.sh [step]...      all steps in order, or only these (install server desktop run restart cutoff power update)
+#   e2e.sh [step]...      all steps in order, or only these (install server desktop run restart cutoff power update);
+#                         random: not among them, five minutes of sandbox/compare/steps.py on the fleet, agents being killed
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -112,6 +113,12 @@ step_update() {
   expect "$out/update.log" '^PASSED: 24 passed' "the result"
   local version; version="$(laptop 'flock --version')"
   [ "$(count "$out/update.log" "joins .*flock ${version%%+*}")" = 2 ] || fail "not both agents run ${version%%+*}"
+}
+
+step_random() {
+  say "random changes, each result against a fresh copy"
+  laptop "cd ~ && python3 flock/sandbox/compare/steps.py steps/shop --minutes 5 --frameworks net10.0 --fleet --often 0.2 --disturb 'ssh dev@desktop systemctl --user kill -s KILL flock-agent' --disturb 'ssh dev@server systemctl --user restart flock-agent'" | tee "$out/random.log" || fail "random steps"
+  expect "$out/random.log" '^SAME: ' "the result"
 }
 
 steps=("$@"); [ $# -gt 0 ] || steps=(install server desktop run restart cutoff power update)

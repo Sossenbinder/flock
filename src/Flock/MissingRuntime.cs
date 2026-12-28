@@ -37,19 +37,27 @@ public static partial class MissingRuntime
                $"{(found.Count == 0 ? "" : $" (it has {string.Join(", ", found)})")}. Install it:\n    {install($"--version {m.Groups[1].Value}")}";
     }
 
-    /// <summary><see cref="Sdk(string, Func{string, string})"/>, asked of the machine in <paramref name="workDir"/> (below FLOCK_HOME).</summary>
+    /// <summary>
+    /// <see cref="Sdk(string, Func{string, string})"/>, asked of the machine in <paramref name="workDir"/> (below FLOCK_HOME); before that,
+    /// whether it has what every job is started with.
+    /// </summary>
     public static async Task<string?> SdkAsync(Remote remote, string workDir, CancellationToken ct)
     {
         var r = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", workDir).Line($$"""
+            [ -z "$(__flock_missing)" ] || { echo {{NoUtilLinux}}; exit 0; }
             cd "$FLOCK_HOME/$WORKDIR" || exit 0
             out="$(dotnet --version 2>&1 < /dev/null)" && exit 0
             printf '%s\n' "$out"
             {{WhereDotnetIs}}
             """), ct);
+        if (r.StdOut.StartsWith(NoUtilLinux, StringComparison.Ordinal))
+            return "flock needs flock and setsid of util-linux, which this machine does not have (Alpine: apk add util-linux bash git)";
         var lines = r.StdOut.Split('\n');
         return Sdk(r.StdOut, what => InstallCommand(what,
             lines.LastOrDefault(l => l.StartsWith("root /", StringComparison.Ordinal))?["root ".Length..] ?? "~/.dotnet", lines.Contains("writable")));
     }
+
+    private const string NoUtilLinux = "no-util-linux";
 
     private const string WhereDotnetIs = """
         # Asked of dotnet itself first: on the PATH may be a wrapper or a version manager's shim, with the runtimes elsewhere.
