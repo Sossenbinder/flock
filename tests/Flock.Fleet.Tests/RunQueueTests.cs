@@ -313,6 +313,20 @@ public sealed class RunQueueTests
     }
 
     [Fact]
+    public void A_machine_that_waits_for_another_run_holds_up_no_retry()
+    {
+        var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1)]);
+        Ready(q, "m1", "s1");
+        Assert.True(q.Join("m2", "s2", 1, "0.1.0", FleetProtocol.Version).Accepted);
+        q.Complete(Take(q, "m1", "s1").LeaseId, Failed("T.A"));
+        Assert.Null(q.Take("m1", "s1", 0).Lease);
+        q.Raw(new RunEvent { Type = EventTypes.HostWaiting, Host = "m2", Reason = "in use" });
+        Assert.Equal(2, Take(q, "m1", "s1").Attempt);
+        q.Prepared("m2", "s2");
+        Assert.False(q.State.Machines["m2"].Waiting);
+    }
+
+    [Fact]
     public void A_machine_that_leaves_no_longer_holds_up_the_retry_rule_and_its_leases_go_back()
     {
         var q = NewQueue(shards: [new Shard("a", "T.csproj", null, 1), new Shard("b", "T.csproj", null, 1)]);

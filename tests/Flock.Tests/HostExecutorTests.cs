@@ -67,13 +67,12 @@ public sealed class HostExecutorTests : IDisposable
         var context = new RunContext("run", new TestPlan("repo", null, [], null), "", "", _dir.Combine("results"), null);
         var log = new List<string>();
         var waits = new TaskCompletionSource();
-        var over = new TaskCompletionSource();
         RemoteHostExecutor Third() => new(remote, context, m =>
         {
             log.Add(m);
             if (m.Contains("waiting for one"))
                 waits.TrySetResult();
-        }, prepareWorktree: (_, _) => Task.FromResult(new ScriptResult(0, "", ""))) { RunOver = over.Task };
+        }, prepareWorktree: (_, _) => Task.FromResult(new ScriptResult(0, "", "")));
         var first = await remote.AcquireWorktreeAsync("repo", 2, Ct);
         await using var second = await remote.AcquireWorktreeAsync("repo", 2, Ct);
 
@@ -88,8 +87,56 @@ public sealed class HostExecutorTests : IDisposable
             Assert.Single(log, m => m.Contains("waiting for one"));
 
             await using var fourth = Third();
-            over.SetResult();
-            await Assert.ThrowsAsync<OperationCanceledException>(() => fourth.PrepareAsync(Ct));
+            preparing = fourth.PrepareAsync(Ct);
+            while (!fourth.Waiting)
+                await Task.Delay(20, Ct);
+            fourth.RunOver();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => preparing);
         }
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_clock_set_back_during_the_build_means_building_again_from_an_empty_checkout()
+    {
+        var dotnet = _dir.Combine("dotnet");
+        File.WriteAllText(dotnet, "#!/bin/sh\ncase \"$*\" in build*) echo built >> output;; esac\n");
+        File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var setBack = 0L;
+        var log = new List<string>();
+        var remote = new Remote(new HostConfig("local", null, 1, dotnet), _dir.Combine("home")) { TimesSetBack = () => setBack };
+        var context = new RunContext("run", new TestPlan("repo", null, [new Shard("s", "T.csproj", null, null)], null), "", "", _dir.Combine("results"), null);
+        var worktree = _dir.Combine("home", "repo", "wt-0");
+        var written = 0;
+        await using var executor = new RemoteHostExecutor(remote, context, m =>
+        {
+            log.Add(m);
+            if (m.Contains("] building T.csproj") && setBack == 0)
+                setBack = 1;
+        }, prepareWorktree: (_, _) =>
+        {
+            written++;
+            Assert.False(File.Exists(Path.Combine(worktree, "output")));
+            Directory.CreateDirectory(worktree);
+            return Task.FromResult(new ScriptResult(0, "", ""));
+        });
+
+        Assert.True(await executor.PrepareAsync(Ct));
+        Assert.Equal(2, written);
+        Assert.Equal("built\n", File.ReadAllText(Path.Combine(worktree, "output")));
+        Assert.Single(log, m => m.Contains("set back while it built"));
+    }
+
+    /// <summary>A repository for an SDK before 10: <c>dotnet test</c> runs the tests through the VSTest target and passes no logger on.</summary>
+    [Theory(Timeout = TestTimeout.Ms)]
+    [InlineData("<IsTestingPlatformApplication>true</IsTestingPlatformApplication><TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>", false)]
+    [InlineData("<IsTestProject>true</IsTestProject>", false)]
+    [InlineData("<IsTestingPlatformApplication>true</IsTestingPlatformApplication>", true)]
+    public async Task No_results_are_only_right_when_the_project_says_it_has_no_tests(string says, bool right)
+    {
+        // Nothing dotnet test prints is evidence: this target replaces the one that would run the tests.
+        var result = await RunAsync(new Shard("s", "Lib/Lib.csproj", null, null), ("global.json", "{}"), ("Directory.Build.props", "<Project />"),
+            ("Lib/Lib.csproj", string.Format(Library, says, "")), ("Directory.Build.targets", "<Project><Target Name=\"VSTest\" /></Project>"));
+        Assert.Equal((0, right), (result.ExitCode, result.Succeeded));
+        Assert.Equal(!right, result.ResultsMissing);
     }
 }

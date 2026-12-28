@@ -43,7 +43,9 @@ public static class AutoPlan
         if (projects.Count == 0)
             throw new PlanException($"no test projects found in this repository (name them in {RepoSettings.FileName}: \"testProjects\")");
         var repoName = settings.RepoName ?? SafeId(Path.GetFileName(repoRoot.TrimEnd('/')));
-        return Build(repoName, settings, projects, TimingStore.Load(flockDir), found, slots, found.RollForward);
+        var timings = TimingStore.Load(flockDir);
+        var doubtful = await ExplicitTests.MaybeOnlyAsync(repoRoot, commit, timings.Projects.Values.SelectMany(p => p.Classes.Keys), ct);
+        return Build(repoName, settings, projects, timings, found, slots, found.RollForward, doubtful);
     }
 
     public static string StemOf(string project) => Path.GetFileNameWithoutExtension(project.Split('/')[^1]);
@@ -136,7 +138,8 @@ public static class AutoPlan
     }
 
     public static Result Build(string repoName, RepoSettings settings, IReadOnlyList<string> projects, TimingStore timings,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1, IReadOnlySet<string>? rollForward = null)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? frameworks = null, int slots = 1, IReadOnlySet<string>? rollForward = null,
+        IReadOnlySet<string>? maybeOnlyExplicit = null)
     {
         var notes = new List<string>();
         var targets = Targets(projects, frameworks, settings.Frameworks, notes);
@@ -178,7 +181,9 @@ public static class AutoPlan
                 notes.Add($"{Label(project)}{suffix}: class timings but no shard wall times yet (they come from runs of flock's own plans); one shard this time");
             }
             var groups = ClassGroups(classes.Select(c => c.Key).ToList());
-            count = Math.Clamp(count, 1, Math.Max(1, groups.Count));
+            // Every shard needs a class that surely has a test to run (ExplicitTests).
+            bool Sure(IEnumerable<string> group) => maybeOnlyExplicit is null || !group.All(maybeOnlyExplicit.Contains);
+            count = Math.Clamp(count, 1, Math.Max(1, groups.Count(Sure)));
 
             var name = framework is null ? stem : $"{stem}-{framework}";
             string NewId(string id)
@@ -212,6 +217,15 @@ public static class AutoPlan
                 var i = Enumerable.Range(0, count).MinBy(i => (all[i].seconds, all[i].classes.Count));
                 all[i].classes.AddRange(g);
                 all[i].seconds += g.Sum(c => weights[c]);
+            }
+            for (var i = 0; i < count; i++)
+            {
+                if (Sure(all[i].classes))
+                    continue;
+                var to = Enumerable.Range(0, count).Where(j => j != i && Sure(all[j].classes) && all[j].classes.Count > 0).MinBy(j => all[j].seconds);
+                all[to].classes.AddRange(all[i].classes);
+                all[to].seconds += all[i].seconds;
+                all[i] = ([], 0);
             }
             var bins = all.Where(b => b.classes.Count > 0).ToArray();
             if (bins.Length < 2)

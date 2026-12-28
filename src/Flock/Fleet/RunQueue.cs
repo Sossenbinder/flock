@@ -49,6 +49,9 @@ public sealed class RunMachine
     /// <summary>Since when its free slot leaves the queue's rest to machines with less to do (<see cref="RunQueue.Take"/>).</summary>
     [Id(7)] public DateTimeOffset? LeavingSince { get; set; }
 
+    /// <summary>Other runs hold all its checkouts; it is ready when one of them ends, so nobody should count on it.</summary>
+    [Id(8)] public bool Waiting { get; set; }
+
     public bool CanRun(FleetShard shard) => shard.Requires is not { Length: > 0 } r || !r.Any(Missing.Contains);
 }
 
@@ -180,6 +183,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         {
             m.State = MachineStates.Ready;
             m.WasPrepared = true;
+            m.Waiting = false;
         }
     }
 
@@ -238,7 +242,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
             if (!m.CanRun(w.Shard))
                 continue;
             // Retry elsewhere, but only wait for machines that can run this shard at all.
-            if ((w.AvoidMachine == machine || w.CannotRunOn(machine)) && HasOther(w, than: machine))
+            if (w.CannotRunOn(machine) ? HasOther(w, than: machine) : w.AvoidMachine == machine && HasOther(w, than: machine, ready: true))
                 continue;
             if (LessBusyTakeIt(w, m))
                 return new TakeResult(null, false);
@@ -262,7 +266,7 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
         int Held(string machine) => state.Leases.Values.Count(l => l.Machine == machine);
         var mine = Held(m.Name);
         if (m.Slots < 2 || mine == 0 || state.Pending.Count > state.Machines.Values
-                .Where(x => x.Name != m.Name && x.Name != w.AvoidMachine && MachineStates.InRun(x.State) && x.CanRun(w.Shard) && !w.CannotRunOn(x.Name))
+                .Where(x => x.Name != m.Name && !x.Waiting && x.Name != w.AvoidMachine && MachineStates.InRun(x.State) && x.CanRun(w.Shard) && !w.CannotRunOn(x.Name))
                 .Sum(x => Math.Max(0, Math.Min(x.Slots, mine) - Held(x.Name))))
         {
             m.LeavingSince = null;
@@ -273,8 +277,9 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
     }
 
     /// <summary>Whether another machine of the run can do it, as far as is known.</summary>
-    private bool HasOther(WorkItem w, string than) =>
-        state.Machines.Values.Any(x => x.Name != than && MachineStates.InRun(x.State) && x.CanRun(w.Shard) && !w.CannotRunOn(x.Name));
+    /// <param name="ready">Without those that wait for another run to end.</param>
+    private bool HasOther(WorkItem w, string than, bool ready = false) =>
+        state.Machines.Values.Any(x => x.Name != than && !(ready && x.Waiting) && MachineStates.InRun(x.State) && x.CanRun(w.Shard) && !w.CannotRunOn(x.Name));
 
     /// <summary>True while the agent should go on with the attempt; false: stop and kill it (cancelled or lost).</summary>
     public bool Renew(string leaseId)
@@ -393,7 +398,19 @@ public sealed class RunQueue(RunState state, Func<DateTimeOffset>? clock = null)
     // ------------------------------------------------------------------ events
 
     /// <summary>An event an agent recorded (build, environment); <paramref name="json"/> is a serialized <see cref="RunEvent"/>.</summary>
-    public void AppendRaw(string json) => Emit(new FleetEvent(0, FleetEventKind.Raw, Json: json));
+    public void AppendRaw(string json)
+    {
+        Emit(new FleetEvent(0, FleetEventKind.Raw, Json: json));
+        if (!json.Contains(EventTypes.HostWaiting, StringComparison.Ordinal))
+            return;
+        try
+        {
+            if (JsonSerializer.Deserialize<RunEvent>(json, EventJson.Options) is { Type: EventTypes.HostWaiting, Host: { } host }
+                && state.Machines.TryGetValue(host, out var m) && m.State == MachineStates.Preparing)
+                m.Waiting = true;
+        }
+        catch (JsonException) { }
+    }
 
     public void Raw(RunEvent e) => AppendRaw(JsonSerializer.Serialize(e, EventJson.Options));
 

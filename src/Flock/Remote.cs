@@ -333,22 +333,32 @@ public sealed class Remote
     /// <summary>
     /// Before the files of a run go into <paramref name="workDir"/>. MSBuild builds what is newer than its output, so output from
     /// before the clock was set back would pass for newer than any change, in whatever project of the graph: a worktree with a file
-    /// from the future is deleted, and everything is built anew. So it is when <paramref name="anew"/> says so.
+    /// written in the future is deleted, and everything is built anew. So it is when <paramref name="anew"/> says so. When a file
+    /// was written is its ctime; its mtime may be any a test, a package or the repository gave it.
     /// Returns that file (null: none), and the machine's clock to compare with <see cref="ClockAsync"/> after the build.
     /// </summary>
-    public async Task<(string? FromTheFuture, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct)
+    /// <param name="now">For tests: what counts as now.</param>
+    public async Task<(string? FromTheFuture, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct, DateTimeOffset? now = null)
     {
         var before = await ClockAsync(ct);
-        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Line("""
+        // Moved away first: what cannot be deleted (files a container wrote as root) must not stay in the way of the next checkout.
+        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Var("NOW", now is { } t ? $"@{t.ToUnixTimeSeconds()}" : "").Line("""
             WT="$FLOCK_HOME/$WORKDIR"
+            for OLD in "$WT".old.*; do [ -e "$OLD" ] && rm -rf -- "$OLD" 2>/dev/null; done
             [ -d "$WT" ] || exit 0
-            : > "$WT.now" || exit 0
-            FUTURE="$(find "$WT" -name node_modules -prune -o -type f -newer "$WT.now" -print 2>/dev/null | head -n 1)"
+            : > "$WT.now" || exit 1
+            [ -z "$NOW" ] || touch -d "$NOW" "$WT.now" || exit 1
+            WRITTEN=-cnewer; find "$WT.now" -cnewer "$WT.now" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
+            FUTURE="$(find "$WT" -name node_modules -prune -o -type f "$WRITTEN" "$WT.now" -print 2>/dev/null | head -n 1)"
             rm -f "$WT.now"
             [ -n "$ANEW$FUTURE" ] || exit 0
-            rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.links"
+            mv -- "$WT" "$WT.old.$$" || exit 1
+            rm -rf -- "$WT.state" "$WT.built" "$WT.links"
+            rm -rf -- "$WT.old.$$" 2>/dev/null
             printf '%s' "${FUTURE#"$WT/"}"
             """), ct);
+        if (!r.Ok)
+            throw new InvalidOperationException($"could not look through the checkout {workDir}: {r.ErrorText}");
         return (r.StdOut.Length > 0 ? r.StdOut : null, before);
     }
 
@@ -356,16 +366,24 @@ public sealed class Remote
     /// <param name="SetBack">On this machine: how often its clock was set back since flock started, also when it was corrected at once.</param>
     public sealed record ClockReading(double? Offset, long SetBack)
     {
-        public bool WentBackUntil(ClockReading later) => later.SetBack > SetBack || later.Offset < Offset - 0.5;
+        public bool WentBackUntil(ClockReading later) => later.SetBack > SetBack || later.Offset < Offset - 1.5;
     }
+
+    /// <summary>How often this machine's clock was set back; tests pretend it was.</summary>
+    public Func<long> TimesSetBack { get; init; } = () => ClockWatch.SetBack;
 
     public async Task<ClockReading> ClockAsync(CancellationToken ct)
     {
         if (Host.IsLocal)
-            return new ClockReading(null, ClockWatch.SetBack);
+            return new ClockReading(null, TimesSetBack());
         var r = await RunScriptAsync(NewScript().Line("""
-            read -r UP _ < /proc/uptime && echo "$(date +%s.%N) $UP"
+            read -r UP _ < /proc/uptime || exit 1
+            NOW="$(date +%s.%N)"
+            case "$NOW" in *[!0-9.]*|*.) NOW="$(date +%s)" ;; esac # BusyBox knows no nanoseconds
+            echo "$NOW $UP"
             """), ct);
+        if (!r.Ok)
+            throw new InvalidOperationException($"could not read the machine's clock: {r.ErrorText}");
         return new ClockReading(r.StdOut.Trim().Split(' ') is [var now, var up]
             && double.TryParse(now, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.TryParse(up, System.Globalization.CultureInfo.InvariantCulture, out var u) ? n - u : null, 0);
     }
@@ -379,14 +397,15 @@ public sealed class Remote
     {
         var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line("""
             BASE="$FLOCK_HOME/$REPO"; MIRROR="$BASE/mirror.git"; WT="$BASE/$WT_NAME"
-            if [ -e "$WT/.git" ] && git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then
+            # An agent on this machine makes a repository of its own there.
+            if [ -e "$WT/.git" ] && [ "$(cd "$WT" && cd -P "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd)" = "$(cd -P "$MIRROR" && pwd)" ]; then
               git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
             else
-              rm -rf -- "$WT"
+              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.links"
               git -C "$MIRROR" worktree prune
               git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA" || exit 1
             fi
-            git -C "$WT" ls-files -s -z | tr '\0' '\n' | grep '^120000 ' > "$WT.links.new"
+            git -C "$WT" ls-files -s -z | tr '\0' '\n' | LC_ALL=C grep -a '^120000 ' > "$WT.links.new"
             if [ -s "$WT.links.new" ] || [ -s "$WT.links" ]; then
               ROOT="$(cd -P "$WT" && pwd)" || exit 1
               SAME=; cmp -s "$WT.links.new" "$WT.links" && SAME=1

@@ -82,7 +82,7 @@ lease in the run's state rather than a grain activation that placement could put
 | What happens | How the run notices | What it does |
 | --- | --- | --- |
 | A machine dies (kill, crash, power) | Orleans declares its silo `Dead` in the membership table; the run grain checks the membership snapshot every 2 s | Its attempts go back to the queue (`hostLost`, no retry used); the machine leaves the run (`hostDropped`) |
-| A machine freezes (paused container, suspended laptop) | Same, once probes fail (connection-liveness suppression is off, see [Failure detection](#coordination)) | Same. When it wakes up, its silo learns it is dead, the agent kills its attempts and starts a new silo |
+| A machine freezes (paused container, suspended laptop) | Same, once probes fail (connection-liveness suppression is off, see [Failure detection](#coordination)) | Same. When it wakes up, its silo learns it is dead, the agent kills its attempts and starts itself anew |
 | An agent restarts quickly (before Orleans noticed) | `Join` from the same machine with a new silo address | The old silo's attempts are lost at once |
 | An agent stops gracefully (Ctrl-C, `docker stop`) | It reports its attempts as ended without a verdict | Requeued at once, like lost ones |
 | An agent is wedged but alive | Its lease is not renewed for 60 s | Requeued |
@@ -162,8 +162,9 @@ without use, image lists after 30 days.
 **Keep the flock home outside any repository.** `dotnet test` looks for `global.json` in parent directories.
 
 **The service** is a systemd user unit; `flock agent` runs the same in the foreground. Orleans' fatal-error handler would end
-the process when a silo learns it was declared dead; the agent replaces it and starts a new silo in the same process, so a
-machine that slept rejoins by itself.
+the process when a silo learns it was declared dead; the agent stops the silo instead and then
+replaces its own process image (`execv`, `ProcessImage.cs`), so a machine that slept rejoins by itself, under the same process id.
+A new silo in the old process is not enough: Orleans' stopped one went on retrying in the background.
 
 ## Setting machines up
 

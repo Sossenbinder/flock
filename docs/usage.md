@@ -11,7 +11,8 @@ submodules with their files.
 
 - **Test projects**: every `.csproj`, `.fsproj` and `.vbproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
   `Microsoft.NET.Test.Sdk`, or an application of Microsoft.Testing.Platform (which `dotnet test` runs only where `global.json`
-  selects that platform, and reports as an error elsewhere; so does flock). No restore is needed for that. The answer is cached in `.flock/` until a project, props or targets file
+  selects that platform, and reports as an error elsewhere; so does flock). No restore is needed for that, except for a project
+  that says `IsTestProject` is false and references a test framework all the same: only its packages tell. The answer is cached in `.flock/` until a project, props or targets file
   changes.
 - **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
 - **Shards**: one per test project and framework on the first run. After that, long projects are split by test class, from
@@ -52,6 +53,9 @@ because of the test platform:
 - **Skipped** counts every test the results file lists as not executed. With NUnit those are also inconclusive tests (`Assume`) and
   `[Explicit]` ones, which `dotnet test` leaves out of its last line. NUnit does not list `[Explicit]` tests at all when there is a
   filter, so a project that is split shows fewer skipped ones. They run in neither case.
+
+- **`TestingPlatformDotnetTestSupport`** (Microsoft.Testing.Platform with an SDK before 10) writes no results flock could read: such a
+  project makes the run red, with the reason.
 
 A shard that ended without results, or with results that cannot be read, never counts as passed, whatever its exit code.
 

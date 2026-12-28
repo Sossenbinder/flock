@@ -127,13 +127,11 @@ public static class FleetRun
             {
                 foreach (var (path, (machine, id)) in owed.ToList())
                 {
-                    if (await TryFetchAsync(machine, id, path) is not { } error)
+                    var late = sw.Elapsed > ResultsWait;
+                    if (late || await TryFetchAsync(machine, id, path) is null)
                         owed.Remove(path);
-                    else if (sw.Elapsed > ResultsWait)
-                    {
-                        log($"[{machine}] could not get {Path.GetFileName(path)} from it: {error}");
-                        owed.Remove(path);
-                    }
+                    if (late)
+                        log($"[{machine}] could not get {Path.GetFileName(path)} from it");
                 }
                 try { await Task.Delay(TimeSpan.FromSeconds(owed.Count > 0 ? 2 : 0), ct); } catch (OperationCanceledException) { }
             }

@@ -42,8 +42,10 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private readonly Dictionary<string, int> _shardIndex = run.Plan.Shards
         .Select((s, i) => (s.Id, i)).ToDictionary(x => x.Id, x => x.i, StringComparer.Ordinal);
 
-    /// <summary>Completes when the run ended without this host: nothing to wait for any more.</summary>
-    public Task RunOver { get; init; } = new TaskCompletionSource().Task;
+    private readonly TaskCompletionSource _runOver = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void RunOver() => _runOver.TrySetResult();
+    public bool Waiting { get; private set; }
 
     public string Name => remote.Name;
     public int Slots => remote.Host.Slots;
@@ -75,51 +77,59 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         }
         var clock = await WriteWorktreeAsync(anew: false, ct);
 
-        // The warm environment comes up alongside the test build (docs/warm-env.md).
-        using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var envTask = PrepareEnvironmentAsync(envCts.Token);
-        try
+        for (var again = 1; ; again++)
         {
-            await BuildTestsAsync(ct);
-            // What was built after that looks older than what was built before it, and may have been left out of what uses it.
-            for (var again = 1; clock.WentBackUntil(await remote.ClockAsync(ct)); again++)
+            // The warm environment comes up alongside the test build (docs/warm-env.md), from the same checkout.
+            using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var envTask = PrepareEnvironmentAsync(envCts.Token);
+            var sound = false;
+            try
             {
-                if (again > 3)
-                    throw new InvalidOperationException("this machine's clock is set back again and again while it builds, so nobody knows what is in the build");
-                log($"[{Name}] this machine's clock was set back while it built: building everything again");
-                _notBuilt.Clear();
-                clock = await WriteWorktreeAsync(anew: true, ct);
                 await BuildTestsAsync(ct);
+                // What was built after that looks older than what was built before it, and may have been left out of what uses it.
+                sound = !clock.WentBackUntil(await remote.ClockAsync(ct));
             }
+            finally
+            {
+                if (!sound)
+                {
+                    await envCts.CancelAsync();
+                    try { await envTask; } catch (OperationCanceledException) { }
+                }
+            }
+            if (sound)
+            {
+                _envVariables = await envTask;
+                return true;
+            }
+            if (again > 3)
+                throw new InvalidOperationException("this machine's clock is set back again and again while it builds, so nobody knows what is in the build");
+            log($"[{Name}] this machine's clock was set back while it built: building everything again");
+            _notBuilt.Clear();
+            clock = await WriteWorktreeAsync(anew: true, ct);
         }
-        catch
-        {
-            await envCts.CancelAsync();
-            try { await envTask; } catch (OperationCanceledException) { }
-            throw;
-        }
-        _envVariables = await envTask;
-        return true;
     }
 
     /// <summary>Several people may test the same repository at once; who comes third waits for one of the others.</summary>
     private async Task<LockLease> WaitForWorktreeAsync(CancellationToken ct)
     {
-        var said = false;
         for (var waited = Stopwatch.StartNew(); ;)
         {
             if (await remote.AcquireWorktreeAsync(Repo, WorktreePoolSize, ct) is { } lease)
+            {
+                Waiting = false;
                 return lease;
+            }
             if (waited.Elapsed >= WorktreeWait)
                 throw new InvalidOperationException($"no free checkout: other runs have held all {WorktreePoolSize} for {(int)WorktreeWait.TotalMinutes} min");
-            if (!said)
+            if (!Waiting)
             {
                 var why = $"all {WorktreePoolSize} checkouts here are in use by other runs; waiting for one";
                 log($"[{Name}] {why}");
                 events?.Append(new RunEvent { Type = EventTypes.HostWaiting, Host = Name, Reason = why });
-                said = true;
+                Waiting = true;
             }
-            if (await Task.WhenAny(RunOver, Task.Delay(TimeSpan.FromSeconds(2), ct)) == RunOver)
+            if (await Task.WhenAny(_runOver.Task, Task.Delay(TimeSpan.FromSeconds(2), ct)) == _runOver.Task)
                 throw new OperationCanceledException("the run is over");
             ct.ThrowIfCancellationRequested();
         }
@@ -385,29 +395,47 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             : await remote.FetchAsync(run.RunId, trx, localTrx, ct);
         if (result.ExitCode != 0 && MissingRuntime.Describe(result.OutputTail) is { } missing && NoResults(fetched ? localTrx : null))
             return new ShardExecution(result.ExitCode, null, missing) { CannotRunHere = true };
-        if (result.ExitCode == 0 && !fetched && !(app is null && await NothingToTestAsync(job, localTrx, ct)))
-            return new ShardExecution(0, null, NoResultsFile) { ResultsMissing = true };
+        if (result.ExitCode == 0 && !fetched && (app is null ? await WhyNoResultsAsync(shard, job, localTrx, ct) : NoResultsFile) is { } why)
+            return new ShardExecution(0, null, why) { ResultsMissing = true };
         return new ShardExecution(result.ExitCode, fetched || result.ExitCode == 0 ? localTrx : null, result.ExitCode == 0 ? null : result.OutputTail);
     }
 
     /// <summary>Why a shard is no pass although <c>dotnet test</c> ended with 0.</summary>
     public const string NoResultsFile = "dotnet test ended with exit code 0, but there is no results file, so nobody knows which tests ran";
 
+    /// <summary>The same, for a project flock knows the reason of.</summary>
+    public const string OldTestingPlatform = NoResultsFile + ". The project runs its tests on Microsoft.Testing.Platform through TestingPlatformDotnetTestSupport, " +
+        "which writes none; with the .NET 10 SDK and \"test\": { \"runner\": \"Microsoft.Testing.Platform\" } in global.json, flock can read them";
+
     /// <summary>
     /// VSTest writes a results file even when a project has no tests. There is none only when <c>dotnet test</c> did not start it,
-    /// because the project is no test project after all in a Release build: then there are no tests, and an empty file says so.
+    /// because the project is no test project after all in a Release build: MSBuild has to say so, then there are no tests, an empty
+    /// file is written, and this returns null. Otherwise: why nobody knows.
     /// </summary>
-    private async Task<bool> NothingToTestAsync(string job, string localTrx, CancellationToken ct)
+    private async Task<string?> WhyNoResultsAsync(Shard shard, string job, string localTrx, CancellationToken ct)
     {
+        var script = remote.NewScript().Var("WORKDIR", WorkDir).Var("PROJECT", shard.Project)
+            .Array("MORE", shard.Framework is null ? [] : [$"-p:TargetFramework={shard.Framework}"]).Line("""
+            cd "$FLOCK_HOME/$WORKDIR" || exit 1
+            dotnet msbuild "$PROJECT" -nologo -p:Configuration=Release ${MORE[@]+"${MORE[@]}"} -getProperty:IsTestProject -getProperty:IsTestingPlatformApplication \
+              -getProperty:TestingPlatformDotnetTestSupport
+            """);
+        var asked = await remote.RunScriptAsync(script, ct);
+        bool Says(string property) => TestProjectFinder.Property(asked.StdOut, property).Equals("true", StringComparison.OrdinalIgnoreCase);
+        if (!asked.Ok || !asked.StdOut.Contains("\"IsTestProject\"", StringComparison.Ordinal) || Says("IsTestProject"))
+            return NoResultsFile;
+        // Its tests run through the VSTest target of an SDK before 10, which passes no logger on.
+        if (Says("IsTestingPlatformApplication") && Says("TestingPlatformDotnetTestSupport"))
+            return OldTestingPlatform;
         var console = localTrx + ".log";
         if (!await remote.FetchAsync(run.RunId, $"{job}.log", console, ct))
-            return false;
+            return NoResultsFile;
         var output = await File.ReadAllTextAsync(console, ct);
         File.Delete(console);
         if (output.Contains("Test run for ", StringComparison.Ordinal) || output.Contains("test files matched", StringComparison.Ordinal))
-            return false;
+            return NoResultsFile;
         await File.WriteAllTextAsync(localTrx, Trx.Empty, ct);
-        return true;
+        return null;
     }
 
     /// <summary>

@@ -147,7 +147,13 @@ public static partial class TestProjectFinder
                 // then runs; its packages say so, once they are restored.
                 if (testingPlatform && Property(r.StandardOutput, "IsTestProject").Equals("false", StringComparison.OrdinalIgnoreCase)
                     && (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct))))
-                    answer = Evaluated((await AskAsync(["-restore", .. frameworks.Where(AutoPlan.RunsHere).Take(frameworks.Count > 1 ? 1 : 0).Select(f => $"-p:TargetFramework={f}")])).StandardOutput) ?? answer;
+                {
+                    var restored = await AskAsync(["-restore", .. frameworks.Where(AutoPlan.RunsHere).Take(frameworks.Count > 1 ? 1 : 0).Select(f => $"-p:TargetFramework={f}")]);
+                    // Without an answer it goes along, and is asked again next time.
+                    if (restored.ExitCode != 0 || Evaluated(restored.StandardOutput) is not { } says)
+                        return (true, false, frameworks, roll, null);
+                    answer = says;
+                }
                 if (answer is { } known)
                     return (known, true, frameworks, roll, null);
                 // Not restored yet: the packages say it, also those a Directory.Build.props adds.
@@ -187,7 +193,7 @@ public static partial class TestProjectFinder
     public static List<string> Frameworks(string json) =>
         Split(Property(json, "TargetFrameworks") is { Length: > 0 } several ? several : Property(json, "TargetFramework"));
 
-    private static string Property(string json, string name)
+    public static string Property(string json, string name)
     {
         try
         {

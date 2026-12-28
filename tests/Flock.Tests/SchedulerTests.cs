@@ -22,6 +22,16 @@ public sealed class SchedulerTests
 
         public Task<bool> PrepareAsync(CancellationToken ct) => Prepare(ct);
 
+        /// <summary>All its checkouts are in use by others, for as long as the run lasts.</summary>
+        public bool Waiting { get; init; }
+        private readonly TaskCompletionSource _over = new();
+        public void RunOver() => _over.TrySetResult();
+        public async Task<bool> WaitAsync(CancellationToken ct)
+        {
+            await _over.Task.WaitAsync(ct);
+            throw new OperationCanceledException("the run is over");
+        }
+
         public async Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct)
         {
             Started.Enqueue((shard.Id, attempt));
@@ -418,5 +428,29 @@ public sealed class SchedulerTests
         while ((current = Volatile.Read(ref target)) < value && Interlocked.CompareExchange(ref target, value, current) != current)
         {
         }
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_host_that_waits_for_another_run_holds_up_neither_a_retry_nor_the_end()
+    {
+        FakeHost busy = null!;
+        busy = new FakeHost("busy") { Waiting = true, Prepare = ct => busy.WaitAsync(ct) };
+        var free = new FakeHost("free") { Run = (_, attempt, _) => Task.FromResult(attempt == 1 ? new ShardExecution(1, null, "no") : Pass) };
+        var result = await new Scheduler([busy, free]).RunAsync([S("a", 1)], Ct);
+        Assert.Equal([("a", 1), ("a", 2)], free.Started);
+        Assert.False(result.Cancelled);
+        Assert.False(result.Hosts[0].Prepared);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_the_only_free_host_cannot_run_goes_to_the_one_that_was_waiting()
+    {
+        var gate = new TaskCompletionSource();
+        var busy = new FakeHost("busy") { Waiting = true, Prepare = async ct => { await gate.Task.WaitAsync(ct); return true; } };
+        var free = new FakeHost("free") { Run = (_, _, _) => { gate.TrySetResult(); return Task.FromResult(new ShardExecution(1, null, "no runtime") { CannotRunHere = true }); } };
+        var result = await new Scheduler([busy, free]).RunAsync([S("a", 1)], Ct);
+        Assert.Equal([("a", 1)], free.Started);
+        Assert.Equal([("a", 2)], busy.Started);
+        Assert.True(result.AllPassed([S("a", 1)]));
     }
 }

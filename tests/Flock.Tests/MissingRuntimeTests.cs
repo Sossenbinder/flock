@@ -96,6 +96,7 @@ public sealed class MissingRuntimeTests
             EOF
               exit 1;;
               --list-runtimes) echo "Microsoft.NETCore.App 10.0.1 [/x]";;
+              msbuild*IsTestProject*) echo '{ "Properties": { "IsTestProject": "" } }';;
             esac
             """, Ct);
         File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);

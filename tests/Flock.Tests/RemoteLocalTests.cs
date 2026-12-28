@@ -364,18 +364,24 @@ public sealed class RemoteLocalTests : IDisposable
         }
         Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture); // the first run
         Files();
-        File.SetLastWriteTimeUtc(Path.Combine(wt, "node_modules/x/index.js"), DateTime.UtcNow.AddDays(1)); // a package's own time
+        // What a test, a package or the repository gave a file is no sign of anything.
+        File.SetLastWriteTimeUtc(Path.Combine(wt, "obj/T0.dll"), DateTime.UtcNow.AddDays(30));
         Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture);
         Assert.True(File.Exists(Path.Combine(wt, "obj/T0.dll")) && File.Exists(wt + ".state"));
 
         // Built while the clock was seven minutes ahead: Lib.dll, built again now, would look older than T0.dll.
-        File.SetLastWriteTimeUtc(Path.Combine(wt, "obj/T0.dll"), DateTime.UtcNow.AddMinutes(7));
-        Assert.Equal("obj/T0.dll", (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture);
+        Assert.NotNull((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct, now: DateTimeOffset.UtcNow.AddMinutes(-7))).FromTheFuture);
         Assert.Equal([wt + ".lock"], Directory.GetFileSystemEntries(_home.Combine("shop")));
 
         Files();
+        // What cannot be deleted does not stay in the way.
+        File.SetUnixFileMode(Path.Combine(wt, "obj"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
         await _remote.StartWorktreeAsync("shop/wt-0", anew: true, Ct);
         Assert.False(Directory.Exists(wt));
+        if (Directory.GetDirectories(_home.Combine("shop")) is [var left]) // none when root runs the tests
+            File.SetUnixFileMode(Path.Combine(left, "obj"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct);
+        Assert.Empty(Directory.GetDirectories(_home.Combine("shop")));
     }
 
     [Fact]

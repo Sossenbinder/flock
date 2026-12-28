@@ -234,7 +234,8 @@ public sealed partial class AgentWorker(
         var fetching = copying.UntilRunOverAsync(docker ? Task.Run(() => FetchImagesAsync(plan.RepoName, copying, ct), CancellationToken.None) : Task.FromResult(new List<TransferSource>()));
         var watching = docker ? Task.Run(() => WatchImagesAsync(plan.RepoName, imagesCts.Token), CancellationToken.None) : Task.CompletedTask;
         var executor = new RemoteHostExecutor(remote, context, m => logger.LogInformation("{Message}", m), sink,
-            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra, fetching) { RunOver = copying.Over };
+            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra, fetching);
+        _ = copying.Over.ContinueWith(_ => executor.RunOver(), TaskScheduler.Default);
         _joined[spec.RunId] = 1;
         try
         {

@@ -15,14 +15,16 @@ internal static class ProcessImage
     /// <summary>Returns only when it did not work, or when flock is not the program (a test host).</summary>
     public static void StartAgain()
     {
-        if (!OperatingSystem.IsLinux() || Assembly.GetEntryAssembly() != typeof(ProcessImage).Assembly)
+        // The program file may have been replaced since: then the path leads to the new one.
+        if (!OperatingSystem.IsLinux() || Assembly.GetEntryAssembly() != typeof(ProcessImage).Assembly
+            || Environment.ProcessPath is not { } program || !File.Exists(program))
             return;
         string?[] arguments;
         try { arguments = [.. File.ReadAllText("/proc/self/cmdline").TrimEnd('\0').Split('\0'), null]; }
         catch (IOException) { return; }
         // .NET ignores it, and a program keeps what its predecessor ignored: every test process would inherit that.
         Signal(SigPipe, 0);
-        Execv("/proc/self/exe", arguments);
+        Execv(program, arguments);
         Signal(SigPipe, 1);
     }
 

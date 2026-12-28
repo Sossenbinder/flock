@@ -21,6 +21,12 @@ public interface IHostExecutor
     /// must kill the remote work before throwing <see cref="OperationCanceledException"/>.
     /// </summary>
     Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct);
+
+    /// <summary>Still in <see cref="PrepareAsync"/> because other runs use the host: nobody should count on it.</summary>
+    bool Waiting => false;
+
+    /// <summary>Every shard is done. A host that is <see cref="Waiting"/> then ends <see cref="PrepareAsync"/> with an <see cref="OperationCanceledException"/>.</summary>
+    void RunOver() { }
 }
 
 /// <summary>
@@ -166,7 +172,7 @@ public sealed class Scheduler(
         var ordered = Order(shards);
         foreach (var s in ordered)
             _observer.ShardQueued(s, 1);
-        var run = new RunState(ordered.Select(s => new WorkItem(s, 1, null)), hosts.ToDictionary(h => h.Name, h => h.Slots, StringComparer.Ordinal));
+        var run = new RunState(ordered.Select(s => new WorkItem(s, 1, null)), hosts.ToDictionary(h => h.Name, h => h.Slots, StringComparer.Ordinal), hosts);
         var statuses = new HostRunStatus[hosts.Count];
 
         await Task.WhenAll(hosts.Select((h, i) => RunHostAsync(h, run, ct, status => statuses[i] = status)));
@@ -195,6 +201,11 @@ public sealed class Scheduler(
             {
                 prepared = false;
                 error = "cancelled";
+            }
+            catch (OperationCanceledException) when (run.Over)
+            {
+                prepared = false;
+                error = "the others were done before one of its checkouts was free";
             }
             catch (Exception ex)
             {
@@ -242,7 +253,8 @@ public sealed class Scheduler(
                     run.InFlight++;
                     run.Held[host.Name]++;
                 }
-                changed = run.LeavingSince.ContainsKey(host.Name) ? Task.WhenAny(run.Changed, Task.Delay(TimeSpan.FromSeconds(1), ct)) : run.Changed;
+                // Also when a shard is left that this host should not take while another may: that one may begin to wait.
+                changed = run.Pending.Count > 0 ? Task.WhenAny(run.Changed, Task.Delay(TimeSpan.FromSeconds(1), ct)) : run.Changed;
             }
 
             if (item is null)
@@ -309,6 +321,9 @@ public sealed class Scheduler(
                     run.Pending.Insert(0, next);
                 run.Pulse();
             }
+            if (run.Over)
+                foreach (var h in hosts)
+                    h.RunOver();
 
             _log($"[{host.Name}] {item.Shard.Id} {Describe(attempt)}" +
                  (retry && failed ? next.Tests is null ? "; retrying the whole shard" : $"; retrying {Plural(next.Tests.Count, "failed test")}" : ""));
@@ -384,9 +399,12 @@ public sealed class Scheduler(
 
         private readonly IReadOnlyDictionary<string, int> _slots;
 
-        public RunState(IEnumerable<WorkItem> items, IReadOnlyDictionary<string, int> slots)
+        private readonly IReadOnlyList<IHostExecutor> _hosts;
+
+        public RunState(IEnumerable<WorkItem> items, IReadOnlyDictionary<string, int> slots, IReadOnlyList<IHostExecutor> hosts)
         {
             _slots = slots;
+            _hosts = hosts;
             Pending = items.ToList();
             Alive = slots.Keys.ToHashSet(StringComparer.Ordinal);
             Held = slots.Keys.ToDictionary(h => h, _ => 0, StringComparer.Ordinal);
@@ -396,6 +414,15 @@ public sealed class Scheduler(
         public List<WorkItem> Pending { get; }
         public List<ShardAttempt> Attempts { get; } = [];
         public HashSet<string> Alive { get; }
+
+        /// <summary>Those that can be counted on: not the ones that wait for another run to end.</summary>
+        private IEnumerable<string> Ready => _hosts.Where(h => !h.Waiting && Alive.Contains(h.Name)).Select(h => h.Name);
+
+        /// <summary>Nothing is queued or running.</summary>
+        public bool Over
+        {
+            get { lock (Gate) return Pending.Count == 0 && InFlight == 0; }
+        }
 
         /// <summary>Hosts that became unreachable mid-run, with the reason.</summary>
         public Dictionary<string, string> Lost { get; } = new(StringComparer.Ordinal);
@@ -422,7 +449,7 @@ public sealed class Scheduler(
             for (var i = 0; i < Pending.Count; i++)
             {
                 var w = Pending[i];
-                if ((w.AvoidHost == host || w.CannotRun.Contains(host)) && w.HasOther(Alive, than: host))
+                if (w.CannotRun.Contains(host) ? w.HasOther(Alive, than: host) : w.AvoidHost == host && w.HasOther(Ready, than: host))
                     continue;
                 if (LessBusyTakeIt(w, host))
                     return null;
@@ -440,7 +467,7 @@ public sealed class Scheduler(
         private bool LessBusyTakeIt(WorkItem w, string host)
         {
             var mine = Held[host];
-            if (mine == 0 || Pending.Count > Alive.Where(h => h != host && h != w.AvoidHost && !w.CannotRun.Contains(h))
+            if (mine == 0 || Pending.Count > Ready.Where(h => h != host && h != w.AvoidHost && !w.CannotRun.Contains(h))
                     .Sum(h => Math.Max(0, Math.Min(_slots[h], mine) - Held[h])))
             {
                 LeavingSince.Remove(host);

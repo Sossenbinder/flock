@@ -75,6 +75,42 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
+    public void Every_shard_has_a_class_that_surely_has_tests_to_run()
+    {
+        for (var seed = 0; seed < 100; seed++)
+        {
+            var r = new Random(seed);
+            var known = Enumerable.Range(0, r.Next(2, 12)).Select(i => $"N.C{i}").ToList();
+            var doubtful = known.Where(_ => r.Next(2) == 0).ToHashSet();
+            var settings = new RepoSettings(Projects: new Dictionary<string, ProjectSettings> { ["T"] = new(Shards: r.Next(2, 6)) });
+            var shards = AutoPlan.Build("Demo", settings, ["T/T.csproj"], Timings("T", known.ToDictionary(c => c, _ => (double)r.Next(100)), (110, 200), (210, 400)),
+                maybeOnlyExplicit: doubtful).Plan.Shards;
+            var sure = known.Where(c => !doubtful.Contains(c)).ToList();
+            bool Selects(Shard s, string c) => s.Filter is not { } f || TestingPlatform.Parse(f)!.All(any => any.Any(x => $"{c}.M".Contains(x.Value) == (x.Operator == "~")));
+            Assert.True(shards.Count == 1 || shards.All(s => sure.Any(c => Selects(s, c))), $"seed {seed}");
+            Assert.All(known, c => Assert.Single(shards, s => Selects(s, c)));
+        }
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_class_that_may_have_only_explicit_tests_is_known_from_the_sources()
+    {
+        using var repo = new TempDir();
+        async Task<string[]> DoubtfulAsync(params (string File, string Text)[] files)
+        {
+            foreach (var (file, text) in files)
+                await File.WriteAllTextAsync(repo.Combine(file), text, TestContext.Current.CancellationToken);
+            var commit = (await Snapshot.CreateAsync(repo.Path, TestContext.Current.CancellationToken)).Commit;
+            return [.. (await ExplicitTests.MaybeOnlyAsync(repo.Path, commit, ["N.Plain", "N.Slow", "N.Slow+Inner`1", "N.Child(1,\"a.b\")", "N.Gone", "N.F"], TestContext.Current.CancellationToken)).Order(StringComparer.Ordinal)];
+        }
+        await Git.RunAsync(repo.Path, ["init", "-q"], TestContext.Current.CancellationToken);
+        Assert.Empty(await DoubtfulAsync(("a.cs", "public class Plain { /* explicit, Explicit = true */ }")));
+        Assert.Equal(["N.Child(1,\"a.b\")", "N.Gone", "N.Slow", "N.Slow+Inner`1"], await DoubtfulAsync(("b.cs", "[Test, Explicit]\nclass Slow\n{ class Inner<T> { } }"),
+            ("c c.cs", "sealed class Child : Slow { }"), ("d.fs", "type F() =\n  member _.X = 1")));
+        Assert.Equal(6, (await DoubtfulAsync(("e.cs", "[assembly: Explicit(\"all\")]"))).Length);
+    }
+
+    [Fact]
     public void Start_up_never_outweighs_the_work_of_a_shard()
     {
         // A large project as measured: 49 s start-up, 0.276 s of wall per class second, 4,096 class seconds.
