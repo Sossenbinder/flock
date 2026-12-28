@@ -66,7 +66,11 @@ class Compare:
         self.repo = os.path.abspath(a.checkout)
         self.out = os.path.abspath(a.out or os.path.join(self.repo, ".flock", "compare"))
         os.makedirs(self.out, exist_ok=True)
-        with_platform = os.path.join(self.repo, "global.json")
+        # Where one would work: a global.json next to the solution counts only there, unless the root has something of its own.
+        self.where = os.path.dirname(os.path.join(self.repo, a.solution or ""))
+        if not os.path.exists(os.path.join(self.where, "global.json")) or any(f == "global.json" or f.endswith((".sln", ".slnx", "proj")) for f in os.listdir(self.repo)):
+            self.where = self.repo
+        with_platform = os.path.join(self.where, "global.json")
         text = open(with_platform, encoding="utf-8-sig").read() if os.path.exists(with_platform) else ""
         self.mtp = re.search(r'"runner"\s*:\s*"Microsoft\.Testing\.Platform"', text) is not None
 
@@ -76,11 +80,11 @@ class Compare:
         d = os.path.join(self.out, f"dotnet-{n}")
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
-        target = [self.a.solution] if self.a.solution else []
+        target = [os.path.join(self.repo, self.a.solution)] if self.a.solution else []
         if self.mtp:
             return self.baseline_platform(n, d)
         code = run(["dotnet", "test", *target, "-c", "Release", "--logger", "trx;LogFilePrefix=r", "--results-directory", d, *(["-f", self.a.framework] if self.a.framework else [])],
-                   self.repo, os.path.join(d, "log.txt"), self.a.timeout)
+                   self.where, os.path.join(d, "log.txt"), self.a.timeout)
         results = []
         for base, _, files in os.walk(d):
             for f in files:
@@ -100,19 +104,19 @@ class Compare:
     def baseline_platform(self, n, d):
         """Microsoft.Testing.Platform: which option writes a TRX depends on the framework, so the names come from one run per project,
         the exit code and the total from a run of the whole."""
-        target = ["--solution", self.a.solution] if self.a.solution else []
-        code = run(["dotnet", "test", *target, "-c", "Release", "--no-progress", "--no-ansi", *(["-f", self.a.framework] if self.a.framework else [])], self.repo, os.path.join(d, "log.txt"), self.a.timeout)
+        target = ["--solution", os.path.join(self.repo, self.a.solution)] if self.a.solution else []
+        code = run(["dotnet", "test", *target, "-c", "Release", "--no-progress", "--no-ansi", *(["-f", self.a.framework] if self.a.framework else [])], self.where, os.path.join(d, "log.txt"), self.a.timeout)
         results = []
         log = open(os.path.join(d, "log.txt"), errors="replace").read()
         for i, (project, framework) in enumerate(self.projects()):
-            assets = subprocess.run(["dotnet", "msbuild", project, "-nologo", "-getProperty:ProjectAssetsFile"], cwd=self.repo, capture_output=True, text=True).stdout.strip()
+            assets = subprocess.run(["dotnet", "msbuild", os.path.join(self.repo, project), "-nologo", "-getProperty:ProjectAssetsFile"], cwd=self.where, capture_output=True, text=True).stdout.strip()
             packages = open(assets).read() if os.path.exists(assets) else ""
             r = os.path.join(d, str(i))
             options = [["--report-xunit-trx"]] if '"xunit.v3.' in packages else []
             options += [["--report-trx"]] if '"Microsoft.Testing.Extensions.TrxReport/' in packages else []
             for option in [*options, ["--output", "Detailed"]]:
-                if run(["dotnet", "test", "--project", project, "-c", "Release", "--no-build", "--no-progress", "--no-ansi", *(["-f", framework] if framework else []),
-                        "--results-directory", r, *option], self.repo, os.path.join(d, f"{i}.txt"), self.a.timeout) != 5:
+                if run(["dotnet", "test", "--project", os.path.join(self.repo, project), "-c", "Release", "--no-build", "--no-progress", "--no-ansi", *(["-f", framework] if framework else []),
+                        "--results-directory", r, *option], self.where, os.path.join(d, f"{i}.txt"), self.a.timeout) != 5:
                     break  # 5: an option its framework does not know
             files = [f for f in (os.listdir(r) if os.path.isdir(r) else []) if f.endswith(".trx")]
             for f in files:
