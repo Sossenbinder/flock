@@ -344,12 +344,12 @@ public sealed class Remote
     {
         var before = await ClockAsync(ct);
         // Moved away first: what cannot be deleted (files a container wrote as root) must not stay in the way of the next checkout.
-        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Var("NOW", now is { } t ? $"@{t.ToUnixTimeSeconds()}" : "").Line("""
+        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Var("NOW", now?.ToLocalTime().ToString("yyyyMMddHHmm.ss", System.Globalization.CultureInfo.InvariantCulture) ?? "").Line("""
             WT="$FLOCK_HOME/$WORKDIR"
             for OLD in "$WT".old.*; do [ -e "$OLD" ] && rm -rf -- "$OLD" 2>/dev/null; done
             [ -d "$WT" ] || exit 0
             : > "$WT.now" || exit 1
-            [ -z "$NOW" ] || touch -d "$NOW" "$WT.now" || exit 1
+            [ -z "$NOW" ] || touch -t "$NOW" "$WT.now" || exit 1
             WRITTEN=-cnewer; find "$WT.now" -cnewer "$WT.now" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
             FUTURE="$(find "$WT" -name node_modules -prune -o -type f "$WRITTEN" "$WT.now" -print 2>/dev/null | head -n 1)"
             rm -f "$WT.now"

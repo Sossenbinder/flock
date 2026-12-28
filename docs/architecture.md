@@ -15,7 +15,7 @@ For whoever changes flock. Using it: [fleet.md](fleet.md), [ssh-hosts.md](ssh-ho
 
 | | Code | Does |
 | --- | --- | --- |
-| Snapshot | `Snapshot.cs` | the working tree as a commit that no branch points to; index, HEAD and stash stay as they are |
+| Snapshot | `Snapshot.cs` | the working tree, byte for byte, as a commit that no branch points to; index, HEAD and stash stay as they are |
 | Plan | `AutoPlan.cs`, `TestProjectFinder.cs`, `TimingStore.cs`, `Plan.cs` | test projects, target frameworks, and shards by the times of earlier runs (`.flock/timings.json`) |
 | Local and SSH mode | `TestRun.cs`, `Scheduler.cs`, `RemoteHostExecutor.cs`, `Remote.cs` | one queue in the client; each host gets the commit by `git push`, builds in a worktree of its own and runs shards as supervised jobs |
 | Fleet mode | `Fleet/` | the same host-side code inside an agent (an Orleans silo) per machine; the queue is a grain |
@@ -230,6 +230,9 @@ was last.
 
 ### Transfer
 
+- **Files as they are on disk.** `git add` changes some: line endings, Git LFS, filters. Tests on this machine would then see
+  other files than a plain `dotnet test`. So those are staged a second time without conversion, and flock's mirrors switch it off
+  for the checkout (`info/attributes`).
 - **Whole files by git blob id**, not deltas inside files. The large files of a repository rarely change; its sources are
   small.
 - **Images are not kept in the content store**: that would hold each one twice on both machines. A registry mirror would need

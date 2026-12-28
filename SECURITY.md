@@ -32,8 +32,9 @@ A clone of an unknown repository is unknown code. `flock test` in it is as dange
 ## What leaves your machine
 
 - **The working tree**, to every machine that takes part: committed, changed and untracked files, except what `.gitignore`
-  excludes. A `.env` file with secrets that is not ignored goes along. The copies stay in `~/.flock/` there until they are
-  replaced or cleaned up.
+  excludes. A `.env` file with secrets that is not ignored goes along. Files go as they are on your disk, so one that a git
+  filter encrypts for the repository (git-crypt, say) travels, and lies in your own `.git/objects`, in the clear. The copies stay
+  in `~/.flock/` there until they are replaced or cleaned up.
 - **Test results**: names, messages, stack traces and output. On a fleet, they also pass through the store and stay there up
   to a week.
 - **Nothing to anyone else.** flock has no telemetry and calls no service of its own. Machines download what a build needs

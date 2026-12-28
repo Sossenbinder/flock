@@ -10,7 +10,7 @@ Linux with the .NET 10 SDK, git and util-linux (on macOS, the tests of what need
 
 ```sh
 dotnet build Flock.slnx
-dotnet test --solution Flock.slnx    # under a minute; starts real processes, needs no network and no Docker
+dotnet test --solution Flock.slnx    # about a minute; starts real processes, needs no network and no Docker
 ./install.sh                         # your build as the global tool
 ```
 

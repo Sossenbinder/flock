@@ -225,12 +225,13 @@ public static class AgentCommand
         return builder.Build();
     }
 
-    internal static string FirstLine(Exception ex)
+    public static string FirstLine(Exception ex)
     {
         var inner = ex;
         while (inner.InnerException is not null && inner is AggregateException or OrleansException)
             inner = inner.InnerException;
-        return inner.Message.Split('\n')[0].Trim();
+        // Orleans quotes the whole request it turned down.
+        return inner.Message.Split('\n')[0].Split(" The rejected message is ")[0].Trim();
     }
 }
 

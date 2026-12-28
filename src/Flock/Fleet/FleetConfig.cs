@@ -131,6 +131,7 @@ public sealed record FleetConfig(
             o.ServiceId = ServiceId;
         });
         silo.Configure<SiloOptions>(o => o.SiloName = name);
+        silo.Services.AddSingleton<TimeProvider>(new SteadyTime());
         AddFleetPlacement(silo, Transient);
         silo.UseRedisClustering(o => o.ConfigurationOptions = RedisOptions(tls));
         silo.AddRedisGrainStorage(FleetStorage.Name, o =>
@@ -179,6 +180,7 @@ public sealed record FleetConfig(
             o.ClusterId = OrleansClusterId;
             o.ServiceId = ServiceId;
         });
+        client.Services.AddSingleton<TimeProvider>(new SteadyTime());
         client.UseRedisClustering(o => o.ConfigurationOptions = RedisOptions(tls));
         client.UseTls(tls.Node, o => ConfigureTls(o, tls));
         client.Services.Configure<GatewayOptions>(o => o.GatewayListRefreshPeriod = TimeSpan.FromSeconds(10));

@@ -285,6 +285,12 @@ catch (System.ComponentModel.Win32Exception ex) when (ex.Message.Contains("file 
     Console.Error.WriteLine("flock: git and bash have to be installed here; one of them is not on the PATH");
     return ExitCodes.Usage;
 }
+catch (Exception ex) when (ex is Orleans.Runtime.OrleansException or TimeoutException)
+{
+    // A machine that has just gone or come back: a minute later the others know.
+    Console.Error.WriteLine($"flock: the fleet did not answer: {Flock.Fleet.AgentCommand.FirstLine(ex)}; try again in a minute, or ask `flock fleet doctor`");
+    return ExitCodes.Failed;
+}
 catch (Exception ex)
 {
     Console.Error.WriteLine($"flock: unexpected error, please report it:\n{ex}");
