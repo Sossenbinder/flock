@@ -285,7 +285,7 @@ public static partial class TestProjectFinder
         {
             var listed = (xml ? XDocument.Parse(solution.TrimStart('\uFEFF')).Descendants().Where(e => e.Name.LocalName == "Project").Select(e => (string?)e.Attribute("Path") ?? "")
                 : ProjectLine().Matches(solution).Select(m => m.Groups[1].Value)).Where(IsProjectFile).ToList();
-            return xml && listed.Distinct(StringComparer.OrdinalIgnoreCase).Count() < listed.Count ? null : listed;
+            return xml && listed.Select(p => p.Replace('\\', '/')).Distinct(StringComparer.OrdinalIgnoreCase).Count() < listed.Count ? null : listed;
         }
         catch (System.Xml.XmlException) { return null; }
     }

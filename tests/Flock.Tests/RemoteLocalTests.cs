@@ -317,18 +317,43 @@ public sealed class RemoteLocalTests : IDisposable
         await CheckoutAsync();
         Write("bin/a.dll");
         Write("bin/data 1.txt");
+        Write("bin/gone.txt");
         Write("obj/a.cache");
+        Directory.CreateDirectory(Path.Combine(wt, "bin", "empty"));
+        File.WriteAllText(_home.Combine("shop", "neighbour.txt"), "x");
         await _remote.RecordBuiltAsync("shop/wt-0", Ct);
         await Task.Delay(20, Ct);
         Write("bin/report.html");
         Write("bin/out put/deep/video.ts");
         Write("bin/data 1.txt", "changed");
+        File.SetLastWriteTimeUtc(Path.Combine(wt, "bin", "data 1.txt"), DateTime.UtcNow.AddDays(-1)); // File.Copy brings the time along
+        File.Delete(Path.Combine(wt, "bin", "gone.txt"));
         Write("obj/later.cache");
+        Write("bin/.installed");
+        Write("bin/.app/node_modules/config");
+        Directory.CreateDirectory(Path.Combine(wt, "bin", "queue"));
+        Write("bin/tmp\n../neighbour.txt"); // a name with a line break leads nowhere
+        Directory.CreateDirectory(Path.Combine(wt, "bin", "unreadable"));
+        File.SetUnixFileMode(Path.Combine(wt, "bin", "unreadable"), UnixFileMode.None);
         var locked = Path.Combine(wt, "bin", "out put", "deep");
         File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         await CheckoutAsync();
-        Assert.Equal([".gitignore", "a.txt", "bin/a.dll", "obj/a.cache", "obj/later.cache"], Left());
-        Assert.False(Directory.Exists(Path.Combine(wt, "bin", "out put")));
+        Assert.Equal([".gitignore", "a.txt", "bin/a.dll", "bin/tmp\n../neighbour.txt", "obj/a.cache", "obj/later.cache"], Left());
+        Assert.Equal(["empty", "tmp\n.."], Directory.EnumerateDirectories(Path.Combine(wt, "bin")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.True(File.Exists(_home.Combine("shop", "neighbour.txt")));
+        // A build may not make again what went.
+        Assert.Equal(["./bin/data 1.txt", "./bin/gone.txt"], (await _remote.NotBuiltAgainAsync("shop/wt-0", Ct)).Order(StringComparer.Ordinal));
+        Write("bin/data 1.txt");
+        Assert.Equal(["./bin/gone.txt"], await _remote.NotBuiltAgainAsync("shop/wt-0", Ct));
+        Write("bin/gone.txt");
+        Assert.Empty(await _remote.NotBuiltAgainAsync("shop/wt-0", Ct));
+
+        // A folder nobody may read, while the list is made.
+        Directory.CreateDirectory(Path.Combine(wt, "bin", "unreadable"));
+        File.SetUnixFileMode(Path.Combine(wt, "bin", "unreadable"), UnixFileMode.None);
+        await _remote.RecordBuiltAsync("shop/wt-0", Ct);
+        await CheckoutAsync();
+        File.SetUnixFileMode(Path.Combine(wt, "bin", "unreadable"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
         // A build that did not get as far as the tests: nothing is known.
         Write("bin/half.dll");
@@ -338,13 +363,21 @@ public sealed class RemoteLocalTests : IDisposable
         // A warm environment runs here: it may have changed its own files.
         Directory.CreateDirectory(_home.Combine("shop", "env", "key"));
         File.WriteAllText(_home.Combine("shop", "env", "key", "worktree"), "shop/wt-0\n");
+        File.WriteAllText(_home.Combine("shop", "env", "key", "apphost.pid"), $"{Environment.ProcessId}\n");
         await _remote.RecordBuiltAsync("shop/wt-0", Ct);
         await Task.Delay(20, Ct);
         Write("bin/half.dll", "changed");
         Write("bin/report.html");
         await CheckoutAsync();
         Assert.Contains("bin/half.dll", Left());
-        Assert.DoesNotContain("bin/report.html", Left());
+        Assert.Contains("bin/report.html", Left());
+
+        // It has stopped.
+        await _remote.RecordBuiltAsync("shop/wt-0", Ct);
+        Write("bin/later.html");
+        File.WriteAllText(_home.Combine("shop", "env", "key", "apphost.pid"), "999999999\n");
+        await CheckoutAsync();
+        Assert.DoesNotContain("bin/later.html", Left());
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
@@ -358,14 +391,18 @@ public sealed class RemoteLocalTests : IDisposable
         }
         Assert.Null(await DeletedAsync("one"));
         Assert.Null(await DeletedAsync("one"));
-        Assert.Null(await DeletedAsync(null)); // a shallow clone: nobody knows
+        Assert.Null(await DeletedAsync(null));
         Assert.Contains("another repository", await DeletedAsync("two"));
         Assert.False(Directory.Exists(wt));
         Assert.Null(await DeletedAsync("two"));
 
         using var repo = new TempDir();
         await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
-        Assert.Null(await Git.RepositoryAsync(repo.Path, Ct));
+        // Without a first commit, or with a shallow clone's: where it comes from, or lies.
+        var here = await Git.RepositoryAsync(repo.Path, Ct);
+        Assert.StartsWith("from ", here);
+        await Git.RunAsync(repo.Path, ["remote", "add", "origin", "https://example.com/shop.git"], Ct);
+        Assert.NotEqual(here, await Git.RepositoryAsync(repo.Path, Ct));
         foreach (var message in new[] { "first", "second" })
             await Git.RunAsync(repo.Path, ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", message], Ct);
         Assert.Equal(await Git.RunAsync(repo.Path, ["rev-parse", "HEAD~1"], Ct), await Git.RepositoryAsync(repo.Path, Ct));

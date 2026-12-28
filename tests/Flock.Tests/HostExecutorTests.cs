@@ -81,8 +81,8 @@ public sealed class HostExecutorTests : IDisposable
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Exit_code_0_without_a_results_file_is_no_pass()
     {
-        // What dotnet test prints when it starts VSTest, and nothing else.
-        const string says = "<Target Name=\"Says\" BeforeTargets=\"VSTest\"><Message Importance=\"High\" Text=\"Test run for Lib.dll\" /></Target>";
+        // What dotnet test prints when it starts VSTest, in the user's language, and nothing else.
+        const string says = "<Target Name=\"Says\" BeforeTargets=\"VSTest\"><Message Importance=\"High\" Text=\"Testlauf für /a/Lib.dll (.NETCoreApp,Version=v10.0)\" /></Target>";
         var result = await RunAsync(new Shard("s", "Lib/Lib.csproj", null, null), ("global.json", "{}"), ("Directory.Build.props", "<Project />"),
             ("Lib/Lib.csproj", string.Format(Library, "", says)));
         Assert.Equal((0, null, true), (result.ExitCode, result.TrxPath, result.ResultsMissing));

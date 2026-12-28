@@ -133,6 +133,7 @@ public sealed class AutoPlanTests
             "\tProject(\"{1}\")=\"B\",\"b b\\B.vbproj\", \"{4}\"\r\nProject(\"{5}\") = \"docs\", \"docs\", \"{6}\"\r\n", xml: false));
         Assert.Null(TestProjectFinder.ProjectsIn("<Solution>", xml: true));
         Assert.Null(TestProjectFinder.ProjectsIn("<Solution><Project Path=\"A.csproj\" /><Folder Name=\"/a/\"><Project Path=\"A.csproj\" /></Folder></Solution>", xml: true));
+        Assert.Null(TestProjectFinder.ProjectsIn("<Solution><Project Path=\"T/A.csproj\" /><Project Path=\"T\\A.csproj\" /></Solution>", xml: true));
     }
 
     [Theory]

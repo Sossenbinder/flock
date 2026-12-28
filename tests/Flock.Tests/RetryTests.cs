@@ -176,7 +176,7 @@ public sealed class RetrySelectionTests : IDisposable
     }
 
     [Fact]
-    public void A_project_may_not_be_without_tests_in_all_its_shards()
+    public void A_project_may_not_be_without_tests_in_its_only_shard_or_in_all()
     {
         var plan = new[] { new Shard("a", "A.csproj", "x", null), new Shard("b", "A.csproj", "y", null), new Shard("c", "C.csproj", "x", null) };
         File.WriteAllText(_dir.Combine("none.trx"), Trx.Empty);
@@ -184,7 +184,9 @@ public sealed class RetrySelectionTests : IDisposable
             new ScheduleResult([.. plan.Zip(exitCodes, (s, e) => new ShardAttempt(s, "local", 1, AttemptOutcome.Passed, TimeSpan.Zero, e, _dir.Combine("none.trx"), null))], [], [], false),
             TimeSpan.Zero, _dir.Path, []);
         Assert.True(Summarize(8, 0, 0).Success);
-        Assert.True(Summarize(0, 0, 8).Success); // with a filter of the repository's own
+        // With a filter that finds none, say.
+        Assert.False(Summarize(0, 0, 8).Success);
+        Assert.StartsWith("no test ran in C.csproj; dotnet test fails", Summarize(0, 0, 8).Shards[2].Error);
         var none = Summarize(8, 8, 0);
         Assert.False(none.Success);
         Assert.Equal(1, none.ExitCode);

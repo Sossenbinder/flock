@@ -68,7 +68,8 @@ because of the test platform:
 - **`-c Release`**, always.
 - **A project split into shards** runs its classes in several processes. Tests that depend on what another class left in a static
   field, a file or a port can pass split and fail whole, or the other way round. `"shards": 1` for the project in `.flock.json`
-  keeps it whole. Options a project passes to the testing platform itself (`TestingPlatformCommandLineArguments`), such as
+  keeps it whole. A shard asks for its classes by name, so an NUnit test whose arguments contain the full name of another class can
+  run, and count, twice. Options a project passes to the testing platform itself (`TestingPlatformCommandLineArguments`), such as
   `--minimum-expected-tests` or `--settings`, count for each shard and can make a split project red. `TestSessionTimeout` is for each
   shard as well.
 - **Projects are built by themselves**, not through the solution, so `$(SolutionDir)` is not set; `dotnet test` on a project does the
@@ -76,7 +77,9 @@ because of the test platform:
   note then), one it does not build at all, and dependencies between projects that are not references. Targets that a
   project without tests hooks after `VSTest`, and those in the outer build of a project with several frameworks, do not run.
 - **What an earlier build left** in the output is there in the next one, as in your own folder: a file that a target of the project's
-  own copied stays after its source is deleted, where a fresh clone does not have it.
+  own copied stays after its source is deleted, where a fresh clone does not have it. What tests left or changed there is gone
+  before the next build, except in `obj`, `node_modules` and folders with a dot (`.next`), and, with SSH hosts and on this machine, while a
+  [warm environment](warm-env.md) runs there.
 - **A results file name of the project's own** (`--report-trx-filename` in `TestingPlatformCommandLineArguments`) makes the run red;
   the message names the option.
 - **git in the checkout**: there is no history to ask. Tests that call `git describe` or look for a directory `.git`, and builds that

@@ -256,12 +256,12 @@ public static class Results
         }
 
         // A shard may find none of its tests, a project may not: `dotnet test` fails for it.
-        foreach (var parts in plan.GroupBy(s => (s.Project, s.Framework)).Where(g => g.Count() > 1))
+        foreach (var parts in plan.GroupBy(s => (s.Project, s.Framework)))
         {
             var ids = parts.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
             var of = shards.Where(s => ids.Contains(s.Id)).ToList();
             if (of.Count == ids.Count && of.All(s => s is { Outcome: "passed", ExitCode: ShardExecution.NoTests }))
-                shards = [.. shards.Select(s => ids.Contains(s.Id) ? s with { Outcome = "failed", Error = $"no test ran in the {of.Count} parts of {s.Project}{Shard.FrameworkSuffix(parts.Key.Framework)}; {ShardExecution.NoTestsFails}" } : s)];
+                shards = [.. shards.Select(s => ids.Contains(s.Id) ? s with { Outcome = "failed", Error = $"no test ran in {(of.Count == 1 ? "" : $"the {of.Count} parts of ")}{s.Project}{Shard.FrameworkSuffix(parts.Key.Framework)}; {ShardExecution.NoTestsFails}" } : s)];
         }
 
         var success = schedule.AllPassed(plan) && shards.All(s => s.Outcome == "passed");

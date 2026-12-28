@@ -401,16 +401,19 @@ public sealed class Remote
               case "$CWD/" in "$ROOT"/*) kill -KILL -- "-$PID" 2>/dev/null; sleep 1 ;; esac
             done
             OTHER=; [ -z "$REPOSITORY" ] || [ ! -f "$WT.repository" ] || [ "$(cat "$WT.repository")" = "$REPOSITORY" ] || OTHER=1
-            [ -z "$REPOSITORY" ] || echo "$REPOSITORY" > "$WT.repository" || exit 1
-            [ -d "$WT" ] || { rm -f -- "$WT".unfinished.*; exit 0; }
+            # Only once what the other one left is gone: this may be cut off, too.
+            __flock_mine() { [ -z "$REPOSITORY" ] || echo "$REPOSITORY" > "$WT.repository" || exit 1; }
+            [ -d "$WT" ] || { rm -f -- "$WT".unfinished.*; __flock_mine; exit 0; }
             : > "$WT.now" || exit 1
             [ -z "$NOW" ] || touch -t "$NOW" "$WT.now" || exit 1
             WRITTEN=-cnewer; find "$WT.now" -cnewer "$WT.now" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
             FUTURE="$(find "$WT" -name node_modules -prune -o -type f "$WRITTEN" "$WT.now" -print 2>/dev/null | head -n 1)"
             rm -f "$WT.now"
-            [ -n "$ANEW$FUTURE$UNFINISHED$OTHER" ] || exit 0
+            [ -n "$ANEW$FUTURE$UNFINISHED$OTHER" ] || { __flock_mine; exit 0; }
+            rm -rf -- "$WT.state" "$WT.built" "$WT.files" "$WT.changed" "$WT.links"
             mv -- "$WT" "$WT.old.$$" || exit 1
-            rm -rf -- "$WT.state" "$WT.built" "$WT.files" "$WT.links" "$WT".unfinished.*
+            rm -f -- "$WT".unfinished.*
+            __flock_mine
             rm -rf -- "$WT.old.$$" 2>/dev/null
             # What a warm environment serves from there is gone: it starts again.
             for FROM in "${WT%/*}"/env/*/worktree; do
@@ -451,23 +454,57 @@ public sealed class Remote
             && double.TryParse(now, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.TryParse(up, System.Globalization.CultureInfo.InvariantCulture, out var u) ? n - u : null, 0);
     }
 
-    /// <summary>The files below the current directory without those that are caches, whoever wrote them (<c>Fleet.Worktree</c>).</summary>
+    /// <summary>
+    /// <c>__flock_files</c>: the files and folders below the current directory without those that are caches, whoever wrote them
+    /// (<c>Fleet.Worktree</c>), one per line. What has a line break in its name is not among them: half a name may lead out of the checkout.
+    /// What nobody may read is left out. <c>__flock_remove</c> deletes what such a list names, also from folders nobody may write to; what
+    /// belongs to root (a container wrote it) stays.
+    /// </summary>
     private const string FilesOfWorktree = """
-        __flock_files() { find . \( -name obj -o -name node_modules -o -name '.?*' \) -prune -o \( -type f -o -type l \) "$@" -print; }
+        __flock_files() {
+          LC_ALL=C find . \( -type d \( -name obj -o -name node_modules -o -name '.?*' ! -path '*/bin/*' \) -o -path ./.git -o -name '*
+        *' \) -prune -o \( -type f -o -type l -o -type d \) "$@" -print 2>/dev/null || :
+        }
+        __flock_remove() {
+          tr '\n' '\0' < "$1" | xargs -0 rm -rf -- 2>/dev/null
+          while IFS= read -r LEFT; do
+            [ -e "$LEFT" ] || [ -L "$LEFT" ] || continue
+            [ -w "${LEFT%/*}" ] || chmod u+rwx "${LEFT%/*}"
+            [ -L "$LEFT" ] || [ ! -d "$LEFT" ] || find "$LEFT" -type d ! -perm -700 -exec chmod u+rwx {} \;
+            rm -rf -- "$LEFT"
+          done < "$1" 2>/dev/null
+          :
+        }
         """;
 
     /// <summary>
-    /// Notes which files are there once everything is built and before the first test starts; the next <see cref="CheckoutAsync"/> deletes
-    /// what has appeared since.
+    /// Notes which files and folders are there once everything is built and before the first test starts; the next
+    /// <see cref="CheckoutAsync"/> deletes what has appeared since.
     /// </summary>
     public async Task RecordBuiltAsync(string workDir, CancellationToken ct)
     {
         var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Line(FilesOfWorktree).Line("""
             WT="$FLOCK_HOME/$WORKDIR"
-            cd "$WT" && __flock_files > "$WT.files.new" && mv -f "$WT.files.new" "$WT.files"
+            cd "$WT" && __flock_files > "$WT.files.new" && [ "$(head -n 1 "$WT.files.new")" = . ] && mv -f "$WT.files.new" "$WT.files"
             """), ct);
         if (!r.Ok)
             throw new InvalidOperationException($"could not list what was built: {r.ErrorText}");
+    }
+
+    /// <summary>
+    /// The built files that tests had changed or deleted, that were therefore taken away before this build, and that it did not make
+    /// again: a target of the project's own may go by a note in <c>obj</c>. Those that are back are forgotten.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> NotBuiltAgainAsync(string workDir, CancellationToken ct)
+    {
+        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Line("""
+            WT="$FLOCK_HOME/$WORKDIR"
+            [ -s "$WT.changed" ] || exit 0
+            cd "$WT" || exit 1
+            while IFS= read -r FILE; do [ -e "$FILE" ] || [ -L "$FILE" ] || printf '%s\n' "$FILE"; done < "$WT.changed" > "$WT.changed.new"
+            mv -f "$WT.changed.new" "$WT.changed" && cat "$WT.changed"
+            """), ct);
+        return r.Ok ? r.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries) : throw new InvalidOperationException($"could not look through what was built: {r.ErrorText}");
     }
 
     /// <summary>
@@ -482,24 +519,29 @@ public sealed class Remote
             : > "$WT.unfinished.files" || exit 1
             # An agent on this machine makes a repository of its own there.
             if [ -e "$WT/.git" ] && [ "$(cd "$WT" && cd -P "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd)" = "$(cd -P "$MIRROR" && pwd)" ]; then
-              if [ -f "$WT.files" ]; then
+              # A warm environment that runs here has files of its own open; then nothing goes.
+              for FROM in "$BASE"/env/*/worktree; do
+                [ -f "$FROM" ] && [ "$(cat "$FROM")" = "$REPO/$WT_NAME" ] && PID="$(cat "${FROM%/*}/apphost.pid" 2>/dev/null)" && [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && rm -f "$WT.files"
+              done
+              if [ "$(head -n 1 "$WT.files" 2>/dev/null)" = . ]; then
                 # What the last run's tests left here goes, as Fleet.Worktree does it: a test that looks for a file finds the one from last time.
-                (cd "$WT" && __flock_files | awk 'NR == FNR { built[$0]; next } !($0 in built)' "$WT.files" - > "$WT.left") || exit 1
-                # And what they changed, for a build copies it again only when it is not there; not under a warm environment that runs here.
-                IN_USE=; for FROM in "$BASE"/env/*/worktree; do [ -f "$FROM" ] && [ "$(cat "$FROM")" = "$REPO/$WT_NAME" ] && IN_USE=1; done
-                [ -n "$IN_USE" ] || (cd "$WT" && __flock_files -newer "$WT.files" >> "$WT.left")
-                while IFS= read -r LEFT; do [ -w "$WT/${LEFT%/*}" ] || chmod u+rwx "$WT/${LEFT%/*}"; rm -f -- "$WT/$LEFT"; done < "$WT.left"
-                sed 's|/[^/]*$||' "$WT.left" | sort -ru | while IFS= read -r DIR; do
-                  while [ "$DIR" != . ] && rmdir "$WT/$DIR" 2>/dev/null; do DIR="${DIR%/*}"; done
-                done
-                rm -f "$WT.left" "$WT.files"
+                # A folder of theirs goes as a whole. So does what they changed, for a build copies it again only when it is not there.
+                WRITTEN=-cnewer; find "$WT.files" -cnewer "$WT.files" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
+                (
+                  cd "$WT" && __flock_files > "$WT.there" && __flock_files ! -type d "$WRITTEN" "$WT.files" > "$WT.touched" &&
+                  LC_ALL=C awk 'NR == FNR { built[$0]; next } !($0 in built) { came[$0]; up = $0; sub("/[^/]*$", "", up); if (!(up in came)) print }' "$WT.files" "$WT.there" > "$WT.left" &&
+                  { LC_ALL=C awk 'NR == FNR { built[$0]; next } $0 in built' "$WT.files" "$WT.touched"
+                    LC_ALL=C awk 'NR == FNR { there[$0]; next } !($0 in there)' "$WT.there" "$WT.files"; } >> "$WT.changed" &&
+                  __flock_remove "$WT.left" && __flock_remove "$WT.touched"
+                ) || exit 1
               fi
+              rm -f "$WT.left" "$WT.there" "$WT.touched" "$WT.files"
               git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || {
-                chmod -R u+rwX "$WT" # a test left a folder nobody may write to
+                find "$WT" -type d ! -perm -700 -exec chmod u+rwx {} \; # a test left a folder nobody may write to
                 git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
               }
             else
-              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.files" "$WT.links"
+              rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.files" "$WT.changed" "$WT.links"
               git -C "$MIRROR" worktree prune
               git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA" || exit 1
             fi

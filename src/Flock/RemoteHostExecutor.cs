@@ -84,17 +84,20 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         }
         var clock = await WriteWorktreeAsync(anew: false, ct);
 
-        for (var (again, cutOff) = (1, 0); ;)
+        for (var (again, cutOff, incomplete) = (1, 0, false); ;)
         {
             // The warm environment comes up alongside the test build (docs/warm-env.md), from the same checkout.
             using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var envTask = PrepareEnvironmentAsync(envCts.Token);
             var (sound, whole) = (false, false);
+            IReadOnlyList<string> gone = [];
             try
             {
                 whole = await BuildTestsAsync(ct);
                 // What was built after that looks older than what was built before it, and may have been left out of what uses it.
                 sound = whole && !clock.WentBackUntil(await remote.ClockAsync(ct));
+                if (sound && !incomplete)
+                    sound = (gone = OfThisRun(await remote.NotBuiltAgainAsync(WorkDir, ct))).Count == 0;
             }
             finally
             {
@@ -113,13 +116,22 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             }
             if (!whole && ++cutOff > 6)
                 throw new InvalidOperationException("the build is cut off again and again here, so nobody knows what is in it: " + string.Join('\n', _cutOff.Values));
-            if (whole && ++again > 4)
+            incomplete |= gone.Count > 0;
+            if (whole && gone.Count == 0 && ++again > 4)
                 throw new InvalidOperationException("this machine's clock is set back again and again while it builds, so nobody knows what is in the build");
-            log(whole ? $"[{Name}] this machine's clock was set back while it built: building everything again"
+            log(gone.Count > 0 ? $"[{Name}] the last run's tests changed {Scheduler.Plural(gone.Count, "built file")} that this build does not make again ({gone[0].TrimStart('.', '/')}): building everything again"
+                : whole ? $"[{Name}] this machine's clock was set back while it built: building everything again"
                 : $"[{Name}] that build did not end with an error of the compiler, so it may have left something half done: building again from nothing");
             _notBuilt.Clear();
             clock = await WriteWorktreeAsync(anew: true, ct);
         }
+    }
+
+    /// <summary>Without what belongs to projects this run does not build: a run that does will ask again.</summary>
+    private List<string> OfThisRun(IEnumerable<string> files)
+    {
+        var projects = run.Plan.Shards.Select(s => s.Project).Distinct(StringComparer.Ordinal).ToList();
+        return [.. files.Where(f => projects.Any(p => f.StartsWith($"./{Path.GetDirectoryName(p)}/".Replace("//", "/"), StringComparison.Ordinal) || f.Contains($"/{AutoPlan.StemOf(p)}/", StringComparison.Ordinal)))];
     }
 
     /// <summary>Several people may test the same repository at once; who comes third waits for one of the others.</summary>
@@ -515,7 +527,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             return NoResultsFile;
         var output = await File.ReadAllTextAsync(console, ct);
         File.Delete(console);
-        if (output.Contains("Test run for ", StringComparison.Ordinal) || output.Contains("test files matched", StringComparison.Ordinal))
+        // "Test run for … (.NETCoreApp,Version=v10.0)", in the user's language.
+        if (output.Contains("(.NETCoreApp,Version=", StringComparison.Ordinal) || output.Contains("test files matched", StringComparison.Ordinal))
             return NoResultsFile;
         await File.WriteAllTextAsync(localTrx, Trx.Empty, ct);
         return null;

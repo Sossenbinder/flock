@@ -66,14 +66,18 @@ public static class Git
     /// The repository's first commit, the same in every clone: it tells apart two whose folders have the same name, which then share a
     /// place on every machine. Null when nobody can tell (a shallow clone, no commit yet).
     /// </summary>
-    public static async Task<string?> RepositoryAsync(string repoRoot, CancellationToken ct)
+    public static async Task<string> RepositoryAsync(string repoRoot, CancellationToken ct)
     {
         try
         {
-            return await RunAsync(repoRoot, ["rev-parse", "--is-shallow-repository"], ct) != "false" ? null
-                : (await RunAsync(repoRoot, ["rev-list", "--max-parents=0", "HEAD"], ct)).Split('\n').Min(StringComparer.Ordinal);
+            if (await RunAsync(repoRoot, ["rev-parse", "--is-shallow-repository"], ct) == "false")
+                return (await RunAsync(repoRoot, ["rev-list", "--max-parents=0", "HEAD"], ct)).Split('\n').Min(StringComparer.Ordinal)!;
         }
-        catch (GitException) { return null; }
+        catch (GitException) { }
+        string place;
+        try { place = await RunAsync(repoRoot, ["config", "remote.origin.url"], ct); }
+        catch (GitException) { place = $"{Environment.MachineName}:{Path.GetFullPath(repoRoot)}"; }
+        return "from " + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(place)));
     }
 
     public static async Task<string> TopLevelAsync(string dir, CancellationToken ct) =>

@@ -169,16 +169,22 @@ public sealed class WorktreeTests : IDisposable
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task What_tests_left_behind_is_deleted_before_the_next_build_and_build_output_is_not()
     {
-        ManifestEntry[] snapshot = [Entry("src/a.cs", "A")];
+        ManifestEntry[] snapshot = [Entry("src/a.cs", "A"), Entry("web/package.json", "{}")];
         await Apply(snapshot);
         Write("src/bin/a.dll");
         Write("src/bin/keep/data.json");
+        Directory.CreateDirectory(Path.Combine(Wt, "src", "bin", "empty"));
         Worktree.RecordBuilt(Wt);
 
         // The tests run: output next to the assembly, a stray source file, caches of the build and of npm, a symlink out.
         Write("src/bin/videos/1/part.ts", "12345");
         Write("src/bin/keep/new.json", "123");
         Write("src/Stray.cs");
+        Write("src/bin/keep/.marker");
+        Directory.CreateDirectory(Path.Combine(Wt, "src", "bin", "queue"));
+        Write("src/bin/.app/node_modules/deep/config");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(Path.Combine(Wt, "src", "bin", ".app", "node_modules", "deep"), UnixFileMode.None);
         Write("src/obj/later.cache");
         Write("web/node_modules/pkg/index.js");
         Write("web/.next/server/page.js"); // a frontend that a warm environment still serves
@@ -189,7 +195,9 @@ public sealed class WorktreeTests : IDisposable
 
         var r = await Apply(snapshot);
 
-        Assert.Equal((4, 9L), (r.Leftovers, r.LeftoverBytes)); // 5 + 3 + 1 bytes and the link
+        Assert.Equal((5, 10L), (r.Leftovers, r.LeftoverBytes)); // 5 + 3 + 1 + 1 bytes and the link
+        Assert.Equal(["a.dll", "empty", "keep"], Directory.EnumerateFileSystemEntries(Path.Combine(Wt, "src", "bin")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.False(Has("src/bin/keep/.marker"));
         Assert.False(Directory.Exists(Path.Combine(Wt, "src", "bin", "videos")));
         Assert.False(Has("src/bin/keep/new.json"));
         Assert.False(Has("src/Stray.cs"));
@@ -199,10 +207,13 @@ public sealed class WorktreeTests : IDisposable
 
         // What they changed goes as well, for the build copies it anew; unless a warm environment runs here.
         Worktree.RecordBuilt(Wt);
-        await Task.Delay(20);
         Write("src/bin/keep/data.json", "changed");
+        File.SetLastWriteTimeUtc(Path.Combine(Wt, "src/bin/keep/data.json"), DateTime.UtcNow.AddDays(-1)); // File.Copy brings the time along
+        File.Delete(Path.Combine(Wt, "src/bin/a.dll"));
         Assert.Equal(1, (await Apply(snapshot)).Leftovers);
         Assert.False(Has("src/bin/keep/data.json"));
+        Assert.Equal(["./src/bin/a.dll", "./src/bin/keep/data.json"], File.ReadLines(Wt + ".changed").Order(StringComparer.Ordinal));
+        Write("src/bin/a.dll");
         Write("src/bin/keep/data.json");
         Worktree.RecordBuilt(Wt);
         await Task.Delay(20);
@@ -210,7 +221,12 @@ public sealed class WorktreeTests : IDisposable
         var environment = Path.Combine(Path.GetDirectoryName(Wt)!, "env", "key");
         Directory.CreateDirectory(environment);
         File.WriteAllText(Path.Combine(environment, "worktree"), $"{Path.GetFileName(Path.GetDirectoryName(Wt))}/{Path.GetFileName(Wt)}\n");
+        File.WriteAllText(Path.Combine(environment, "apphost.pid"), $"{Environment.ProcessId}\n");
         Assert.Equal(0, (await Apply(snapshot)).Leftovers);
+        Worktree.RecordBuilt(Wt);
+        Write("src/bin/keep/data.json", "changed again");
+        File.WriteAllText(Path.Combine(environment, "apphost.pid"), "999999999\n"); // it has stopped
+        Assert.Equal(1, (await Apply(snapshot)).Leftovers);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

@@ -77,14 +77,20 @@ public static class Worktree
 
     private static string BuiltPath(string worktree) => worktree.TrimEnd('/') + ".built";
 
-    /// <summary>
-    /// Directories whose content is a cache: never cleaned, whoever wrote it. Those with a dot (<c>.next</c>, <c>.vite</c>) belong
-    /// to a frontend that a warm environment may still serve from here; the .NET build ignores them.
-    /// </summary>
-    private static bool IsCache(string directoryName) => directoryName is "obj" or "node_modules" || directoryName.StartsWith('.');
+    /// <summary>See <see cref="Remote.NotBuiltAgainAsync"/>.</summary>
+    private static string ChangedPath(string worktree) => worktree.TrimEnd('/') + ".changed";
+
+    private const string BuiltHeader = "flock-built 2";
 
     /// <summary>
-    /// Notes which files are in the worktree once everything is built and before the first test starts. The next
+    /// Directories whose content is a cache: never cleaned, whoever wrote it. Those with a dot (<c>.next</c>, <c>.vite</c>) belong
+    /// to a frontend that a warm environment may still serve from here; the .NET build ignores them. In the build's output there is none.
+    /// </summary>
+    private static bool IsCache(string root, FileSystemInfo directory) => directory.Name is "obj" or "node_modules" ||
+        directory.Name.StartsWith('.') && !$"/{Path.GetRelativePath(root, directory.FullName)}".Contains("/bin/", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Notes which files and folders are in the worktree once everything is built and before the first test starts. The next
     /// <see cref="MaterializeAsync"/> deletes whatever has appeared since: tests that write next to their assembly would
     /// otherwise fill the disk (one suite left 5 GB of video per run in <c>bin/</c>), and a source file one leaves
     /// behind would be compiled into the next build. Until then it is there to look at.
@@ -94,34 +100,70 @@ public static class Worktree
         var root = Path.GetFullPath(worktree);
         var tmp = BuiltPath(root) + ".tmp";
         using (var w = new StreamWriter(tmp))
-            Walk(root, root, (_, relative) => { w.Write(relative); w.Write('\0'); });
+        {
+            w.Write(BuiltHeader + "\0\0");
+            Walk(root, root, (file, relative) => w.Write($"{relative}\0{State(file)}\0"));
+        }
         File.Move(tmp, BuiltPath(root), overwrite: true);
     }
+
+    /// <summary>Tells a file from what it was; a copy may have brought an older time along.</summary>
+    private static string State(FileSystemInfo entry) =>
+        entry is FileInfo { LinkTarget: null } file ? $"{file.Length} {file.LastWriteTimeUtc.Ticks}" : entry is FileInfo ? "link" : "folder";
 
     private static (int Files, long Bytes) DeleteLeftovers(string root, Dictionary<string, Recorded> written)
     {
         if (!File.Exists(BuiltPath(root)))
             return (0, 0);
-        var built = File.ReadAllText(BuiltPath(root)).Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        var list = File.ReadAllText(BuiltPath(root)).Split('\0');
+        var known = list[0] == BuiltHeader; // an older flock's list has neither folders nor states
+        var built = known ? list.Chunk(2).Where(c => c.Length == 2).ToDictionary(c => c[0], c => c[1], StringComparer.Ordinal) : list.Distinct().ToDictionary(f => f, _ => "", StringComparer.Ordinal);
         // What they changed goes as well, for a build copies it again only when it is not there; not under a warm environment that runs here.
-        var before = File.GetLastWriteTimeUtc(BuiltPath(root));
         var inUse = EnvironmentRunsIn(root);
         var (files, bytes) = (0, 0L);
-        Walk(root, root, (file, relative) =>
+        var there = new HashSet<string>(StringComparer.Ordinal);
+        var (changed, folders) = (new List<string>(), new List<string>());
+        Walk(root, root, (entry, relative) =>
         {
-            if (written.ContainsKey(relative) || built.Contains(relative) && (inUse || file.LinkTarget is not null || file.LastWriteTimeUtc <= before))
+            there.Add(relative);
+            var was = built.GetValueOrDefault(relative);
+            if (entry is not FileInfo file)
+            {
+                if (was is null && known && !inUse)
+                    folders.Add(entry.FullName);
+                return;
+            }
+            if (written.ContainsKey(relative) || was is not null && (inUse || !known || State(file) == was))
                 return;
             try
             {
+                if (was is not null)
+                    changed.Add(relative);
                 var size = file.LinkTarget is null ? file.Length : 0;
                 file.Delete();
-                RemoveEmptyParents(root, file.FullName);
+                if (!known)
+                    RemoveEmptyParents(root, file.FullName);
                 files++;
                 bytes += size;
             }
             catch (UnauthorizedAccessException) when (MakeWritable(file.DirectoryName!)) { file.Delete(); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a container's file, owned by root: stays */ }
         });
+        // Folders of theirs, also empty ones, with the caches in them; the outermost first.
+        foreach (var folder in folders.Where(Directory.Exists))
+        {
+            try
+            {
+                MakeAllWritable(folder);
+                Directory.Delete(folder, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a container's: stays */ }
+        }
+        if (known && !inUse)
+        {
+            changed.AddRange(built.Keys.Where(f => f != BuiltHeader && !there.Contains(f) && !written.ContainsKey(f)));
+            File.AppendAllLines(ChangedPath(root), changed.Where(f => !f.Contains('\n')).Select(f => "./" + f));
+        }
         // Only now: an interrupted clean-up is finished by the next one. The build about to start makes its own list.
         File.Delete(BuiltPath(root));
         return (files, bytes);
@@ -131,7 +173,9 @@ public static class Worktree
     {
         var environments = Path.Combine(Path.GetDirectoryName(root)!, "env");
         var name = $"{Path.GetFileName(Path.GetDirectoryName(root))}/{Path.GetFileName(root)}";
-        try { return Directory.Exists(environments) && Directory.GetDirectories(environments).Select(d => Path.Combine(d, "worktree")).Any(f => File.Exists(f) && File.ReadAllText(f).Trim() == name); }
+        bool Runs(string env) => File.Exists(Path.Combine(env, "worktree")) && File.ReadAllText(Path.Combine(env, "worktree")).Trim() == name
+            && File.Exists(Path.Combine(env, "apphost.pid")) && Directory.Exists("/proc/" + File.ReadAllText(Path.Combine(env, "apphost.pid")).Trim());
+        try { return Directory.Exists(environments) && Directory.GetDirectories(environments).Any(Runs); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
     }
 
@@ -148,8 +192,15 @@ public static class Worktree
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    /// <summary>Every file and symlink below <paramref name="dir"/> except in caches; never follows a symlink, skips what it may not read.</summary>
-    private static void Walk(string root, string dir, Action<FileInfo, string> visit)
+    private static void MakeAllWritable(string directory)
+    {
+        MakeWritable(directory);
+        foreach (var below in new DirectoryInfo(directory).GetDirectories().Where(d => d.LinkTarget is null))
+            MakeAllWritable(below.FullName);
+    }
+
+    /// <summary>Every file, symlink and folder below <paramref name="dir"/> except caches; never follows a symlink, skips what it may not read.</summary>
+    private static void Walk(string root, string dir, Action<FileSystemInfo, string> visit)
     {
         FileSystemInfo[] entries;
         try { entries = new DirectoryInfo(dir).GetFileSystemInfos(); }
@@ -158,8 +209,10 @@ public static class Worktree
         {
             if (e is DirectoryInfo && e.LinkTarget is null)
             {
-                if (!IsCache(e.Name))
-                    Walk(root, e.FullName, visit);
+                if (IsCache(root, e))
+                    continue;
+                visit(e, Path.GetRelativePath(root, e.FullName));
+                Walk(root, e.FullName, visit);
             }
             else
                 visit(new FileInfo(e.FullName), Path.GetRelativePath(root, e.FullName));
