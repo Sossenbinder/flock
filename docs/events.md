@@ -23,7 +23,8 @@ last line, which it should leave for the next read. Fields that do not apply to 
 | `runStarted` | `runId`, `repo` (path), `repoName`, `commit` (snapshot SHA), `planFile`, `resultsDir`, `hosts` [`name`, `ssh`, `slots`], `shards` [`id`, `project`, `estimatedSeconds`], `envKey` (when the plan has an environment) | after the snapshot |
 | `hostJoined` | `host`, `slots`, `reason` (load, for SSH hosts) | the host takes part |
 | `hostSkipped` | `host`, `reason` (`unreachable`, `busy (...)`) | the probe left it out |
-| `hostDropped` | `host`, `reason` | preparing it failed (no free worktree, push, checkout, build), or it became unreachable mid-run |
+| `hostDropped` | `host`, `reason` | preparing it failed (no free checkout for 15 min, push, checkout, build), or it became unreachable mid-run |
+| `hostWaiting` | `host`, `reason` | all its checkouts of the repository are in use by other runs; it waits for one, up to 15 min |
 | `buildStarted` | `host`, `project` | `dotnet build` of one project, or of all together (`project` is then a text such as `5 test projects`) |
 | `buildFinished` | `host`, `project`, `durationSeconds` | |
 | `buildFailed` | `host`, `project`, `durationSeconds`, `exitCode`, `error` (log tail) | when not all build together, one build per project follows; when none builds, `hostDropped` |

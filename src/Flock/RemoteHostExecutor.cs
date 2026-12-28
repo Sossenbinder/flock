@@ -28,6 +28,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     : IHostExecutor, IAsyncDisposable
 {
     public const int WorktreePoolSize = 2;
+    /// <summary>As long as one shard may take.</summary>
+    private static readonly TimeSpan WorktreeWait = TimeSpan.FromMinutes(15);
 
     private LockLease? _lease;
     private bool _refPushed;
@@ -39,6 +41,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Project, string? Framework), Lazy<Task<string?>>> _ownRunsettings = new();
     private readonly Dictionary<string, int> _shardIndex = run.Plan.Shards
         .Select((s, i) => (s.Id, i)).ToDictionary(x => x.Id, x => x.i, StringComparer.Ordinal);
+
+    /// <summary>Completes when the run ended without this host: nothing to wait for any more.</summary>
+    public Task RunOver { get; init; } = new TaskCompletionSource().Task;
 
     public string Name => remote.Name;
     public int Slots => remote.Host.Slots;
@@ -58,9 +63,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 throw new InvalidOperationException($"could not create the mirror: {mirror.ErrorText}");
         }
 
-        _lease = await remote.AcquireWorktreeAsync(Repo, WorktreePoolSize, ct);
-        if (_lease is null)
-            throw new InvalidOperationException($"no free worktree (all {WorktreePoolSize} locked by other runs)");
+        _lease = await WaitForWorktreeAsync(ct);
         log($"[{Name}] runs in its checkout wt-{_lease.Index}");
 
         if (prepareWorktree is null)
@@ -97,6 +100,29 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         }
         _envVariables = await envTask;
         return true;
+    }
+
+    /// <summary>Several people may test the same repository at once; who comes third waits for one of the others.</summary>
+    private async Task<LockLease> WaitForWorktreeAsync(CancellationToken ct)
+    {
+        var said = false;
+        for (var waited = Stopwatch.StartNew(); ;)
+        {
+            if (await remote.AcquireWorktreeAsync(Repo, WorktreePoolSize, ct) is { } lease)
+                return lease;
+            if (waited.Elapsed >= WorktreeWait)
+                throw new InvalidOperationException($"no free checkout: other runs have held all {WorktreePoolSize} for {(int)WorktreeWait.TotalMinutes} min");
+            if (!said)
+            {
+                var why = $"all {WorktreePoolSize} checkouts here are in use by other runs; waiting for one";
+                log($"[{Name}] {why}");
+                events?.Append(new RunEvent { Type = EventTypes.HostWaiting, Host = Name, Reason = why });
+                said = true;
+            }
+            if (await Task.WhenAny(RunOver, Task.Delay(TimeSpan.FromSeconds(2), ct)) == RunOver)
+                throw new OperationCanceledException("the run is over");
+            ct.ThrowIfCancellationRequested();
+        }
     }
 
     /// <summary>The run's files into the worktree. Returns the machine's clock from before.</summary>

@@ -483,6 +483,8 @@ public static class FleetRun
                         (raw.Images is { Count: > 0 } im ? $", {Scheduler.Plural(im.Count, "Docker image")} ({FormatBytes(im.Sum(i => i.Bytes))}) from {string.Join(", ", im.Select(i => i.From).Distinct())} in {im.Max(i => i.Seconds):0.0} s" : ""));
                 else if (raw.Type is EventTypes.HostDropped or EventTypes.HostSkipped)
                     log($"[{raw.Host}] {(raw.Type == EventTypes.HostDropped ? "dropped" : "skipped")}: {raw.Reason}");
+                else if (raw.Type is EventTypes.HostWaiting)
+                    log($"[{raw.Host}] {raw.Reason}");
                 else if (raw.Type is EventTypes.BuildStarted)
                     log($"[{raw.Host}] building {raw.Project}");
                 else if (raw.Type is EventTypes.BuildFinished)

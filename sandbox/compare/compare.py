@@ -108,9 +108,12 @@ class Compare:
             assets = subprocess.run(["dotnet", "msbuild", project, "-nologo", "-getProperty:ProjectAssetsFile"], cwd=self.repo, capture_output=True, text=True).stdout.strip()
             packages = open(assets).read() if os.path.exists(assets) else ""
             r = os.path.join(d, str(i))
-            option = ["--report-xunit-trx"] if '"xunit.v3.' in packages else ["--report-trx"] if '"Microsoft.Testing.Extensions.TrxReport/' in packages else ["--output", "Detailed"]
-            run(["dotnet", "test", "--project", project, "-c", "Release", "--no-build", "--no-progress", "--no-ansi", *(["-f", framework] if framework else []),
-                 "--results-directory", r, *option], self.repo, os.path.join(d, f"{i}.txt"), self.a.timeout)
+            options = [["--report-xunit-trx"]] if '"xunit.v3.' in packages else []
+            options += [["--report-trx"]] if '"Microsoft.Testing.Extensions.TrxReport/' in packages else []
+            for option in [*options, ["--output", "Detailed"]]:
+                if run(["dotnet", "test", "--project", project, "-c", "Release", "--no-build", "--no-progress", "--no-ansi", *(["-f", framework] if framework else []),
+                        "--results-directory", r, *option], self.repo, os.path.join(d, f"{i}.txt"), self.a.timeout) != 5:
+                    break  # 5: an option its framework does not know
             files = [f for f in (os.listdir(r) if os.path.isdir(r) else []) if f.endswith(".trx")]
             for f in files:
                 results += read_trx(os.path.join(r, f), [self.repo])

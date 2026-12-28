@@ -22,6 +22,12 @@ public sealed class DiagnosticsTests
         Assert.Null(FleetDiagnostics.ParseEntry(2, "not json"));
     }
 
+    /// <summary>A silo older than another one at its address counts as dead, so one started with the clock ahead has to be outdone.</summary>
+    [Fact]
+    public void The_newest_silo_at_an_address_is_found() =>
+        Assert.Equal((157476737, 0), (AgentCommand.NewestGeneration(["10.0.0.1:11311@157476295", "10.0.0.1:11311@157476737", "10.0.0.2:11311@157999999", "10.0.0.1:1131@157999999", "?"], "10.0.0.1:11311"),
+            AgentCommand.NewestGeneration([], "10.0.0.1:11311")));
+
     [Fact]
     public void No_explanation_is_needed_while_an_agent_of_this_protocol_is_live()
     {

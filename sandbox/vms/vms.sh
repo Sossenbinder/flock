@@ -2,11 +2,12 @@
 # Three virtual machines, each with its own kernel, systemd, sshd and firewall, on a network of their own: the setup in
 # docs/fleet.md on what a user has. Needs KVM, qemu, cloud-image-utils and an ssh client; no root. See sandbox/vms/README.md.
 #   vms.sh up [name]...            laptop server desktop (default: all three, Ubuntu), from nothing;
-#                                  debian, fedora and arch add a machine with that distribution
+#                                  debian, fedora and arch add a machine with that distribution, arm one with an arm64
+#                                  processor, emulated and therefore slow (qemu-system-aarch64, qemu-efi-aarch64)
 #   vms.sh ssh <name> [command]    a shell (or a command) as dev on that machine
 #   vms.sh kill|start <name>       pull its plug; switch it on again
 #   vms.sh cable <name> off|on     its LAN cable
-#   vms.sh down                    stop and delete them
+#   vms.sh down [name]...          stop and delete them (all of them without a name)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 state="${FLOCK_VMS:-$here/../.out/vms}"
@@ -14,10 +15,11 @@ ubuntu="${FLOCK_VM_IMAGE:-https://cloud-images.ubuntu.com/minimal/releases/noble
 declare -A image_url=(
   [debian]=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
   [fedora]=https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+  [arm]=https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-arm64.img
   [arch]=https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2)
 declare -A sums=([debian]=SHA512SUMS [arch]=Arch-Linux-x86_64-cloudimg.qcow2.SHA256)
-declare -A number=([laptop]=10 [server]=11 [desktop]=12 [debian]=13 [fedora]=14 [arch]=15)
-declare -A memory=([laptop]="${LAPTOP_MB:-3072}" [server]="${SERVER_MB:-4096}" [desktop]="${DESKTOP_MB:-4096}" [debian]=4096 [fedora]=4096 [arch]=4096)
+declare -A number=([laptop]=10 [server]=11 [desktop]=12 [debian]=13 [fedora]=14 [arch]=15 [arm]=16)
+declare -A memory=([laptop]="${LAPTOP_MB:-3072}" [server]="${SERVER_MB:-4096}" [desktop]="${DESKTOP_MB:-4096}" [debian]=4096 [fedora]=4096 [arch]=4096 [arm]=3072)
 lan=10.88.0
 
 on() {
@@ -33,7 +35,7 @@ seed() {
     laptop) packages='dotnet-sdk-10.0, git, curl' ;;
     server) packages='docker.io, ufw, curl' ;;
     desktop) packages='ufw, curl' ;;
-    debian) packages='ufw, curl' ;;
+    debian | arm) packages='ufw, curl' ;;
     fedora) packages='firewalld' commands='runcmd: ["systemctl enable --now firewalld"]' ;; # ssh is open there by default
     arch) packages='curl' ;;
   esac
@@ -50,7 +52,7 @@ hostname: $vm
 users:
   - { name: dev, shell: /bin/bash, sudo: "ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys: ["$(cat "$state/id.pub")"] }
 write_files:
-  - { path: /etc/hosts, append: true, content: "$lan.10 laptop\n$lan.11 server\n$lan.12 desktop\n$lan.13 debian\n$lan.14 fedora\n$lan.15 arch\n" }
+  - { path: /etc/hosts, append: true, content: "$lan.10 laptop\n$lan.11 server\n$lan.12 desktop\n$lan.13 debian\n$lan.14 fedora\n$lan.15 arch\n$lan.16 arm\n" }
 package_update: true
 packages: [$packages]
 $commands
@@ -63,7 +65,9 @@ EOF
 # machines share), so nothing here needs root.
 start() {
   local vm="$1" d="$state/$1" nr="${number[$1]}"
-  qemu-system-x86_64 -name "$vm" -enable-kvm -cpu host -smp "${VM_CPUS:-2}" -m "${memory[$vm]}" \
+  local machine=(qemu-system-x86_64 -enable-kvm -cpu host)
+  [ "$vm" != arm ] || machine=(qemu-system-aarch64 -M virt -accel "tcg,thread=multi" -cpu neoverse-n1 -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd)
+  "${machine[@]}" -name "$vm" -smp "${VM_CPUS:-2}" -m "${memory[$vm]}" \
     -drive "file=$d/disk.qcow2,if=virtio,cache=unsafe" -drive "file=$d/seed.img,if=virtio,format=raw,readonly=on" \
     -netdev "user,id=internet,hostfwd=tcp:127.0.0.1:$((2200 + nr))-:22" -device "virtio-net-pci,netdev=internet,mac=52:54:00:88:01:$nr" \
     -netdev "socket,id=lan,mcast=230.88.0.1:8800,localaddr=127.0.0.1" -device "virtio-net-pci,id=lancard,netdev=lan,mac=52:54:00:88:00:$nr" \
@@ -80,7 +84,7 @@ stop() {
 
 wait_for() {
   local vm="$1" _
-  for _ in $(seq 120); do
+  for _ in $(seq $([ "$vm" = arm ] && echo 600 || echo 120)); do
     on "$vm" true 2>/dev/null && return 0
     sleep 2
   done
@@ -131,7 +135,7 @@ up() {
   on laptop true 2>/dev/null || return 0
   on laptop 'cat > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519' < "$state/id"
   # The first connection asks about the host key: the user's to answer, so it is answered here.
-  on laptop 'for h in server desktop debian fedora arch; do ssh-keyscan $h 2>/dev/null || true; done > ~/.ssh/known_hosts'
+  on laptop 'for h in server desktop debian fedora arch arm; do ssh-keyscan $h 2>/dev/null || true; done > ~/.ssh/known_hosts'
 }
 
 case "${1:-}" in
@@ -140,6 +144,6 @@ case "${1:-}" in
   kill) stop "$2" ;;
   start) start "$2"; wait_for "$2" ;;
   cable) monitor "$2" "set_link lancard $3" ;;
-  down) for vm in "${!number[@]}"; do stop "$vm"; rm -rf "${state:?}/$vm"; done ;;
-  *) sed -n '2,9p' "$0"; exit 2 ;;
+  down) shift; [ $# -gt 0 ] || set -- "${!number[@]}"; for vm; do stop "$vm"; rm -rf "${state:?}/$vm"; done ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

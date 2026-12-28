@@ -36,8 +36,7 @@ public sealed record AgentOptions(string Name, int Slots, string FlockHome, stri
 /// <summary>
 /// <c>flock agent</c>: one Orleans silo per machine plus <see cref="AgentWorker"/>. Orleans ends a silo it declared
 /// dead (a paused or partitioned machine that comes back) with <c>Environment.FailFast</c>; the agent replaces that
-/// handler with one that stops the host, and then starts a new silo (a new generation) in the same process, so a
-/// machine rejoins by itself.
+/// handler with one that stops the host, and then starts anew (<see cref="ProcessImage"/>), so a machine rejoins by itself.
 /// </summary>
 public static class AgentCommand
 {
@@ -91,7 +90,7 @@ public static class AgentCommand
         {
             generation++;
             // Not disposed when the process ends: without the store that waits another minute for it.
-            var host = BuildHost(cfg, tls, options, monitor, store, images, advertise);
+            var host = BuildHost(cfg, tls, options, monitor, store, images, advertise, await NewestSiloAsync(cfg, tls, advertise, ct));
             var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Flock.Agent");
             try
             {
@@ -135,9 +134,10 @@ public static class AgentCommand
                 logger.LogWarning("agent {Name}: the store does not answer; stopped without telling the fleet, which notices by itself", name);
             if (ct.IsCancellationRequested)
                 break;
-            host.Dispose();
             logger.LogWarning("agent {Name}: the silo stopped (declared dead or a fatal error); rejoining as a new silo in 5 s", name);
             try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { break; }
+            ProcessImage.StartAgain();
+            host.Dispose(); // not in a process of its own (a test): a new silo in this one
         }
         return ExitCodes.Passed;
     }
@@ -180,8 +180,31 @@ public static class AgentCommand
         return true;
     }
 
+    /// <summary>
+    /// The highest generation the store knows of a silo at this machine's address; 0 when it knows none or does not answer. A
+    /// generation is the time of the start, and of two silos at one address the older one counts as dead: an agent started while
+    /// the clock was ahead would keep every later one out of the fleet until that time has come.
+    /// </summary>
+    private static async Task<int> NewestSiloAsync(FleetConfig cfg, FleetTls tls, System.Net.IPAddress advertise, CancellationToken ct)
+    {
+        try
+        {
+            var report = await FleetDiagnostics.ReadAsync(cfg, tls, ct);
+            return NewestGeneration(report.Members.Where(m => m.Protocol == FleetProtocol.Version).Select(m => m.Address), $"{advertise}:{cfg.SiloPort}");
+        }
+        catch (Exception) { return 0; } // starting the silo says what is wrong
+    }
+
+    public static int NewestGeneration(IEnumerable<string> addresses, string endpoint) =>
+        addresses.Select(a => a.Split('@')).Where(p => p.Length == 2 && p[0] == endpoint).Select(p => int.TryParse(p[1], out var g) ? g : 0).DefaultIfEmpty().Max();
+
+    private sealed record SiloDetails(string Name, string ClusterId, SiloAddress SiloAddress, SiloAddress GatewayAddress) : ILocalSiloDetails
+    {
+        public string DnsHostName => System.Net.Dns.GetHostName();
+    }
+
     private static IHost BuildHost(FleetConfig cfg, FleetTls tls, AgentOptions options, ResourceMonitor monitor, ContentStore store, ImageShare images,
-        System.Net.IPAddress advertise)
+        System.Net.IPAddress advertise, int newest)
     {
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         FleetLogging.Configure(builder.Logging);
@@ -196,6 +219,9 @@ public static class AgentCommand
         builder.Services.AddSingleton<IEnvironmentStatisticsProvider, MachineStatisticsProvider>();
         builder.Services.AddSingleton<IFatalErrorHandler, AgentFatalErrorHandler>();
         builder.Services.AddHostedService<AgentWorker>();
+        if (newest >= SiloAddress.AllocateNewGeneration())
+            builder.Services.AddSingleton<ILocalSiloDetails>(new SiloDetails(options.Name, cfg.OrleansClusterId, SiloAddress.New(advertise, cfg.SiloPort, newest + 1),
+                SiloAddress.New(advertise, cfg.GatewayPort, newest + 1)));
         return builder.Build();
     }
 

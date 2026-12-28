@@ -234,7 +234,7 @@ public sealed partial class AgentWorker(
         var fetching = copying.UntilRunOverAsync(docker ? Task.Run(() => FetchImagesAsync(plan.RepoName, copying, ct), CancellationToken.None) : Task.FromResult(new List<TransferSource>()));
         var watching = docker ? Task.Run(() => WatchImagesAsync(plan.RepoName, imagesCts.Token), CancellationToken.None) : Task.CompletedTask;
         var executor = new RemoteHostExecutor(remote, context, m => logger.LogInformation("{Message}", m), sink,
-            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra, fetching);
+            (wt, c) => PrepareWorktreeAsync(spec, plan.RepoName, wt, prep, c), extra, fetching) { RunOver = copying.Over };
         _joined[spec.RunId] = 1;
         try
         {
@@ -268,7 +268,7 @@ public sealed partial class AgentWorker(
             }
             catch (OperationCanceledException) when (copying.RunOver)
             {
-                logger.LogInformation("run {RunId}: over before its Docker images were here; they are still being copied, for the next run", spec.RunId);
+                logger.LogInformation("run {RunId}: over before this machine was ready (Docker images still being copied go on, for the next run)", spec.RunId);
                 OfferPackages();
                 return;
             }
@@ -370,6 +370,7 @@ public sealed partial class AgentWorker(
         /// <summary>Ends the copy.</summary>
         public CancellationToken Limit => _limit.Token;
         public bool RunOver => _over.Task.IsCompleted;
+        public Task Over => _over.Task;
 
         public void EndRun()
         {

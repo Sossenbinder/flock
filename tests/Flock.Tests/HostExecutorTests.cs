@@ -59,4 +59,37 @@ public sealed class HostExecutorTests : IDisposable
         Assert.Equal((0, null, true), (result.ExitCode, result.TrxPath, result.ResultsMissing));
         Assert.False(result.Succeeded);
     }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_third_run_waits_for_a_checkout_until_one_is_free_or_its_run_is_over()
+    {
+        var remote = new Remote(new HostConfig("local", null, 1), _dir.Combine("home"));
+        var context = new RunContext("run", new TestPlan("repo", null, [], null), "", "", _dir.Combine("results"), null);
+        var log = new List<string>();
+        var waits = new TaskCompletionSource();
+        var over = new TaskCompletionSource();
+        RemoteHostExecutor Third() => new(remote, context, m =>
+        {
+            log.Add(m);
+            if (m.Contains("waiting for one"))
+                waits.TrySetResult();
+        }, prepareWorktree: (_, _) => Task.FromResult(new ScriptResult(0, "", ""))) { RunOver = over.Task };
+        var first = await remote.AcquireWorktreeAsync("repo", 2, Ct);
+        await using var second = await remote.AcquireWorktreeAsync("repo", 2, Ct);
+
+        await using (var third = Third())
+        {
+            var preparing = third.PrepareAsync(Ct);
+            await waits.Task.WaitAsync(Ct);
+            Assert.False(preparing.IsCompleted);
+            await first!.DisposeAsync();
+            Assert.True(await preparing);
+            Assert.Equal(0, third.WorktreeIndex);
+            Assert.Single(log, m => m.Contains("waiting for one"));
+
+            await using var fourth = Third();
+            over.SetResult();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => fourth.PrepareAsync(Ct));
+        }
+    }
 }

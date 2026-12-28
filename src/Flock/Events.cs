@@ -15,6 +15,8 @@ public static class EventTypes
     /// <summary>A machine installed required tools by itself (<c>Reason</c>: what, and what it could not).</summary>
     public const string ToolsInstalled = "toolsInstalled";
     public const string HostDropped = "hostDropped";
+    /// <summary>All of a machine's checkouts of the repository are in use by other runs; it waits for one.</summary>
+    public const string HostWaiting = "hostWaiting";
     public const string BuildStarted = "buildStarted";
     public const string BuildFinished = "buildFinished";
     public const string BuildFailed = "buildFailed";
