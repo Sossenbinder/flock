@@ -10,10 +10,11 @@ sandbox/vms/e2e.sh               # every step below, about seven minutes; exit 1
 sandbox/vms/vms.sh ssh laptop    # look around: ~/frameworks is the repository, `flock test` runs it
 sandbox/vms/vms.sh down
 sandbox/vms/vms.sh up debian fedora arch     # three more, with other distributions, to add to the fleet by hand
+sandbox/vms/vms.sh up arm        # one with an arm64 processor, emulated: ten minutes until it is ready, and slow after that
 ```
 
 It needs `/dev/kvm`, `qemu-system-x86_64`, `qemu-img`, `cloud-localds` (package `cloud-image-utils`), Python 3 and about 11 GB
-of free memory; no root. State goes to `sandbox/.out/vms`, or where `FLOCK_VMS` says.
+of free memory; no root. The arm64 machine also needs `qemu-system-aarch64` and its firmware (`qemu-efi-aarch64`). State goes to `sandbox/.out/vms`, or where `FLOCK_VMS` says.
 
 | Step of `e2e.sh` | Checks |
 | --- | --- |
@@ -24,6 +25,7 @@ of free memory; no root. State goes to `sandbox/.out/vms`, or where `FLOCK_VMS` 
 | `restart` | the agent comes back after `systemctl restart`, and after a reboot with nobody logged in |
 | `cutoff` | the desktop's network cable is pulled while it runs a shard: the shard moves, the run passes, the desktop joins the same run again once the cable is back |
 | `power` | the desktop loses its power during a run: the run passes, and the desktop is back after it starts again |
+| `random` | only when named, as CI does: five minutes of [random changes](../compare/README.md) to a repository, each tested on the fleet while agents are killed, against `dotnet test` in a fresh copy |
 | `update` | after `install.sh` with a changed source, `flock test` brings both agents to the new build first |
 
 `sandbox/vms/demo.sh` takes the pictures of the README and of docs/ui.md from a real run on these machines, and the recording of

@@ -11,6 +11,8 @@ The first version meant for others.
   on SSH hosts or on a fleet of agents.
 - xUnit, NUnit, MSTest and TUnit, on VSTest or Microsoft.Testing.Platform, for every target framework that runs on Linux,
   in C#, F# and Visual Basic.
+- The same tests with the same outcomes as `dotnet test`, checked by `sandbox/compare`: test by test on public repositories, and
+  after random changes to a working tree while machines fail. A run in which a test is missing is not green.
 - A failed test runs once more; if it passes then, it is reported as flaky. `--no-retry`, or `"retry": false` in `.flock.json`,
   switches that off.
 - A suite that this machine alone finishes as quickly runs here, and says so in one line; `--fleet` or `--ssh` overrides it.

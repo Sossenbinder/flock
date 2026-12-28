@@ -21,6 +21,7 @@ A test belongs to every bug fix. If the bug needs several machines to show, one 
 | | Shows | Needs |
 | --- | --- | --- |
 | [samples/frameworks](samples/frameworks) | MSTest, NUnit, TUnit and xUnit.net v3 in one repository, with a flaky test in each: copy it out of this repository and run `flock test` there | |
+| [sandbox/compare](sandbox/compare/README.md) | a repository, or random changes to one, with `dotnet test` and with flock, compared test by test | Python 3 |
 | [sandbox/vms](sandbox/vms/README.md) | the whole setup from [docs/fleet.md](docs/fleet.md) on three virtual machines, from nothing, with a cut cable and a power loss. CI runs it | KVM, qemu |
 | [sandbox/fleet](sandbox/fleet/README.md) | a fleet of three agents with CPU and memory limits, and scripted scenarios: kill, pause, join, churn, updates | Docker |
 | [sandbox](sandbox/README.md) | SSH hosts: two hosts and a client | Docker |

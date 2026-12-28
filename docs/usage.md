@@ -10,8 +10,8 @@ ignored ones not) without touching your index, HEAD or stash. Files in Git LFS g
 submodules with their files.
 
 - **Test projects**: every `.csproj`, `.fsproj` and `.vbproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
-  `Microsoft.NET.Test.Sdk`, or, where `global.json` selects Microsoft.Testing.Platform, a project that builds a test
-  application of it. No restore is needed for that. The answer is cached in `.flock/` until a project, props or targets file
+  `Microsoft.NET.Test.Sdk`, or an application of Microsoft.Testing.Platform (which `dotnet test` runs only where `global.json`
+  selects that platform, and reports as an error elsewhere; so does flock). No restore is needed for that. The answer is cached in `.flock/` until a project, props or targets file
   changes.
 - **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
 - **Shards**: one per test project and framework on the first run. After that, long projects are split by test class, from
