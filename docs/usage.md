@@ -6,14 +6,18 @@ What `flock test` does by itself, the settings a repository can check in, and al
 ## How a run is planned
 
 In a repository, `flock test` makes its own plan. It snapshots the working tree (uncommitted and untracked files included,
-ignored ones not) without touching your index, HEAD or stash. Files in Git LFS go along with their content, and checked-out
-submodules with their files.
+ignored ones not) without touching your index, HEAD or stash. Every file goes along as it is on disk: line endings, Git LFS and
+other filters, and files you told git to look past (`--assume-unchanged`, `--skip-worktree`) included. So do checked-out
+submodules, and other repositories inside this one when a solution or project names them; of the rest the first lines say that
+they stay out.
 
 - **Test projects**: every `.csproj`, `.fsproj` and `.vbproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
   `Microsoft.NET.Test.Sdk`, or an application of Microsoft.Testing.Platform (which `dotnet test` runs only where `global.json`
-  selects that platform, and reports as an error elsewhere; so does flock). No restore is needed for that, except for a project
-  that says `IsTestProject` is false and references a test framework all the same: only its packages tell. The answer is cached in `.flock/` until a project, props or targets file
-  changes.
+  selects that platform; elsewhere it fails, or with some versions ends with 0 and runs nothing. In flock both are red). In a fresh
+  clone, flock restores the projects whose packages it does not know, for any package can make a test project; when that fails it
+  says so. The answer is cached in `.flock/` until a project file, or a file one imports, changes.
+- **Where `dotnet` runs**: at the repository's root. When the root has no `global.json`, solution or project, in the folder of the
+  `global.json` above the project (`src`, usually), as you would.
 - **Target frameworks**: every one a project has that runs on Linux, each as a shard of its own. `-f net10.0` picks one.
 - **Shards**: one per test project and framework on the first run. After that, long projects are split by test class, from
   the timings of earlier runs (`.flock/timings.json`, updated after every run). A shard aims at 240 s, start-up included, or
@@ -30,7 +34,9 @@ submodules with their files.
   every test, which can take longer than the tests. So flock remembers how long a project took in one, two or four shards, and
   stays with the quickest.
 - **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that
-  passes then counts as passed and is listed as flaky.
+  passes then counts as passed and is listed as flaky; one that is skipped then stays failed.
+- **Time limit**: an attempt counts as hanging after 15 minutes, or four times what the shard took before if that is longer. One
+  that was never timed gets an hour. `shardTimeoutMinutes` sets the 15 (and with it the hour). `dotnet test` has no limit.
 
 After 60 s without a line, the terminal says where the run stands ("progress: 3 of 10 shards done, 2 running (Shop.Tests-4 on
 server, …)"). Results are in `.flock/runs/<runId>/` (`<machine>/*.trx`, `plan.json`; `.flock/` ignores itself). A failed run
@@ -47,13 +53,22 @@ because of the test platform:
   own build and CI still say it.
 - **Every test project** of the repository runs, also one that the solution leaves out. `exclude` in `.flock.json` leaves it out here too.
 - **Frameworks** that do not run on Linux are left out, and the plan says which; `dotnet test` on Linux fails on them.
+  With `-f` or `frameworks`, the plan names the projects that have none of them.
 - **`-c Release`**, always.
+- **A project split into shards** runs its classes in several processes. Tests that depend on what another class left in a static
+  field, a file or a port can pass split and fail whole, or the other way round. `"shards": 1` for the project in `.flock.json`
+  keeps it whole. Options a project passes to the testing platform itself (`TestingPlatformCommandLineArguments`), such as
+  `--minimum-expected-tests` or `--settings`, count for each shard and can make a split project red.
+- **Projects are built by themselves**, not through the solution, so `$(SolutionDir)` is not set; `dotnet test` on a project does the
+  same.
+- **git in the checkout**: there is no history to ask. Tests that call `git describe` or look for a directory `.git`, and builds that
+  take their version from tags (MinVer), see a repository of one commit. The commit is not in `InformationalVersion` either.
+  Files above the repository (a `Directory.Build.props` or `nuget.config` there) and empty directories are not in the checkout.
 - **Ignored files stay behind**: the tests run in a checkout below `~/.flock`, on every machine, also this one. What `.gitignore` names
   is not there, and the path is another.
 - **Skipped** counts every test the results file lists as not executed. With NUnit those are also inconclusive tests (`Assume`) and
   `[Explicit]` ones, which `dotnet test` leaves out of its last line. NUnit does not list `[Explicit]` tests at all when there is a
   filter, so a project that is split shows fewer skipped ones. They run in neither case.
-
 - **`TestingPlatformDotnetTestSupport`** (Microsoft.Testing.Platform with an SDK before 10) writes no results flock could read: such a
   project makes the run red, with the reason.
 
@@ -77,6 +92,7 @@ A repository can check in `.flock.json` with its defaults (every field optional)
   "exclude": ["Some.Slow.Tests"],                // test projects to leave out
   "frameworks": ["net10.0"],                     // only these target frameworks (default: each that runs on Linux)
   "retry": false,                                // a failed test is not run a second time (default: true)
+  "shardTimeoutMinutes": 30,                     // when a shard counts as hanging (default: 15; see "Time limit")
   "testProjects": null                           // or a list of project files instead of finding them
 }
 ```

@@ -102,7 +102,7 @@ public sealed class SnapshotTests
         Assert.Equal("one", await Git(repo.Path, "show", $"{first.Commit}:d ü/b.png"));
 
         // Nothing changed: what is known goes, and nobody looks into the file.
-        var known = Assert.Single(Directory.GetFiles(repo.Path, "lfs.json", SearchOption.AllDirectories));
+        var known = Assert.Single(Directory.GetFiles(repo.Path, "raw-files.json", SearchOption.AllDirectories));
         var one = await Git(repo.Path, "hash-object", "--no-filters", "a.png");
         await File.WriteAllTextAsync(repo.Combine("other"), "other", Ct);
         var other = await Git(repo.Path, "hash-object", "-w", "other");
@@ -250,5 +250,109 @@ public sealed class SnapshotTests
 
         Assert.Equal("changed in worktree", await Git(repo.Path, "show", $"{snap.Commit}:a.txt"));
         Assert.Equal(before, SHA256.HashData(await File.ReadAllBytesAsync(wtIndex, Ct)));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Every_file_goes_along_byte_for_byte_whatever_git_would_make_of_it()
+    {
+        using var repo = await NewRepoAsync();
+        using var home = new TempDir();
+        await Git(repo.Path, "config", "filter.secret.clean", "tr a-z A-Z");
+        await Git(repo.Path, "config", "filter.secret.smudge", "tr A-Z a-z");
+        await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "* text=auto\n*.cmd text eol=crlf\n*.key filter=secret\n*.id ident\n*.bin -text\n", Ct);
+        var files = new Dictionary<string, string>
+        {
+            ["crlf.txt"] = "a\r\nb\r\n", ["lf.txt"] = "a\nb\n", ["lf.cmd"] = "a\nb\n", ["crlf.cmd"] = "a\r\nb\r\n",
+            ["odd\nname.txt"] = "x\r\n", ["a.key"] = "secret\n", ["a.id"] = "$Id: mine $\n", ["a.bin"] = "a\r\n",
+        };
+        foreach (var (name, text) in files)
+        {
+            await File.WriteAllTextAsync(repo.Combine(name), text, Ct);
+            File.SetLastWriteTimeUtc(repo.Combine(name), DateTime.UtcNow.AddMinutes(-1));
+        }
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        Assert.Equal("SECRET", await Git(repo.Path, "show", "HEAD:a.key"));
+
+        var remote = new Remote(new HostConfig("local", null, 1, null), home.Path);
+        Assert.True((await remote.EnsureMirrorAsync("Repo", Ct)).Ok);
+        for (var run = 0; run < 3; run++) // the second time from what the first one knew, the third with a change
+        {
+            if (run == 2)
+                await File.WriteAllTextAsync(repo.Combine("crlf.txt"), files["crlf.txt"] = "a\r\nc\n", Ct);
+            var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+            Assert.True((await remote.PushAsync(repo.Path, "Repo", commit, $"run{run}", Ct)).Ok);
+            Assert.True((await remote.CheckoutAsync("Repo", 0, commit, Ct)).Ok);
+            foreach (var (name, text) in files)
+                Assert.Equal(text, await File.ReadAllTextAsync(home.Combine("Repo", "wt-0", name), Ct));
+        }
+        Assert.Equal("M crlf.txt", await Git(repo.Path, "status", "--short"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task Changes_git_was_told_to_look_past_go_along_and_what_a_sparse_checkout_left_out_stays()
+    {
+        using var repo = await NewRepoAsync();
+        Directory.CreateDirectory(repo.Combine("in"));
+        Directory.CreateDirectory(repo.Combine("out"));
+        foreach (var name in new[] { "in/assumed.txt", "in/skipped.txt", "out/there.txt", "out/gone.txt" })
+            await File.WriteAllTextAsync(repo.Combine(name), "old", Ct);
+        await Git(repo.Path, "add", "-A");
+        await Git(repo.Path, "commit", "-q", "-m", "init");
+        await Git(repo.Path, "sparse-checkout", "set", "--cone", "--sparse-index", "in");
+        Assert.False(File.Exists(repo.Combine("out/gone.txt")));
+        await Git(repo.Path, "update-index", "--assume-unchanged", "in/assumed.txt");
+        await Git(repo.Path, "update-index", "--skip-worktree", "in/skipped.txt");
+        Directory.CreateDirectory(repo.Combine("out"));
+        foreach (var name in new[] { "in/assumed.txt", "in/skipped.txt", "out/there.txt" })
+            await File.WriteAllTextAsync(repo.Combine(name), "new", Ct);
+
+        var commit = (await Snapshot.CreateAsync(repo.Path, Ct)).Commit;
+
+        foreach (var (name, text) in new[] { ("in/assumed.txt", "new"), ("in/skipped.txt", "new"), ("out/there.txt", "new"), ("out/gone.txt", "old") })
+            Assert.Equal((name, text), (name, await Git(repo.Path, "show", $"{commit}:{name}")));
+        Assert.StartsWith("h ", await Git(repo.Path, "ls-files", "-v", "in/assumed.txt"));
+    }
+
+    [Theory(Timeout = TestTimeout.Ms)]
+    [InlineData("ext/B", """<Solution><Project Path="ext/B/B.csproj" /></Solution>""", true)]
+    [InlineData("ext/B", """Project("{9A19103F}") = "B", ".\ext\B\B.csproj", "{1}" """, true)]
+    [InlineData("a.b", """<Solution><Project Path="aXb/B.csproj" /></Solution>""", false)]
+    [InlineData("tree", """<Solution><Project Path="src/tree/B.csproj" /></Solution>""", false)]
+    public async Task A_repository_inside_goes_along_when_the_solution_names_it(string path, string solution, bool along)
+    {
+        using var repo = await NewRepoAsync();
+        await File.WriteAllTextAsync(repo.Combine("App.slnx"), solution, Ct);
+        foreach (var (dir, commit) in new[] { (path, true), (path + "2", false) })
+        {
+            Directory.CreateDirectory(repo.Combine(dir));
+            await Git(repo.Combine(dir), "init", "-q");
+            await File.WriteAllTextAsync(repo.Combine(dir, "B.csproj"), "<Project />", Ct);
+            if (!commit)
+                continue;
+            await Git(repo.Combine(dir), "add", "-A");
+            await Git(repo.Combine(dir), "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "o");
+        }
+
+        var snapshot = await Snapshot.CreateAsync(repo.Path, Ct);
+
+        var files = (await Git(repo.Path, "ls-tree", "-r", "--name-only", snapshot.Commit)).Split('\n');
+        Assert.Equal(along, files.Contains($"{path}/B.csproj"));
+        Assert.Equal(along ? [path + "2"] : [path, path + "2"], snapshot.LeftOut.Order(StringComparer.Ordinal));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_git_tells_a_hook_about_its_repository_is_forgotten()
+    {
+        using var repo = await NewRepoAsync();
+        using var other = await NewRepoAsync();
+        await File.WriteAllTextAsync(repo.Combine("T.csproj"), """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup></Project>""", Ct);
+        // A process of its own, for these are its environment.
+        var r = await CliWrap.Buffered.BufferedCommandExtensions.ExecuteBufferedAsync(CliWrap.Cli.Wrap("dotnet")
+            .WithArguments([typeof(Snapshot).Assembly.Location, "plan"]).WithWorkingDirectory(repo.Path).WithValidation(CliWrap.CommandResultValidation.None)
+            .WithEnvironmentVariables(e => e.Set("GIT_DIR", other.Combine(".git")).Set("GIT_WORK_TREE", other.Path).Set("GIT_INDEX_FILE", other.Combine(".git", "index"))
+                .Set("FLOCK_HOSTS", null)), Ct);
+        Assert.True(r.ExitCode == 0 && r.StandardOutput.Contains("\"T.csproj\"", StringComparison.Ordinal), r.StandardError);
+        Assert.False(Directory.Exists(other.Combine(".flock")));
     }
 }

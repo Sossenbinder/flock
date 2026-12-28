@@ -21,8 +21,11 @@ public sealed record TestRunOptions(
     bool NoRetry = false)
 {
     /// <summary>How the run's shards are attempted; the repository's <c>"retry": false</c> counts like <see cref="NoRetry"/>.</summary>
-    public SchedulerOptions Scheduling(RepoSettings settings) =>
-        NoRetry || settings.Retry == false ? new SchedulerOptions { MaxAttempts = 1 } : new SchedulerOptions();
+    public SchedulerOptions Scheduling(RepoSettings settings)
+    {
+        var options = NoRetry || settings.Retry == false ? new SchedulerOptions { MaxAttempts = 1 } : new SchedulerOptions();
+        return settings.ShardTimeoutMinutes is { } minutes ? options with { ShardTimeout = TimeSpan.FromMinutes(minutes) } : options;
+    }
 }
 
 public static class ExitCodes
@@ -115,6 +118,9 @@ public static class TestCommand
             scheduling = o.Scheduling(RepoSettingsFile.Load(repoRoot));
             snapshot = await Snapshot.CreateAsync(repoRoot, ct);
             Log($"snapshot {snapshot.Commit[..12]} (run {runId})");
+            if (snapshot.LeftOut.Count > 0)
+                Log($"  git repositories inside this one that are no submodules, and that no solution or project here names, stay out: {string.Join(", ", snapshot.LeftOut.Take(3))}" +
+                    (snapshot.LeftOut.Count > 3 ? $" and {snapshot.LeftOut.Count - 3} more" : ""));
             if (plan is null)
             {
                 var auto = await AutoPlan.CreateAsync(repoRoot, snapshot.Commit, Log, ct, o.Frameworks, slots);

@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Flock;
 
 TerminalColors.Use();
+Git.ForgetHook();
 var hostsOption = new Option<string?>("--hosts-file")
 {
     Description = $"Config of the SSH hosts (default: {CommandLineText.Short(Hosts.DefaultPath)})",

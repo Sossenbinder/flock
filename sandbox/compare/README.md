@@ -26,7 +26,7 @@ sandbox/compare/steps.py /some/new/directory --minutes 60 --fleet
 ```
 
 It makes a small solution, changes something at random (edits, renames, deletions, old and equal timestamps, branches, stashes,
-package versions, embedded resources, symlinks, projects and frameworks), runs `flock test`, and runs `dotnet test` in a fresh copy of
+package versions, embedded resources, symlinks, line endings, files git was told to look past, projects and frameworks), runs `flock test`, and runs `dotnet test` in a fresh copy of
 the tree. Every value a build can get wrong is part of a test's name, so an old file anywhere shows as a different test. It stops at the
 first difference and leaves both trees there. CI runs it on every push, with a new seed each time, on one machine and on a fleet.
 

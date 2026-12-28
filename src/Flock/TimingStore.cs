@@ -124,7 +124,13 @@ public sealed class TimingStore
         try
         {
             if (File.Exists(path) && JsonSerializer.Deserialize<TimingStore>(File.ReadAllText(path), Json) is { } s)
+            {
+                // An earlier flock cut the names of NUnit's fixtures with arguments at the comma; NUnit fails on a filter with half of one.
+                foreach (var p in s.Projects.Values)
+                    foreach (var half in p.Classes.Keys.Where(c => c.Contains('(') && !c.Contains(')')).ToList())
+                        p.Classes.Remove(half);
                 return s;
+            }
         }
         catch (JsonException) { }
 

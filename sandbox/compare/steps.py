@@ -65,6 +65,7 @@ class Repo:
         os.makedirs(self.root)
         self.git("init", "-q", "-b", "main")
         self.write(".gitignore", "bin/\nobj/\n*.ignored\n")
+        self.write(".gitattributes", "* text=auto\n")
         self.write("Directory.Build.props", self.props("one"))
         self.write("shared/one.txt", "one\n"); self.write("shared/two.txt", "two\n"); self.write("shared/dir1/x.txt", "x1\n"); self.write("shared/dir2/x.txt", "x2\n")
         self.write("shared/Fingerprint.cs", FINGERPRINT)
@@ -215,12 +216,18 @@ class Repo:
         at = self.edit_class()
         if at: self.git("add", at); self.edit_class()
         return at
+    def line_endings(self):  # git would make \n of them
+        f = self.any_file(r"\.txt$"); self.write(f, f"{self.word()}\r\n{self.word()}\r\n"); return f
+    def look_past(self):  # git says that nothing changed
+        f = self.any_file(r"\.txt$"); how = self.r.choice(["--assume-unchanged", "--skip-worktree"])
+        if self.git("update-index", how, "--", f).returncode: return None
+        self.write(f, self.word()); return f"{f} {how}"
     def ignored(self): self.write(f"src/{self.r.choice(self.dirs('src'))}/res/{self.word()}.ignored", "not part of the tree"); return "an ignored file"
     def nothing(self): return "nothing changed"
 
     STEPS = {"edit_class": 5, "edit_class_same_time": 3, "edit_suite": 3, "add_class": 2, "add_suite": 2, "delete_class": 2, "delete_used_class": 1, "delete_suite": 2, "rename_file": 3, "swap_files": 2,
              "touch": 1, "older": 1, "edit_and_older": 3, "future": 1, "edit_text": 4, "add_text": 2, "delete_text": 3, "link": 3, "link_dir": 3, "link_becomes_file": 1, "mark": 2, "package": 2, "frameworks": 2,
-             "add_project": 2, "remove_project": 2, "commit": 3, "undo": 5, "undo_all": 2, "branch": 4, "stash": 3, "staged_only": 1, "nothing": 1, "repair": 1}
+             "add_project": 2, "remove_project": 2, "commit": 3, "undo": 5, "undo_all": 2, "branch": 4, "stash": 3, "staged_only": 1, "line_endings": 2, "look_past": 1, "nothing": 1, "repair": 1}
 
     def step(self):
         while True:

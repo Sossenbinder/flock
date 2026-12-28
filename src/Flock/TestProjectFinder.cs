@@ -32,10 +32,10 @@ public static partial class TestProjectFinder
     /// <summary>Next to a project, what it says goes into the built runtimeconfig.json, <c>rollForward</c> among it.</summary>
     private const string RuntimeConfigTemplate = "runtimeconfig.template.json";
 
-    [GeneratedRegex("""Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|Sdk\s*=\s*"MSTest\.Sdk|Include\s*=\s*"(xunit|xunit\.v3(\.mtp-v\d+)?|NUnit|MSTest|MSTest\.TestFramework|TUnit)"\s""", RegexOptions.IgnoreCase)]
+    [GeneratedRegex("""Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|Sdk\s*=\s*"MSTest\.Sdk|Include\s*=\s*"(xunit|xunit\.v3(\.core)?(\.mtp-(v\d+|off))?|NUnit|MSTest|MSTest\.TestFramework|TUnit)"\s""", RegexOptions.IgnoreCase)]
     private static partial Regex TestMarker();
 
-    [GeneratedRegex(@"^(Microsoft\.NET\.Test\.Sdk|xunit|xunit\.v3(\.mtp-v\d+)?|NUnit|MSTest|MSTest\.TestFramework|TUnit)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(Microsoft\.NET\.Test\.Sdk|xunit|xunit\.v3(\.core)?(\.mtp-(v\d+|off))?|NUnit|MSTest|MSTest\.TestFramework|TUnit)$", RegexOptions.IgnoreCase)]
     private static partial Regex TestPackage();
 
     /// <param name="named">The repository's own list (<c>testProjects</c>): only these, and only their frameworks are asked.</param>
@@ -44,15 +44,16 @@ public static partial class TestProjectFinder
     {
         // -z: paths outside ASCII would otherwise come back C-quoted ("t\303\253sts/...csproj") and not end in .csproj.
         var tree = await Git.RunAsync(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", commit], ct);
-        var relevant = tree.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Select(l => l.Split('\t', 2))
-            .Where(p => p.Length == 2 && (IsProjectFile(p[1]) ||
+        var files = tree.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split('\t', 2)).Where(p => p.Length == 2).ToList();
+        var imported = await ImportedAsync(repoRoot, commit, files.Select(f => f[1]).ToList(), ct);
+        var relevant = files
+            .Where(p => imported.Contains(p[1]) || (IsProjectFile(p[1]) ||
                                           p[1].EndsWith(".props", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith(".targets", StringComparison.OrdinalIgnoreCase) ||
                                           p[1].EndsWith("global.json", StringComparison.Ordinal) ||
                                           p[1].EndsWith(RuntimeConfigTemplate, StringComparison.Ordinal)))
             .ToList();
-        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward, each framework, either platform").Concat(named ?? [])))));
+        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward, each framework, either platform, Release").Concat(named ?? [])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
         Cache? cached = null;
         try
@@ -73,24 +74,46 @@ public static partial class TestProjectFinder
             cached is null ? [] : cached.Projects.Where(p => !again!.Contains(p.Key)), StringComparer.Ordinal);
         if (cached is null)
             log($"finding the test projects among {Scheduler.Plural(csprojs.Count, "project file")} (kept until a project file changes)");
-        var globalJson = Path.Combine(repoRoot, "global.json");
-        var testingPlatform = File.Exists(globalJson) && TestingPlatform.Selected(await File.ReadAllTextAsync(globalJson, ct));
+        // `dotnet` runs in the directory of the global.json that counts for a project.
+        var platforms = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        (string Folder, bool TestingPlatform) RunsIn(string project)
+        {
+            var folder = Path.Combine(repoRoot, BelowGlobalJson(files.Select(f => f[1]), project) ?? "");
+            return (folder, platforms.GetOrAdd(folder, f => Path.Combine(f, "global.json") is var json && File.Exists(json) && TestingPlatform.Selected(File.ReadAllText(json))));
+        }
         var guessed = new System.Collections.Concurrent.ConcurrentDictionary<string, string?>(
             cached is null ? [] : cached.Guessed!.Where(g => !again!.Contains(g.Key)), StringComparer.Ordinal);
         var rolls = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
         foreach (var p in cached?.RollForward ?? [])
             rolls[p] = true;
         var unread = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-        await Parallel.ForEachAsync(ask, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
+        var unknown = new System.Collections.Concurrent.ConcurrentBag<string>();
+        Task AskAsync(IEnumerable<string> which) => Parallel.ForEachAsync(which, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (p, token) =>
         {
-            var (isTest, evaluated, frameworks, roll, assets) = await IsTestProjectAsync(repoRoot, p, testingPlatform, unread, token);
+            var (isTest, evaluated, frameworks, roll, assets, unrestored) = await IsTestProjectAsync(repoRoot, p, RunsIn(p), unread, token);
             if (isTest || named is not null)
                 found[p] = frameworks;
             if (roll)
                 rolls[p] = true;
+            guessed.TryRemove(p, out _);
             if (!evaluated)
                 guessed[p] = assets;
+            if (unrestored)
+                unknown.Add(p);
         });
+        await AskAsync(ask);
+        if (named is null && !unknown.IsEmpty)
+        {
+            // Any package may make a test project of them. `dotnet test` would restore them too.
+            var restore = unknown.Order(StringComparer.Ordinal).ToList();
+            log($"restoring {Scheduler.Plural(restore.Count, "project")} here, to know whether there are tests in {(restore.Count == 1 ? "it" : "them")}");
+            await RestoreAsync(repoRoot, restore, ct);
+            unknown.Clear();
+            await AskAsync(restore);
+            if (!unknown.IsEmpty)
+                log($"could not restore {Scheduler.Plural(unknown.Count, "project")} here ({string.Join(", ", unknown.Order(StringComparer.Ordinal).Take(3))}{(unknown.Count > 3 ? ", …" : "")}); " +
+                    "flock takes them for projects without tests, `dotnet restore` says why");
+        }
         var projects = new SortedDictionary<string, List<string>>(found, StringComparer.Ordinal);
         // Not one could be read: the SDK is missing, not a project broken. The text alone misses every project that gets its
         // test packages from a Directory.Build.props, and a run without them would still end green.
@@ -108,7 +131,51 @@ public static partial class TestProjectFinder
             new(p.ToDictionary(x => x.Key, x => (IReadOnlyList<string>)x.Value, StringComparer.Ordinal), roll ?? []);
     }
 
-    private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks, bool RollForward, string? Assets)> IsTestProjectAsync(string repoRoot, string project, bool testingPlatform,
+    [GeneratedRegex("Project\\s*=\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase)]
+    private static partial Regex Import();
+
+    /// <summary>
+    /// The files of the snapshot that project files import by a name of their own (<c>tests.settings.xml</c>), and those such
+    /// files import. Where MSBuild works the name out itself, every file with that ending.
+    /// </summary>
+    private static async Task<HashSet<string>> ImportedAsync(string repoRoot, string commit, IReadOnlyList<string> files, CancellationToken ct)
+    {
+        var imported = new HashSet<string>(StringComparer.Ordinal);
+        string[] look = ["*.csproj", "*.fsproj", "*.vbproj", "*.proj", "*.props", "*.targets"];
+        while (look.Length > 0)
+        {
+            var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
+                .WithArguments(["grep", "-h", "-o", "-i", "-E", "Project[[:space:]]*=[[:space:]]*\"[^\"]+\"", commit, "--", .. look]).ExecuteBufferedAsync(ct);
+            var names = Import().Matches(r.StandardOutput).Select(m => m.Groups[1].Value.Split('/', '\\')[^1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var endings = names.Where(n => n.Contains('$') || n.Contains('*')).Select(Path.GetExtension).Where(e => e is { Length: > 1 } && !e.Contains(')')).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var more = files.Where(f => !imported.Contains(f) && !KnownEnding(f) && (names.Contains(f.Split('/')[^1]) || endings.Contains(Path.GetExtension(f)))).ToList();
+            imported.UnionWith(more);
+            look = [.. more.Take(1000).Select(f => $":(literal){f}")];
+        }
+        return imported;
+
+        static bool KnownEnding(string f) => IsProjectFile(f) || f.EndsWith(".props", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".targets", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Restores what it can of them, all at once, as the SDK restores a solution. Which ones it could, their next evaluation tells.</summary>
+    private static async Task RestoreAsync(string repoRoot, IReadOnlyList<string> projects, CancellationToken ct)
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"flock-restore-{Guid.NewGuid():N}.proj");
+        try
+        {
+            await File.WriteAllTextAsync(file, RemoteHostExecutor.AllTestsProject(projects.Select(p => (p, (string?)null))), ct);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(5));
+            await Cli.Wrap("dotnet").WithArguments(["msbuild", file, "-t:Restore", "-nologo", "-v:quiet", "-nodeReuse:false"]).WithWorkingDirectory(repoRoot)
+                .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1"))
+                .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(timeout.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { /* asked again below */ }
+        finally { File.Delete(file); }
+    }
+
+    /// <summary>With <c>Unrestored</c>, only a restore can tell: it has packages, none known for tests.</summary>
+    private static async Task<(bool IsTest, bool Evaluated, List<string> Frameworks, bool RollForward, string? Assets, bool Unrestored)> IsTestProjectAsync(string repoRoot, string project, (string Folder, bool TestingPlatform) runsIn,
         System.Collections.Concurrent.ConcurrentDictionary<string, string> unread, CancellationToken ct)
     {
         var full = Path.Combine(repoRoot, project);
@@ -120,9 +187,9 @@ public static partial class TestProjectFinder
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             Task<BufferedCommandResult> AskAsync(params string[] more) => Cli.Wrap("dotnet")
-                .WithArguments(["msbuild", full, "-nologo", "-getProperty:IsTestProject", "-getProperty:IsTestingPlatformApplication", "-getItem:PackageReference", "-getProperty:ProjectAssetsFile",
+                .WithArguments(["msbuild", full, "-nologo", "-p:Configuration=Release", "-getProperty:IsTestProject", "-getProperty:IsTestingPlatformApplication", "-getItem:PackageReference", "-getProperty:ProjectAssetsFile",
                     "-getProperty:MSBuildProjectExtensionsPath", "-getProperty:TargetFramework", "-getProperty:TargetFrameworks", "-getProperty:RollForward", .. more])
-                .WithWorkingDirectory(repoRoot)
+                .WithWorkingDirectory(runsIn.Folder)
                 .WithEnvironmentVariables(e => e.Set("DOTNET_CLI_TELEMETRY_OPTOUT", "1").Set("DOTNET_NOLOGO", "1").Set("DOTNET_CLI_UI_LANGUAGE", "en"))
                 .WithValidation(CommandResultValidation.None)
                 .ExecuteBufferedAsync(timeout.Token);
@@ -145,21 +212,22 @@ public static partial class TestProjectFinder
                     }
                 // A project that says it is no test project may still be a Microsoft.Testing.Platform application, which dotnet test
                 // then runs; its packages say so, once they are restored.
-                if (testingPlatform && Property(r.StandardOutput, "IsTestProject").Equals("false", StringComparison.OrdinalIgnoreCase)
+                if (runsIn.TestingPlatform && Property(r.StandardOutput, "IsTestProject").Equals("false", StringComparison.OrdinalIgnoreCase)
                     && (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct))))
                 {
                     var restored = await AskAsync(["-restore", .. frameworks.Where(AutoPlan.RunsHere).Take(frameworks.Count > 1 ? 1 : 0).Select(f => $"-p:TargetFramework={f}")]);
                     // Without an answer it goes along, and is asked again next time.
                     if (restored.ExitCode != 0 || Evaluated(restored.StandardOutput) is not { } says)
-                        return (true, false, frameworks, roll, null);
+                        return (true, false, frameworks, roll, null, false);
                     answer = says;
                 }
                 if (answer is { } known)
-                    return (known, true, frameworks, roll, null);
+                    return (known, true, frameworks, roll, null, false);
                 // Not restored yet: the packages say it, also those a Directory.Build.props adds.
                 var folder = Property(r.StandardOutput, "MSBuildProjectExtensionsPath");
-                return (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct)), false, frameworks, roll,
-                    folder.Length > 0 ? Path.Combine(Path.GetDirectoryName(full)!, folder, "project.assets.json") : null);
+                var named = ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct));
+                return (named, false, frameworks, roll, folder.Length > 0 ? Path.Combine(Path.GetDirectoryName(full)!, folder, "project.assets.json") : null,
+                    !named && Packages(r.StandardOutput).Count > 0);
             }
             error = r.StandardError + r.StandardOutput;
         }
@@ -172,7 +240,7 @@ public static partial class TestProjectFinder
         var text = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : "";
         if (frameworks.Count == 0 && FrameworksElement().Match(text) is { Success: true } m && !m.Groups[1].Value.Contains('$'))
             frameworks = Split(m.Groups[1].Value);
-        return (IsTestProjectText(text), false, frameworks, true, null); // what it says about roll-forward is not known
+        return (IsTestProjectText(text), false, frameworks, true, null, false); // what it says about roll-forward is not known
     }
 
     /// <summary>What <c>dotnet</c> said when it could not read a project, in one line.</summary>
@@ -204,15 +272,58 @@ public static partial class TestProjectFinder
     }
 
     /// <summary>Whether MSBuild's <c>-getItem:PackageReference</c> answer names a test SDK or framework.</summary>
-    public static bool ReferencesTestPackage(string json)
+    public static bool ReferencesTestPackage(string json) => Packages(json).Any(p => TestPackage().IsMatch(p));
+
+    /// <summary>The packages in MSBuild's <c>-getItem:PackageReference</c> answer, without those the SDK adds by itself.</summary>
+    private static List<string> Packages(string json)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
             return doc.RootElement.GetProperty("Items").GetProperty("PackageReference").EnumerateArray()
-                .Any(p => p.TryGetProperty("Identity", out var id) && TestPackage().IsMatch(id.GetString() ?? ""));
+                .Where(p => !(p.TryGetProperty("IsImplicitlyDefined", out var i) && "true".Equals(i.GetString(), StringComparison.OrdinalIgnoreCase)))
+                .Select(p => p.TryGetProperty("Identity", out var id) ? id.GetString() ?? "" : "").Where(p => p.Length > 0).ToList();
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return false; }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return []; }
+    }
+
+    /// <summary>
+    /// Whether a restore wrote <paramref name="assets"/> without an error, and for these packages: after a pull the file may be from
+    /// before the project had any.
+    /// </summary>
+    private static bool Restored(string assets, IReadOnlyList<string> packages)
+    {
+        try
+        {
+            if (assets.Length == 0 || !File.Exists(assets))
+                return false;
+            var text = packages.Count == 0 ? "" : File.ReadAllText(assets);
+            return !text.Contains("\"level\": \"Error\"", StringComparison.Ordinal) && packages.All(p => text.Contains($"\"{p}\"", StringComparison.OrdinalIgnoreCase) || text.Contains($"\"{p}/", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>
+    /// The folder of the global.json that counts for a project when the repository's root has none, or null for the root. One works
+    /// in <c>src</c> when global.json and the solution are there, and there it chooses the SDK and the test platform. With a
+    /// global.json, a solution or a project at the root, one works at the root, and others further down count for nothing.
+    /// </summary>
+    /// <param name="files">The repository's files; those at the root and every global.json are enough.</param>
+    public static string? BelowGlobalJson(IEnumerable<string> files, string project)
+    {
+        var folders = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in files)
+            if (f.LastIndexOf('/') is var slash and >= 0)
+            {
+                if (f.EndsWith("/global.json", StringComparison.Ordinal))
+                    folders.Add(f[..slash]);
+            }
+            else if (f == "global.json" || IsProjectFile(f) || Path.GetExtension(f).ToLowerInvariant() is ".sln" or ".slnx")
+                return null;
+        for (var dir = Path.GetDirectoryName(project); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
+            if (folders.Contains(dir))
+                return dir;
+        return null;
     }
 
     public static bool IsProjectFile(string path) =>
@@ -240,7 +351,7 @@ public static partial class TestProjectFinder
                 return true;
             if (value.Equals("false", StringComparison.OrdinalIgnoreCase))
                 return false;
-            return assets.Length > 0 && File.Exists(assets) ? false : null;
+            return Restored(assets, Packages(json)) ? false : null;
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         {

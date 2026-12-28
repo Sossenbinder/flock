@@ -167,7 +167,8 @@ public sealed partial class AgentWorker
         var tests = lease.Tests;
         var toRun = tests is null ? shard : shard with { Filter = Retry.Filter(tests) };
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(spec.ShardTimeoutSeconds));
+        var limit = SchedulerOptions.LimitFor(shard, TimeSpan.FromSeconds(spec.ShardTimeoutSeconds));
+        using var timeout = new CancellationTokenSource(limit);
         using var attemptCt = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, timeout.Token);
         // Renewals go on until the coordinator has the result (through the upload and Complete), so a slow upload
         // cannot let the lease expire. Only an explicit "no" from the coordinator stops the attempt.
@@ -225,7 +226,7 @@ public sealed partial class AgentWorker
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !stop.IsCancellationRequested)
         {
             outcome = Outcomes.TimedOut;
-            output = $"timed out after {spec.ShardTimeoutSeconds:0} s";
+            output = SchedulerOptions.TimedOut(limit);
         }
         catch (OperationCanceledException)
         {

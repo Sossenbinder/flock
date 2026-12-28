@@ -14,7 +14,7 @@ internal static class TrxFile
     public static Case Pass(string cls, string method, string? args = null, double seconds = 1) => new(cls, method, "Passed", args, seconds);
     public static Case Fail(string cls, string method, string? args = null, double seconds = 1) => new(cls, method, "Failed", args, seconds);
 
-    public static string Write(string path, IEnumerable<Case> cases, string? runInfo = null, string summaryOutcome = "Completed")
+    public static string Write(string path, IEnumerable<Case> cases, string? runInfo = null, string summaryOutcome = "Completed", int errors = 0)
     {
         var list = cases.ToList();
         static string X(string s) => SecurityElement.Escape(s);
@@ -34,7 +34,7 @@ internal static class TrxFile
               <Results>{string.Join("\n", results)}</Results>
               <TestDefinitions>{string.Join("\n", definitions)}</TestDefinitions>
               <ResultSummary outcome="{summaryOutcome}">
-                <Counters total="{list.Count}" aborted="0" />
+                <Counters total="{list.Count}" error="{errors}" aborted="0" />
                 {(runInfo is null ? "" : $"<RunInfos><RunInfo outcome=\"Error\"><Text>{X(runInfo)}</Text></RunInfo></RunInfos>")}
               </ResultSummary>
             </TestRun>
@@ -134,12 +134,45 @@ public sealed class RetrySelectionTests : IDisposable
     [InlineData("Exit code indicates failure: '1'. Please refer to https://aka.ms/testingplatform/exitcodes for more information.", true)]
     [InlineData("Der aktive Testlauf wurde abgebrochen. Grund: Der Testhostprozess ist abgestürzt.", true)]
     [InlineData("[xUnit.net 00:01:00.85]     [FATAL ERROR] Xunit.Sdk.TestPipelineException", true)]
+    // It belongs to no test, so a retry of the failed tests alone would lose it.
+    [InlineData("[xUnit.net 00:00:00.15]     [Test Class Cleanup Failure (Ns.B)] System.Exception", true)]
     public void A_run_that_ended_early_is_retried_whole_in_any_language(string runInfo, bool endedEarly)
     {
         var trx = TrxFile.Write(_dir.Combine("info.trx"), [TrxFile.Fail("Ns.A", "X")], runInfo: runInfo);
         Assert.Equal(endedEarly, Trx.Load(trx).Aborted);
         Assert.Equal(endedEarly, Retry.FailedTests(Failed(trx)) is null);
     }
+
+    [Fact]
+    public void What_failed_outside_a_test_is_only_counted_on_the_testing_platform_and_retried_whole_too()
+    {
+        var trx = TrxFile.Write(_dir.Combine("errors.trx"), [TrxFile.Fail("Ns.A", "X")], errors: 1);
+        Assert.True(Trx.Load(trx).Aborted);
+        Assert.Null(Retry.FailedTests(Failed(trx)));
+    }
+
+    [Fact]
+    public void A_test_that_failed_and_was_then_skipped_has_failed()
+    {
+        static TestCaseResult Case(string name, string outcome) => new(name, "Ns.A", outcome, TimeSpan.FromSeconds(1), outcome == "Failed" ? "boom" : null);
+        var merged = ShardResults.Merge([new TrxReport([Case("X", "Failed"), Case("S", "NotExecuted")]), new TrxReport([Case("X", "NotExecuted")])]);
+        Assert.Equal((0, 1, 1), (merged.Passed, merged.Failed, merged.Skipped));
+        Assert.Equal("boom", Assert.Single(merged.Failures).Message);
+        // Of cases that print the same name, one skipped each time is no failure.
+        merged = ShardResults.Merge([new TrxReport([Case("X", "Failed"), Case("X", "NotExecuted")]), new TrxReport([Case("X", "Passed"), Case("X", "NotExecuted")])]);
+        Assert.Equal((1, 0, 1, 1), (merged.Passed, merged.Failed, merged.Skipped, merged.Flaky.Count()));
+
+        var trx = TrxFile.Write(_dir.Combine("skipped.trx"), [new TrxFile.Case("Ns.A", "X", "NotExecuted")]);
+        Assert.Equal("failed, and the retry skipped instead of passing: Ns.A.X", Retry.CheckCoverage(trx, ["Ns.A.X"]));
+    }
+
+    [Theory]
+    [InlineData("Shop.Tests.CartTests, Shop.Tests, Version=1.0.0.0", "Shop.Tests.CartTests")]
+    [InlineData("""Shop("en",1)""", """Shop("en",1)""")]
+    [InlineData("""Shop("a)\",b",1), Tests""", """Shop("a)\",b",1)""")]
+    [InlineData("Box`1[[System.Int32, mscorlib]], Tests", "Box`1[[System.Int32, mscorlib]]")]
+    public void A_class_name_keeps_the_commas_of_its_arguments(string written, string expected) =>
+        Assert.Equal(expected, Trx.Load(TrxFile.Write(_dir.Combine("names.trx"), [TrxFile.Pass(written, "X")])).Tests.Single().ClassName);
 
     [Fact]
     public void Merge_counts_a_test_that_passed_on_retry_as_passed_and_flaky()

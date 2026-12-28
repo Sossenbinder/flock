@@ -53,6 +53,8 @@ public static class RunSettings
             var current = existing.Value.Trim();
             existing.Value = current.Length == 0 ? filter : $"({current})&({filter})";
         }
+        // Of a part of a project it says nothing: the part's classes may be gone.
+        config.Element("TreatNoTestsAsError")?.SetValue("false");
 
         var nunit = root.Element("NUnit");
         if (nunit is null)

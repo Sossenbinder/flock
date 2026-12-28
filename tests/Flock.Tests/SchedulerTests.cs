@@ -453,4 +453,15 @@ public sealed class SchedulerTests
         Assert.Equal([("a", 2)], busy.Started);
         Assert.True(result.AllPassed([S("a", 1)]));
     }
+
+    [Theory]
+    [InlineData(10, null, 15 * 60)]
+    [InlineData(1000, null, 4000)]
+    [InlineData(null, null, 60 * 60)] // nobody knows how long it takes
+    [InlineData(10, 5.0, 5 * 60)]
+    public void An_attempt_hangs_after_the_limit_or_well_past_its_estimate(int? estimate, double? setting, int seconds)
+    {
+        var options = new TestRunOptions(null, false, null, false).Scheduling(new RepoSettings(ShardTimeoutMinutes: setting));
+        Assert.Equal(TimeSpan.FromSeconds(seconds), SchedulerOptions.LimitFor(new Shard("a", "A.csproj", null, estimate), options.ShardTimeout));
+    }
 }

@@ -306,6 +306,8 @@ public sealed class Remote
             [ -d "$BASE/mirror.git" ] || git init -q --bare "$BASE/mirror.git"
             # A push from a shallow clone (git clone --depth 1) is refused without this.
             [ "$(git -C "$BASE/mirror.git" config receive.shallowUpdate)" = true ] || git -C "$BASE/mirror.git" config receive.shallowUpdate true
+            # A snapshot has every file as it is on disk (Snapshot.AddRawAsync): nothing converts it on its way out either.
+            mkdir -p "$BASE/mirror.git/info" && echo '* -text -filter -ident !working-tree-encoding' > "$BASE/mirror.git/info/attributes"
             """);
         return await RunScriptAsync(script, ct);
     }

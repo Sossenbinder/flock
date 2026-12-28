@@ -8,6 +8,23 @@ public sealed class GitException(string message) : Exception(message);
 
 public static class Git
 {
+    /// <summary>
+    /// What git tells a hook, and <c>git rebase --exec</c> its command, about the repository at work. Every git flock starts would
+    /// obey it: a commit from a linked worktree, tested by its own hook, had its HEAD moved to the snapshot.
+    /// </summary>
+    private static readonly string[] OfOneRepository =
+    [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+        "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE",
+    ];
+
+    /// <summary>Forgets them for this process and all it starts; the repository is the one around the current directory.</summary>
+    public static void ForgetHook()
+    {
+        foreach (var name in OfOneRepository)
+            Environment.SetEnvironmentVariable(name, null);
+    }
+
     /// <summary>Runs git and returns what it printed, trimmed; with <c>-z</c> as it is, for a name may begin with a space.</summary>
     public static async Task<string> RunAsync(string workDir, IReadOnlyList<string> args, CancellationToken ct,
         IReadOnlyDictionary<string, string?>? env = null, string? stdin = null)
@@ -27,26 +44,28 @@ public static class Git
         await RunAsync(dir, ["rev-parse", "--show-toplevel"], ct);
 }
 
-public sealed record SnapshotResult(string Commit, string Tree, string? Parent);
+/// <param name="LeftOut">Repositories inside this one that are no submodules of it and that no solution or project here names: their files are not in it.</param>
+public sealed record SnapshotResult(string Commit, string Tree, string? Parent, IReadOnlyList<string> LeftOut);
 
 /// <summary>
 /// Turns the working tree (tracked changes plus untracked, non-ignored files) into a commit without touching the
 /// user's index, HEAD, refs or stash: <c>git add -A</c> runs against a temporary copy of the index
 /// (<c>GIT_INDEX_FILE</c>), then <c>write-tree</c> and <c>commit-tree -p HEAD</c>. The commit is unreferenced.
-/// It holds what a build here would see: files in Git LFS with their content instead of the pointer, and the files of
-/// checked-out submodules as ordinary files. The other machines have neither the LFS server nor the submodules' remotes.
+/// It holds what a build here would see, byte for byte: line endings as they are on disk, files in Git LFS with their content
+/// instead of the pointer, changes git was told to look past, and the files of checked-out submodules as ordinary files.
+/// The other machines have neither the LFS server nor the submodules' remotes.
 /// </summary>
 public static partial class Snapshot
 {
     public static async Task<SnapshotResult> CreateAsync(string repoRoot, CancellationToken ct)
     {
-        var lfs = LfsCache.Load(Path.Combine(repoRoot, ".flock", LfsCache.FileName));
-        var result = await CreateAsync(repoRoot, lfs, ct);
-        lfs.Save();
+        var known = RawCache.Load(Path.Combine(repoRoot, ".flock", RawCache.FileName));
+        var result = await CreateAsync(repoRoot, known, ct);
+        known.Save();
         return result;
     }
 
-    private static async Task<SnapshotResult> CreateAsync(string repoRoot, LfsCache lfs, CancellationToken ct)
+    private static async Task<SnapshotResult> CreateAsync(string repoRoot, RawCache cache, CancellationToken ct)
     {
         var indexPath = await Git.RunAsync(repoRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"], ct);
         var tempIndex = Path.Combine(Path.GetTempPath(), $"flock-index-{Guid.NewGuid():N}");
@@ -67,9 +86,10 @@ public static partial class Snapshot
                 ["LC_ALL"] = "C", // AddAllAsync reads an error message
             };
 
-            await AddAllAsync(repoRoot, env, ct);
-            await AddLfsContentAsync(repoRoot, env, lfs, ct);
-            await AddSubmodulesAsync(repoRoot, env, lfs, ct);
+            await LookAtEverythingAsync(repoRoot, env, ct);
+            var refused = await AddAllAsync(repoRoot, env, ct);
+            await AddRawAsync(repoRoot, env, cache, ct);
+            var leftOut = await AddRepositoriesAsync(repoRoot, env, refused, cache, ct);
             var tree = await Git.RunAsync(repoRoot, ["write-tree"], ct, env);
 
             string? parent = null;
@@ -84,7 +104,7 @@ public static partial class Snapshot
             if (parent is not null)
                 args.InsertRange(3, ["-p", parent]);
             var commit = await Git.RunAsync(repoRoot, args, ct, env);
-            return new SnapshotResult(commit, tree, parent);
+            return new SnapshotResult(commit, tree, parent, leftOut);
         }
         finally
         {
@@ -95,22 +115,25 @@ public static partial class Snapshot
 
     /// <summary>
     /// <c>git add -A</c>, which refuses the whole directory for one nested repository without a commit (somebody's
-    /// <c>git init</c>). Such a one stays out, like every other nested repository that is no submodule.
+    /// <c>git init</c>). Returns those.
     /// </summary>
-    private static async Task AddAllAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
+    private static async Task<IReadOnlyList<string>> AddAllAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
     {
-        List<string> args = ["add", "-A", "--", ":/"];
+        // Of a sparse checkout, git would pass over what lies outside its patterns, also when it is there.
+        List<string> args = ["-c", "core.sparseCheckout=false", "add", "-A", "--", ":/"];
+        var refused = new List<string>();
         while (true)
         {
             try
             {
                 await Git.RunAsync(repoRoot, args, ct, env);
-                return;
+                return refused;
             }
             catch (GitException ex) when (NoCommitCheckedOut().Match(ex.Message) is { Success: true } m
                                           && $":(top,exclude,literal){m.Groups[1].Value}" is var without && !args.Contains(without))
             {
                 args.Add(without);
+                refused.Add(m.Groups[1].Value);
             }
         }
     }
@@ -119,47 +142,123 @@ public static partial class Snapshot
     private static partial System.Text.RegularExpressions.Regex NoCommitCheckedOut();
 
     /// <summary>
-    /// Stages files with <c>filter=lfs</c> again, without the filter that would turn them into pointers. The user's index knows
-    /// them by their pointers, so git would read every one of them on every run; <paramref name="lfs"/> knows those that have not
-    /// changed since.
+    /// Takes the marks off the index that make git pass over a changed file: <c>git update-index --assume-unchanged</c> and
+    /// <c>--skip-worktree</c>. A file that a sparse checkout left out is not there, and keeps its mark and its place.
     /// </summary>
-    private static async Task AddLfsContentAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, LfsCache lfs, CancellationToken ct)
+    private static async Task LookAtEverythingAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, CancellationToken ct)
     {
-        const string lfsFiles = ":(top,attr:filter=lfs)";
-        var staged = Staged(await Git.RunAsync(repoRoot, ["ls-files", "-s", "-z", "--", lfsFiles], ct, env));
-        if (staged.Count == 0)
-            return;
-        // Also of the ids it knows, only those git still has: a snapshot's objects belong to no branch, and gc drops them.
-        var known = staged.Select(f => (f.Mode, f.Path, Id: lfs.IdOf(Path.Combine(repoRoot, f.Path)))).Where(f => f.Id is not null).ToList();
-        if (known.Count > 0)
+        // `<tag> <path>`: S for skip-worktree, a small letter for assume-unchanged.
+        var marked = (await Git.RunAsync(repoRoot, ["ls-files", "-v", "-z"], ct, env)).Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Where(l => l[0] is 'S' || char.IsAsciiLetterLower(l[0])).Select(l => (Tag: l[0], Path: l[2..])).ToList();
+        async Task TakeOffAsync(string mark, IEnumerable<string> paths)
         {
-            var there = (await Git.RunAsync(repoRoot, ["cat-file", "--batch-check=%(objectname)"], ct, stdin: string.Join('\n', known.Select(f => f.Id)) + "\n"))
-                .Split('\n').Where(l => !l.EndsWith(" missing", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
-            known.RemoveAll(f => !there.Contains(f.Id!));
-            await Git.RunAsync(repoRoot, ["update-index", "-z", "--index-info"], ct, env, string.Concat(known.Select(f => $"{f.Mode} {f.Id}\t{f.Path}\0")));
+            var list = string.Concat(paths.Select(p => p + "\0"));
+            if (list.Length > 0)
+                await Git.RunAsync(repoRoot, ["update-index", mark, "-z", "--stdin"], ct, env, list);
         }
-        var toRead = staged.Select(f => f.Path).Except(known.Select(f => f.Path), StringComparer.Ordinal).ToList();
-        if (toRead.Count == 0)
-            return;
-        var stamps = toRead.ToDictionary(f => f, f => LfsCache.StampOf(Path.Combine(repoRoot, f)), StringComparer.Ordinal);
-        // An empty process filter that is not required: git takes the files as they are. By name, because `git add`
-        // knows the attr pathspec only since git 2.43.
-        await Git.RunAsync(repoRoot, ["--literal-pathspecs", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
-            "add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"], ct, env, string.Join('\0', toRead));
-        foreach (var f in Staged(await Git.RunAsync(repoRoot, ["ls-files", "-s", "-z", "--", lfsFiles], ct, env)))
-            if (stamps.TryGetValue(f.Path, out var stamp) && stamp is not null)
-                lfs.Add(Path.Combine(repoRoot, f.Path), stamp, f.Id);
-
-        // `<mode> <id> <stage>\t<path>`, relative to the repository's root, where git runs.
-        static List<(string Mode, string Id, string Path)> Staged(string output) =>
-            output.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split('\t', 2)).Select(l => (l[0].Split(' '), l[1]))
-                .Where(l => l.Item1[0] is "100644" or "100755").Select(l => (l.Item1[0], l.Item1[1], l.Item2)).ToList();
+        await TakeOffAsync("--no-assume-unchanged", marked.Where(m => m.Tag != 'S').Select(m => m.Path));
+        await TakeOffAsync("--no-skip-worktree", marked.Where(m => m.Tag is 'S' or 's' && Path.Exists(Path.Combine(repoRoot, m.Path))).Select(m => m.Path));
     }
 
-    /// <summary>The content ids of the LFS files earlier snapshots read, by path, for as long as size, modification time and inode stay the same.</summary>
-    private sealed class LfsCache(string file, Dictionary<string, LfsCache.Entry> entries)
+    /// <summary>
+    /// Stages the files again that git changes on their way into the index, as they are on disk: line endings (<c>text</c>,
+    /// <c>eol</c>, <c>core.autocrlf</c>), filters (Git LFS makes pointers of them, git-crypt encrypts them), <c>ident</c> and
+    /// <c>working-tree-encoding</c>. The other end takes them as they come (<see cref="Remote.EnsureMirrorAsync"/>). The user's index
+    /// says nothing about them, so <paramref name="cache"/> knows those that have not changed since.
+    /// </summary>
+    private static async Task AddRawAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, RawCache cache, CancellationToken ct)
     {
-        public const string FileName = "lfs.json";
+        var staged = (await Git.RunAsync(repoRoot, ["ls-files", "-s", "-z"], ct, env)).Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Split('\t', 2)).Select(l => (Head: l[0].Split(' '), Path: l[1])) // `<mode> <id> <stage>\t<path>`
+            .Where(l => l.Head[0] is "100644" or "100755").Select(l => (Mode: l.Head[0], Id: l.Head[1], l.Path)).ToList();
+        var autocrlf = await ConfiguredAsync("core.autocrlf") is { } a && !a.Equals("false", StringComparison.OrdinalIgnoreCase);
+        if (!autocrlf && !staged.Any(f => f.Path.EndsWith(".gitattributes", StringComparison.Ordinal)) && await ConfiguredAsync("core.attributesFile") is null
+            && !File.Exists(await Git.RunAsync(repoRoot, ["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"], ct))
+            && !File.Exists(Path.Combine(Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") is { Length: > 0 } x ? x
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config"), "git", "attributes")))
+            return;
+
+        var changes = await ChangesAsync(repoRoot, staged.Select(f => f.Path), autocrlf, env, ct);
+        // What the file's raw content is called; "" when git takes it as it is.
+        var raw = new Dictionary<string, string>(StringComparer.Ordinal);
+        var toRead = new List<(string Path, RawCache.Stamp? Stamp)>();
+        foreach (var (path, onlyLineEndings) in changes)
+        {
+            var full = Path.Combine(repoRoot, path);
+            if (cache.IdOf(full) is { } id)
+                raw[path] = id;
+            else if (File.Exists(full))
+            {
+                var stamp = RawCache.StampOf(full);
+                if (onlyLineEndings && !(await File.ReadAllBytesAsync(full, ct)).Contains((byte)'\r'))
+                {
+                    raw[path] = "";
+                    if (stamp is not null)
+                        cache.Add(full, stamp, "");
+                }
+                else
+                    toRead.Add((path, stamp));
+            }
+        }
+        // Also of the ids it knows, only those git still has: a snapshot's objects belong to no branch, and gc drops them.
+        var known = raw.Where(f => f.Value.Length > 0).ToList();
+        if (known.Count > 0)
+        {
+            var there = (await Git.RunAsync(repoRoot, ["cat-file", "--batch-check=%(objectname)"], ct, stdin: string.Join('\n', known.Select(f => f.Value)) + "\n"))
+                .Split('\n').Where(l => !l.EndsWith(" missing", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+            foreach (var (path, _) in known.Where(f => !there.Contains(f.Value)))
+                toRead.Add((path, RawCache.StampOf(Path.Combine(repoRoot, path))));
+        }
+        if (toRead.Count > 0)
+        {
+            // One name per line; a name with a line break goes alone.
+            var plain = toRead.Where(f => !f.Path.Contains('\n')).ToList();
+            var ids = plain.Count == 0 ? [] : (await Git.RunAsync(repoRoot, ["hash-object", "-w", "--no-filters", "--stdin-paths"], ct,
+                stdin: string.Concat(plain.Select(f => f.Path + "\n")))).Split('\n').ToList();
+            var read = plain.Zip(ids).ToList();
+            foreach (var odd in toRead.Where(f => f.Path.Contains('\n')))
+                read.Add((odd, await Git.RunAsync(repoRoot, ["hash-object", "-w", "--no-filters", "--", odd.Path], ct)));
+            foreach (var (file, id) in read)
+            {
+                raw[file.Path] = id;
+                if (file.Stamp is not null)
+                    cache.Add(Path.Combine(repoRoot, file.Path), file.Stamp, id);
+            }
+        }
+        var other = staged.Where(f => raw.GetValueOrDefault(f.Path) is { Length: > 0 } id && id != f.Id).ToList();
+        if (other.Count > 0)
+            await Git.RunAsync(repoRoot, ["update-index", "-z", "--index-info"], ct, env, string.Concat(other.Select(f => $"{f.Mode} {raw[f.Path]}\t{f.Path}\0")));
+
+        async Task<string?> ConfiguredAsync(string name)
+        {
+            try { return await Git.RunAsync(repoRoot, ["config", "--get", name], ct); }
+            catch (GitException) { return null; }
+        }
+    }
+
+    /// <summary>The files whose attributes let git change them, and whether that is about line endings only.</summary>
+    private static async Task<List<(string Path, bool OnlyLineEndings)>> ChangesAsync(string repoRoot, IEnumerable<string> paths, bool autocrlf,
+        IReadOnlyDictionary<string, string?> env, CancellationToken ct)
+    {
+        string[] asked = ["text", "crlf", "eol", "filter", "ident", "working-tree-encoding"];
+        var answer = (await Git.RunAsync(repoRoot, ["check-attr", "-z", "--stdin", .. asked], ct, env, string.Concat(paths.Select(p => p + "\0")))).Split('\0');
+        var changes = new List<(string, bool)>();
+        for (var i = 0; i + 3 * asked.Length <= answer.Length; i += 3 * asked.Length) // path, attribute, value
+        {
+            string Value(int attribute) => answer[i + 3 * attribute + 2];
+            bool Has(int attribute) => Value(attribute) is not ("unspecified" or "unset");
+            if (Has(3) || Has(4) || Has(5))
+                changes.Add((answer[i], false));
+            else if (Value(0) != "unset" && (Has(0) || Has(2) || Value(1) != "unset" && (Has(1) || autocrlf)))
+                changes.Add((answer[i], true));
+        }
+        return changes;
+    }
+
+    /// <summary>What <see cref="AddRawAsync"/> found out about files, by path, for as long as size, modification time and inode stay the same.</summary>
+    private sealed class RawCache(string file, Dictionary<string, RawCache.Entry> entries)
+    {
+        public const string FileName = "raw-files.json";
 
         /// <param name="File">Inode and change time where there are such: a tool can set the modification time back, not these.</param>
         public sealed record Stamp(long Size, long Written, string File);
@@ -167,7 +266,7 @@ public static partial class Snapshot
 
         private bool _changed;
 
-        public static LfsCache Load(string file)
+        public static RawCache Load(string file)
         {
             try { return new(file, JsonSerializer.Deserialize<Dictionary<string, Entry>>(File.ReadAllText(file)) ?? []); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return new(file, []); }
@@ -221,25 +320,43 @@ public static partial class Snapshot
 
     /// <summary>
     /// Replaces each submodule that is checked out by the files of its own snapshot (its uncommitted changes included, nested
-    /// ones too). An embedded repository that <c>.gitmodules</c> does not know stays out.
+    /// ones too), and so every other repository in here that a solution or project names: <c>dotnet test</c> builds it, too.
+    /// Returns the rest.
     /// </summary>
-    private static async Task AddSubmodulesAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, LfsCache lfs, CancellationToken ct)
+    private static async Task<IReadOnlyList<string>> AddRepositoriesAsync(string repoRoot, IReadOnlyDictionary<string, string?> env, IReadOnlyList<string> refused,
+        RawCache cache, CancellationToken ct)
     {
-        if (!File.Exists(Path.Combine(repoRoot, ".gitmodules")))
-            return;
-        var known = (await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
+        var inside = (await Git.RunAsync(repoRoot, ["ls-files", "-s", "-z"], ct, env)).Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Where(e => e.StartsWith("160000 ", StringComparison.Ordinal)).Select(e => e[(e.IndexOf('\t') + 1)..]).Concat(refused)
+            .Where(p => Path.Exists(Path.Combine(repoRoot, p, ".git"))).ToList();
+        var leftOut = new List<string>();
+        if (inside.Count == 0)
+            return leftOut;
+        var submodules = !File.Exists(Path.Combine(repoRoot, ".gitmodules")) ? [] : (await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
                 .WithArguments(["config", "-z", "--file", ".gitmodules", "--get-regexp", @"^submodule\..*\.path$"]).ExecuteBufferedAsync(ct))
             .StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(r => r[(r.IndexOf('\n') + 1)..]).ToHashSet(StringComparer.Ordinal);
-        foreach (var entry in (await Git.RunAsync(repoRoot, ["ls-files", "-s", "-z"], ct, env)).Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var path in inside)
         {
-            var path = entry[(entry.IndexOf('\t') + 1)..];
-            var sub = Path.Combine(repoRoot, path);
-            if (!entry.StartsWith("160000 ", StringComparison.Ordinal) || !known.Contains(path) || !Path.Exists(Path.Combine(sub, ".git")))
+            if (!submodules.Contains(path) && !await NamedAsync(path))
+            {
+                leftOut.Add(path);
                 continue;
-            var tree = (await CreateAsync(sub, lfs, ct)).Tree;
+            }
+            var sub = Path.Combine(repoRoot, path);
+            var tree = (await CreateAsync(sub, cache, ct)).Tree;
             await CopyObjectsAsync(sub, repoRoot, tree, ct);
             await Git.RunAsync(repoRoot, ["update-index", "--force-remove", "--", path], ct, env);
             await Git.RunAsync(repoRoot, ["read-tree", $"--prefix={path}/", tree], ct, env);
+        }
+        return leftOut;
+
+        async Task<bool> NamedAsync(string path)
+        {
+            var name = string.Join(@"[/\\]", path.Split('/').Select(p => System.Text.RegularExpressions.Regex.Replace(p, @"[][\\.^$*+?(){}|]", @"\$0")));
+            var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None).WithEnvironmentVariables(env)
+                .WithArguments(["grep", "--cached", "-q", "-E", "[\"'>;](\\.\\.?[/\\\\])*" + name + @"[/\\]", "--", "*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.props", "*.targets"])
+                .ExecuteBufferedAsync(ct);
+            return r.ExitCode == 0;
         }
     }
 

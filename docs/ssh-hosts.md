@@ -69,7 +69,7 @@ when every selected host is ready, 1 otherwise.
 
 - The worktree lock is held by a `bash` that blocks on its stdin for the whole run. It is released when the
   run ends, when the SSH connection drops, or when flock dies.
-- Builds and shards run under `setsid` with a pidfile. Ctrl-C (or SIGTERM) and the 900 s shard timeout kill
+- Builds and shards run under `setsid` with a pidfile. Ctrl-C (or SIGTERM) and the shard's time limit kill
   the whole process group (TERM, then KILL after 10 s); Testcontainers' Ryuk removes the containers.
 - A failed or timed-out shard is retried once, on another host while one is available. When the failed attempt's
   TRX names its failed tests, the retry runs only those (`FullyQualifiedName=…`, in the runsettings like every

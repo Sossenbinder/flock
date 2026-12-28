@@ -155,6 +155,11 @@ public sealed class RunSettingsTests
     }
 
     [Fact]
+    public void A_part_of_a_project_may_be_without_tests() =>
+        Assert.Contains("<TreatNoTestsAsError>false</TreatNoTestsAsError>",
+            RunSettings.WithFilter("<RunSettings><RunConfiguration><TreatNoTestsAsError>true</TreatNoTestsAsError></RunConfiguration></RunSettings>", "A=1"));
+
+    [Fact]
     public void Starts_from_a_minimal_document_without_a_base_file()
     {
         var doc = XDocument.Parse(RunSettings.WithFilter(null, "Category=Unit"));

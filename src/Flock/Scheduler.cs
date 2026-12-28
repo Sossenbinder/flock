@@ -117,7 +117,18 @@ public sealed record ScheduleResult(
 
 public sealed record SchedulerOptions
 {
+    /// <summary>What a shard may take; see <see cref="LimitFor"/>.</summary>
     public TimeSpan ShardTimeout { get; init; } = TimeSpan.FromSeconds(900);
+
+    /// <summary>
+    /// When an attempt counts as hanging: after <paramref name="timeout"/>, or four times what the shard should take. One nobody has
+    /// timed yet may simply be long (<c>dotnet test</c> has no limit at all): four times <paramref name="timeout"/>.
+    /// </summary>
+    public static TimeSpan LimitFor(Shard shard, TimeSpan timeout) =>
+        shard.EstimatedSeconds is { } s ? TimeSpan.FromSeconds(Math.Max(timeout.TotalSeconds, 4 * s)) : 4 * timeout;
+
+    public static string TimedOut(TimeSpan limit) =>
+        $"timed out after {limit.TotalSeconds:0} s (when a shard really takes longer, set \"shardTimeoutMinutes\" in {RepoSettings.FileName})";
 
     /// <summary>Total attempts per shard: the first run plus one retry.</summary>
     public int MaxAttempts { get; init; } = 2;
@@ -342,7 +353,8 @@ public sealed class Scheduler(
     private async Task<ShardAttempt> RunAttemptAsync(IHostExecutor host, WorkItem item, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(_options.ShardTimeout);
+        var limit = SchedulerOptions.LimitFor(item.Shard, _options.ShardTimeout);
+        timeout.CancelAfter(limit);
         var sw = Stopwatch.StartNew();
         var tests = item.Tests;
         _log($"[{host.Name}] {item.Shard.Id} started{(item.Attempt > 1 ? $" (attempt {item.Attempt}{(tests is null ? "" : $", {Plural(tests.Count, "failed test")} only")})" : "")}");
@@ -372,7 +384,7 @@ public sealed class Scheduler(
         {
             var outcome = ct.IsCancellationRequested ? AttemptOutcome.Cancelled : AttemptOutcome.TimedOut;
             return new ShardAttempt(item.Shard, host.Name, item.Attempt, outcome, sw.Elapsed, null, null,
-                outcome == AttemptOutcome.TimedOut ? $"timed out after {_options.ShardTimeout.TotalSeconds:0} s" : null, tests);
+                outcome == AttemptOutcome.TimedOut ? SchedulerOptions.TimedOut(limit) : null, tests);
         }
         catch (Exception ex)
         {

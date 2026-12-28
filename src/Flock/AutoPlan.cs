@@ -144,7 +144,7 @@ public static class AutoPlan
         var notes = new List<string>();
         var targets = Targets(projects, frameworks, settings.Frameworks, notes);
         projects = targets.Select(t => t.Project).Distinct(StringComparer.Ordinal).ToList();
-        if (projects.Count == 0 && notes.Count == 0 && settings.Frameworks is { Count: > 0 } asked)
+        if (projects.Count == 0 && settings.Frameworks is { Count: > 0 } asked && !frameworks!.Values.Any(f => f.Any(x => asked.Contains(x, StringComparer.OrdinalIgnoreCase))))
             throw new PlanException($"no test project targets {string.Join(" or ", asked)}; they target " +
                                     string.Join(", ", frameworks!.Values.SelectMany(f => f).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)));
         if (projects.Count == 0)
@@ -263,6 +263,7 @@ public static class AutoPlan
     {
         var targets = new List<(string, string?)>();
         var elsewhere = new SortedDictionary<string, List<string>>(StringComparer.Ordinal);
+        var unwanted = new List<string>();
         foreach (var project in projects.Order(StringComparer.Ordinal))
         {
             var all = frameworks?.GetValueOrDefault(project) ?? [];
@@ -272,14 +273,20 @@ public static class AutoPlan
                 continue;
             }
             var wanted = all.Where(f => only is not { Count: > 0 } || only.Contains(f, StringComparer.OrdinalIgnoreCase)).ToList();
+            if (wanted.Count == 0)
+                unwanted.Add(StemOf(project));
             var here = wanted.Where(RunsHere).ToList();
             foreach (var f in wanted.Except(here))
                 (elsewhere.TryGetValue(f, out var l) ? l : elsewhere[f] = []).Add(StemOf(project));
             targets.AddRange(here.Select(f => (project, all.Count == 1 ? null : f)));
         }
         foreach (var (f, names) in elsewhere)
-            notes.Add($"{f} left out, it does not run on Linux: {string.Join(", ", names.Take(3))}{(names.Count > 3 ? $" and {names.Count - 3} more" : "")}");
+            notes.Add($"{f} left out, it does not run on Linux: {Some(names)}");
+        if (unwanted.Count > 0 && targets.Count > 0)
+            notes.Add($"left out, without a target framework of {string.Join(", ", only!)}: {Some(unwanted)}");
         return targets;
+
+        static string Some(List<string> names) => $"{string.Join(", ", names.Take(3))}{(names.Count > 3 ? $" and {names.Count - 3} more" : "")}";
     }
 
     public static bool RunsHere(string framework) => Regex.IsMatch(framework, @"^net(coreapp)?\d+\.\d+(-linux.*)?$", RegexOptions.IgnoreCase);

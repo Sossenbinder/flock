@@ -52,7 +52,7 @@ public static partial class Trx
     /// <summary>
     /// Whether an error in the TRX's run information means that the run did not get to its end. Known to be harmless are
     /// xUnit's lines for failed tests (<c>[xUnit.net 00:00:00.76]  … [FAIL]</c>) and Microsoft.Testing.Platform's note that
-    /// tests failed (exit code 2). Everything else counts as an end before time, in whatever words and language: "The active
+    /// tests failed (exit code 2). Everything else, also xUnit's <c>[Test Class Cleanup Failure (…)]</c>, which belongs to no test, counts as an end before time, in whatever words and language: "The active
     /// test run was aborted", "Test host process pid: 123 crashed.". A retry then runs the whole shard, which costs time;
     /// the other mistake would pass tests that never ran.
     /// </summary>
@@ -60,7 +60,7 @@ public static partial class Trx
     {
         var text = error.Trim();
         return AbortedMarker().IsMatch(text)
-               || !text.StartsWith("[xUnit.net ", StringComparison.Ordinal) && !CleanExit().IsMatch(text);
+               || !(text.StartsWith("[xUnit.net ", StringComparison.Ordinal) && text.EndsWith("[FAIL]", StringComparison.Ordinal)) && !CleanExit().IsMatch(text);
     }
 
     [GeneratedRegex(@"'2'.*aka\.ms/testingplatform/exitcodes", RegexOptions.Singleline)]
@@ -109,6 +109,8 @@ public static partial class Trx
         var summary = root.Element(ns + "ResultSummary");
         var aborted = (string?)summary?.Attribute("outcome") == "Aborted"
             || (int?)summary?.Element(ns + "Counters")?.Attribute("aborted") > 0
+            // xUnit v3 on Microsoft.Testing.Platform only counts what went wrong outside a test (a fixture's Dispose).
+            || (int?)summary?.Element(ns + "Counters")?.Attribute("error") > tests.Count(t => t.Outcome == "Error")
             || summary?.Descendants(ns + "RunInfo").Any(i =>
                 (string?)i.Attribute("outcome") == "Error" ? EndedEarly(i.Value) : AbortedMarker().IsMatch(i.Value)) == true
             || summary?.Element(ns + "Output")?.Element(ns + "StdOut")?.Value is { } stdout && AbortedMarker().IsMatch(stdout);
@@ -122,11 +124,30 @@ public static partial class Trx
         catch (IOException) { return false; }
     }
 
-    // Some adapters write "Namespace.Class, Assembly, Version=..."; keep the type name only.
+    /// <summary>
+    /// Some adapters write "Namespace.Class, Assembly, Version=…": the type name only. NUnit's fixtures have commas of their own
+    /// (<c>Shop("a,b",1)</c>), and so have generic types.
+    /// </summary>
     private static string NormalizeClassName(string className)
     {
-        var comma = className.IndexOf(',');
-        return (comma >= 0 ? className[..comma] : className).Trim();
+        var (depth, quoted) = (0, false);
+        for (var i = 0; i < className.Length; i++)
+        {
+            var c = className[i];
+            if (quoted && c == '\\')
+                i++;
+            else if (c == '"')
+                quoted = !quoted;
+            else if (quoted)
+                continue;
+            else if (c is '(' or '[' or '<')
+                depth++;
+            else if (c is ')' or ']' or '>')
+                depth--;
+            else if (c == ',' && depth == 0)
+                return className[..i].Trim();
+        }
+        return className.Trim();
     }
 }
 

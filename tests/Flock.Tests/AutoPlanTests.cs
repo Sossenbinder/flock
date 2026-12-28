@@ -195,6 +195,11 @@ public sealed class AutoPlanTests
         Assert.Null(TestProjectFinder.Evaluated(Json("", assets)));
         File.WriteAllText(assets, "{}");
         Assert.False(TestProjectFinder.Evaluated(Json("", assets)));
+        // Restored, but before it had this package.
+        var withPackages = Json("", assets)[..^2] + """, "Items": { "PackageReference": [ { "Identity": "FSharp.Core", "IsImplicitlyDefined": "true" }, { "Identity": "Own.Testing" } ] } }""";
+        Assert.Null(TestProjectFinder.Evaluated(withPackages));
+        File.WriteAllText(assets, """{ "libraries": { "own.testing/1.0.0": {} } }""");
+        Assert.False(TestProjectFinder.Evaluated(withPackages));
         Assert.Null(TestProjectFinder.Evaluated("not json"));
     }
 
@@ -209,6 +214,7 @@ public sealed class AutoPlanTests
     [Theory]
     [InlineData("Microsoft.NET.Test.Sdk", true)]
     [InlineData("xunit.v3.mtp-v2", true)]
+    [InlineData("xunit.v3.core.mtp-v1", true)]
     [InlineData("TUnit", true)]
     [InlineData("xunit.v3.assert", false)]
     [InlineData("NUnit.Analyzers", false)]
@@ -247,6 +253,7 @@ public sealed class AutoPlanTests
 
     [Theory]
     [InlineData("""{ "shardSeconds": 5 }""", "shardSeconds")]
+    [InlineData("""{ "shardTimeoutMinutes": 0 }""", "shardTimeoutMinutes")]
     [InlineData("""{ "projects": { "X": { "shards": 0 } } }""", "projects.X.shards")]
     [InlineData("""{ "testProjects": ["../x.csproj"] }""", "testProjects")]
     [InlineData("""{ "environment": { "appHost": "x.txt" } }""", "environment.appHost")]
@@ -667,5 +674,92 @@ public sealed class AutoPlanTests
     {
         var timings = new TimingStore { Projects = { ["T.csproj"] = new() { Whole = true, Classes = { ["N.A"] = 1000, ["N.B"] = 1000 }, Shards = [new(2000, 2000)] } } };
         Assert.Equal("T", Assert.Single(AutoPlan.Build("Demo", new RepoSettings(ShardSeconds: 60), ["T.csproj"], timings).Plan.Shards).Id);
+    }
+
+    [Fact]
+    public async Task The_projects_are_those_of_a_Release_build_and_asked_again_when_a_file_they_import_changes()
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        Directory.CreateDirectory(repo.Combine("B"));
+        await File.WriteAllTextAsync(repo.Combine("B", "B.csproj"), """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Import Project="..\tests.settings.xml" />
+            </Project>
+            """, Ct);
+        await File.WriteAllTextAsync(repo.Combine("A.csproj"), """
+            <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net10.0</TargetFrameworks>
+            <TargetFrameworks Condition="'$(Configuration)' == 'Release'">net9.0;net10.0</TargetFrameworks><IsTestProject>true</IsTestProject></PropertyGroup></Project>
+            """, Ct);
+        await File.WriteAllTextAsync(repo.Combine("tests.settings.xml"), """<Project><Import Project="$(MSBuildThisFileDirectory)more.xml" /></Project>""", Ct);
+        async Task<TestProjectFinder.Found> FindAsync(string isTest)
+        {
+            await File.WriteAllTextAsync(repo.Combine("more.xml"), $"<Project><PropertyGroup><IsTestProject>{isTest}</IsTestProject></PropertyGroup></Project>", Ct);
+            return await TestProjectFinder.FindAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit, repo.Combine(".flock"), _ => { }, Ct);
+        }
+        var found = await FindAsync("false");
+        Assert.Equal(["net9.0", "net10.0"], Assert.Single(found).Value);
+        Assert.Equal(["A.csproj", "B/B.csproj"], (await FindAsync("true")).Keys.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_project_that_only_a_restore_makes_a_test_project_is_restored_and_found()
+    {
+        using var repo = new TempDir();
+        using var feed = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        // A package that says of the projects that use it that they have tests, as a company's own might.
+        await using (var package = await System.IO.Compression.ZipFile.OpenAsync(feed.Combine("own.testing.1.0.0.nupkg"), System.IO.Compression.ZipArchiveMode.Create, Ct))
+            foreach (var (name, text) in new[]
+                     {
+                         ("Own.Testing.nuspec", """<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd"><metadata><id>Own.Testing</id><version>1.0.0</version><authors>t</authors><description>t</description></metadata></package>"""),
+                         ("build/Own.Testing.props", "<Project><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>"),
+                     })
+            {
+                await using var entry = await package.CreateEntry(name).OpenAsync(Ct);
+                await entry.WriteAsync(System.Text.Encoding.UTF8.GetBytes(text), Ct);
+            }
+        await File.WriteAllTextAsync(repo.Combine(".gitignore"), "obj/\npackages/\n", Ct);
+        await File.WriteAllTextAsync(repo.Combine("Directory.Build.props"), $"""
+            <Project><PropertyGroup><TargetFramework>net10.0</TargetFramework><RestoreSources>{feed.Path}</RestoreSources>
+            <RestorePackagesPath>{repo.Combine("packages")}</RestorePackagesPath></PropertyGroup></Project>
+            """, Ct);
+        foreach (var (name, package) in new[] { ("Own", "Own.Testing"), ("Broken", "Not.There") })
+        {
+            Directory.CreateDirectory(repo.Combine(name));
+            await File.WriteAllTextAsync(repo.Combine(name, $"{name}.csproj"),
+                $"""<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="{package}" Version="1.0.0" /></ItemGroup></Project>""", Ct);
+        }
+        var log = new List<string>();
+        var found = await TestProjectFinder.FindAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit, repo.Combine(".flock"), log.Add, Ct);
+        Assert.True(found.Keys.SequenceEqual(["Own/Own.csproj"]), string.Join('\n', log.Concat(found.Keys)));
+        Assert.Contains(log, l => l.StartsWith("could not restore 1 project here (Broken/Broken.csproj)", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("src/A/A.csproj", "src", "README.md", "src/global.json", "src/App.slnx")]
+    [InlineData("src/A/A.csproj", null, "App.slnx", "src/global.json")]
+    [InlineData("src/A/A.csproj", null, "global.json", "src/global.json")]
+    [InlineData("tests/A/A.csproj", null, "src/global.json")]
+    [InlineData("src/A/A.csproj", "src/A", "src/A/global.json", "src/global.json")]
+    public void The_folder_dotnet_runs_in_is_that_of_the_global_json_unless_one_works_at_the_root(string project, string? folder, params string[] files) =>
+        Assert.Equal(folder, TestProjectFinder.BelowGlobalJson(files, project));
+
+    [Fact]
+    public void The_plan_names_the_projects_that_the_wanted_frameworks_leave_out()
+    {
+        var frameworks = new Dictionary<string, IReadOnlyList<string>> { ["A.csproj"] = ["net10.0"], ["B.csproj"] = ["net9.0"] };
+        var r = AutoPlan.Build("Demo", new RepoSettings(Frameworks: ["net10.0"]), ["A.csproj", "B.csproj"], new TimingStore(), frameworks);
+        Assert.Equal("A", Assert.Single(r.Plan.Shards).Id);
+        Assert.Contains("left out, without a target framework of net10.0: B", r.Notes);
+    }
+
+    [Fact]
+    public void Halves_of_class_names_an_earlier_flock_stored_are_dropped()
+    {
+        using var tmp = new TempDir();
+        new TimingStore { Projects = { ["T"] = new() { Classes = { ["Shop(\"en\""] = 3, ["Shop(\"en\",1)"] = 3, ["Cart"] = 1 } } } }.Save(tmp.Path);
+        Assert.Equal(["Cart", "Shop(\"en\",1)"], TimingStore.Load(tmp.Path).Projects["T"].Classes.Keys);
     }
 }

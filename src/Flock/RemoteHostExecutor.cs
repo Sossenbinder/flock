@@ -53,6 +53,11 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private string Repo => run.Plan.RepoName;
     private string WorkDir => $"{Repo}/wt-{_lease!.Index}";
 
+    /// <summary>Where <c>dotnet</c> runs for a project (<see cref="TestProjectFinder.BelowGlobalJson"/>), and the project's path from there.</summary>
+    private (string Dir, string Project) At(string project) =>
+        _folders.GetValueOrDefault(project) is { } folder ? ($"{WorkDir}/{folder}", project[(folder.Length + 1)..]) : (WorkDir, project);
+    private IReadOnlyDictionary<string, string> _folders = new Dictionary<string, string>();
+
     /// <summary>The worktree this executor holds, once prepared (wt-&lt;index&gt; under the repository's directory).</summary>
     public int? WorktreeIndex => _lease?.Index;
 
@@ -189,11 +194,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private async Task BuildTestsAsync(CancellationToken ct)
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
-        if (await MissingRuntime.SdkAsync(remote, WorkDir, ct) is { } noSdk)
-            throw new InvalidOperationException(noSdk);
+        _folders = await FoldersAsync(ct);
+        foreach (var dir in targets.Select(t => At(t.Project).Dir).Distinct(StringComparer.Ordinal))
+            if (await MissingRuntime.SdkAsync(remote, dir, ct) is { } noSdk)
+                throw new InvalidOperationException(noSdk);
         await LeaveOutWithoutRuntimeAsync(targets, ct);
         var projects = targets.Select(t => t.Project).ToList();
-        if (targets.Count > 1 && await BuildTogetherAsync(targets, ct))
+        if (targets.Count > 1 && targets.Select(t => At(t.Project).Dir).Distinct(StringComparer.Ordinal).Count() == 1 && await BuildTogetherAsync(targets, ct))
         {
             _testApps = await TestAppsAsync(projects.Distinct(StringComparer.Ordinal).ToList(), ct);
             return;
@@ -208,8 +215,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             JobResult build;
             try
             {
-                build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", WorkDir,
-                    ["dotnet", "build", projects[i], "-c", "Release", .. (string[])(targets[i].Framework is { } f ? ["-f", f] : []), .. BuildProperties], files: null, ct);
+                build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", At(projects[i]).Dir,
+                    ["dotnet", "build", At(projects[i]).Project, "-c", "Release", .. (string[])(targets[i].Framework is { } f ? ["-f", f] : []), .. BuildProperties], files: null, ct);
             }
             catch (Exception ex)
             {
@@ -286,9 +293,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         string? error = "cancelled";
         try
         {
-            var build = await remote.RunJobAsync(run.RunId, $"{Name}.build", WorkDir,
+            var build = await remote.RunJobAsync(run.RunId, $"{Name}.build", At(targets[0].Project).Dir,
                 ["dotnet", "build", $"{Remote.RunDirToken}/{file}", "-c", "Release", .. BuildProperties],
-                new Dictionary<string, string> { [file] = AllTestsProject(targets) }, ct);
+                new Dictionary<string, string> { [file] = AllTestsProject(targets.Select(t => (At(t.Project).Project, t.Framework))) }, ct);
             error = build.ExitCode == 0 ? null : "not all of them build; one by one to see which";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -335,14 +342,20 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// </summary>
     private async Task<IReadOnlyDictionary<string, TestApp>?> TestAppsAsync(IReadOnlyList<string> projects, CancellationToken ct)
     {
-        var globalJson = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", WorkDir)
-            .Line("""cd "$FLOCK_HOME/$WORKDIR" && if [ -f global.json ]; then cat global.json; fi"""), ct);
-        if (!globalJson.Ok || !TestingPlatform.Selected(globalJson.StdOut))
-            return null;
         var apps = new Dictionary<string, TestApp>(StringComparer.Ordinal);
+        var selected = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (var project in projects)
         {
-            var script = remote.NewScript().Var("WORKDIR", WorkDir).Var("PROJECT", project).Var("PATTERN", TestingPlatform.PackagePattern).Line("""
+            var (dir, path) = At(project);
+            if (!selected.TryGetValue(dir, out var mtp))
+            {
+                var globalJson = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", dir)
+                    .Line("""cd "$FLOCK_HOME/$WORKDIR" && if [ -f global.json ]; then cat global.json; fi"""), ct);
+                selected[dir] = mtp = globalJson.Ok && TestingPlatform.Selected(globalJson.StdOut);
+            }
+            if (!mtp)
+                continue;
+            var script = remote.NewScript().Var("WORKDIR", dir).Var("PROJECT", path).Var("PATTERN", TestingPlatform.PackagePattern).Line("""
                 cd "$FLOCK_HOME/$WORKDIR" || exit 1
                 ASSETS="$(dotnet msbuild "$PROJECT" -nologo -getProperty:ProjectAssetsFile)" || exit 1
                 grep -oE "$PATTERN" "$ASSETS" | sort -u
@@ -353,7 +366,21 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 log($"[{Name}] {project} cannot write a TRX file, so its results are read from the console output: its tests are not timed or split, and a failed " +
                     "shard runs again whole. The package Microsoft.Testing.Extensions.TrxReport changes that");
         }
-        return apps;
+        return apps.Count == 0 ? null : apps;
+    }
+
+    private async Task<IReadOnlyDictionary<string, string>> FoldersAsync(CancellationToken ct)
+    {
+        var listed = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", WorkDir).Line("""
+            cd "$FLOCK_HOME/$WORKDIR" || exit 0
+            find . -maxdepth 1 -type f | cut -c3-
+            find . -mindepth 2 -name node_modules -prune -o -type f -name global.json -print | cut -c3-
+            """), ct);
+        if (!listed.Ok)
+            throw new InvalidOperationException($"could not look through the checkout: {listed.ErrorText}");
+        var files = listed.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        return run.Plan.Shards.Select(s => s.Project).Distinct(StringComparer.Ordinal).Select(p => (Project: p, Folder: TestProjectFinder.BelowGlobalJson(files, p)))
+            .Where(p => p.Folder is not null).ToDictionary(p => p.Project, p => p.Folder!, StringComparer.Ordinal);
     }
 
     public async Task<ShardExecution> RunShardAsync(Shard shard, int attempt, CancellationToken ct)
@@ -373,9 +400,11 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             var settings = run.BaseRunsettings;
             if (run.Plan.Runsettings is null && shard.Filter is not null && app is null) // Microsoft.Testing.Platform does not look at them
                 settings = await OwnRunsettingsAsync(shard.Project, shard.Framework, ct);
+            var here = shard with { Project = At(shard.Project).Project };
+            var planned = run.Plan.Runsettings is { } named ? string.Concat(Enumerable.Repeat("../", At(shard.Project).Dir.Count(c => c == '/') - WorkDir.Count(c => c == '/'))) + named : null;
             (command, files) = app is null
-                ? ShardCommand(shard, job, trx, run.Plan.Runsettings, settings)
-                : TestingPlatform.ShardCommand(app, shard, job, trx, run.Plan.Runsettings, settings);
+                ? ShardCommand(here, job, trx, planned, settings)
+                : TestingPlatform.ShardCommand(app, here, job, trx, planned, settings);
         }
         catch (PlanException ex)
         {
@@ -385,7 +414,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         if (app is { Trx: false }) // its output is read
             environment = new Dictionary<string, string>(environment, StringComparer.Ordinal) { ["DOTNET_CLI_UI_LANGUAGE"] = "en" };
 
-        var result = await remote.RunJobAsync(run.RunId, job, WorkDir, command, files, ct, environment);
+        var result = await remote.RunJobAsync(run.RunId, job, At(shard.Project).Dir, command, files, ct, environment);
         if (result.HostLost)
             throw new HostLostException(result.OutputTail);
 
@@ -414,7 +443,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// </summary>
     private async Task<string?> WhyNoResultsAsync(Shard shard, string job, string localTrx, CancellationToken ct)
     {
-        var script = remote.NewScript().Var("WORKDIR", WorkDir).Var("PROJECT", shard.Project)
+        var script = remote.NewScript().Var("WORKDIR", At(shard.Project).Dir).Var("PROJECT", At(shard.Project).Project)
             .Array("MORE", shard.Framework is null ? [] : [$"-p:TargetFramework={shard.Framework}"]).Line("""
             cd "$FLOCK_HOME/$WORKDIR" || exit 1
             dotnet msbuild "$PROJECT" -nologo -p:Configuration=Release ${MORE[@]+"${MORE[@]}"} -getProperty:IsTestProject -getProperty:IsTestingPlatformApplication \
@@ -439,7 +468,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     }
 
     /// <summary>
-    /// The run settings a project names itself (<c>RunSettingsFilePath</c>, in it or in a Directory.Build.props), or null.
+    /// The run settings a project names itself (<c>RunSettingsFilePath</c>, or what <c>dotnet test -s</c> sets, <c>VSTestSetting</c>, which
+    /// counts first), or null.
     /// <c>dotnet test</c> uses them by itself, but not next to the settings file that carries a shard's filter: that one has to
     /// contain them, or a project would run with them whole and without them once it is split.
     /// </summary>
@@ -447,10 +477,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     {
         var asked = _ownRunsettings.GetOrAdd((project, framework), _ => new(async () =>
         {
-            var script = remote.NewScript().Var("WORKDIR", WorkDir).Var("PROJECT", project)
+            var script = remote.NewScript().Var("WORKDIR", At(project).Dir).Var("PROJECT", At(project).Project)
                 .Array("MORE", framework is null ? [] : [$"-p:TargetFramework={framework}"]).Line("""
                 cd "$FLOCK_HOME/$WORKDIR" || exit 1
-                FILE="$(dotnet msbuild "$PROJECT" -nologo -p:Configuration=Release ${MORE[@]+"${MORE[@]}"} -getProperty:RunSettingsFilePath)" || { echo "$FILE" >&2; exit 1; }
+                for PROPERTY in VSTestSetting RunSettingsFilePath; do
+                  FILE="$(dotnet msbuild "$PROJECT" -nologo -p:Configuration=Release ${MORE[@]+"${MORE[@]}"} "-getProperty:$PROPERTY")" || { echo "$FILE" >&2; exit 1; }
+                  [ -z "$FILE" ] || break
+                done
                 [ -n "$FILE" ] || exit 0
                 case "$FILE" in /*) ;; *) FILE="$(dirname -- "$PROJECT")/$FILE" ;; esac
                 cat -- "$FILE"

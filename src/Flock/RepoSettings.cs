@@ -18,7 +18,8 @@ public sealed record RepoSettings(
     double? ShardSeconds = null,
     IReadOnlyDictionary<string, ProjectSettings>? Projects = null,
     IReadOnlyList<string>? Frameworks = null,
-    bool? Retry = null)
+    bool? Retry = null,
+    double? ShardTimeoutMinutes = null)
 {
     public const string FileName = ".flock.json";
 
@@ -56,6 +57,7 @@ public static class RepoSettingsFile
         public Dictionary<string, RawProject?>? Projects { get; set; }
         public List<string?>? Frameworks { get; set; }
         public bool? Retry { get; set; }
+        public double? ShardTimeoutMinutes { get; set; }
     }
 
     private sealed class RawEnvironment
@@ -124,6 +126,8 @@ public static class RepoSettingsFile
         }
         if (raw.ShardSeconds is { } s && (double.IsNaN(s) || s < 10))
             throw new PlanException($"{f}: shardSeconds must be at least 10");
+        if (raw.ShardTimeoutMinutes is { } m && !(m is >= 1 and <= 1440))
+            throw new PlanException($"{f}: shardTimeoutMinutes must be between 1 and 1440");
 
         var environment = raw.Environment is { } env ? PlanParser.ParseEnvironment(env.AppHost, env.ReadyTimeoutSeconds, $"{f}: environment") : null;
 
@@ -148,6 +152,7 @@ public static class RepoSettingsFile
             raw.ShardSeconds,
             projects,
             raw.Frameworks?.Select(x => PlanParser.ParseFramework(x, $"{f}: frameworks entry")).OfType<string>().ToList(),
-            raw.Retry);
+            raw.Retry,
+            raw.ShardTimeoutMinutes);
     }
 }

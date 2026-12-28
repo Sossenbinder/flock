@@ -76,6 +76,10 @@ public static class Retry
 
         var ran = report.Tests.Select(t => t.FullyQualifiedName).OfType<string>().ToHashSet(StringComparer.Ordinal);
         var missing = tests.Where(t => !ran.Contains(t)).ToList();
+        var skipped = report.Tests.Where(t => t.FullyQualifiedName is not null).GroupBy(t => t.FullyQualifiedName!, StringComparer.Ordinal)
+            .Where(g => g.All(t => t.Outcome != "Passed")).Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+        if (missing.Count == 0 && tests.Where(skipped.Contains).ToList() is { Count: > 0 } unproven)
+            return $"failed, and the retry skipped instead of passing: {string.Join(", ", unproven.Take(5))}{(unproven.Count > 5 ? ", …" : "")}";
         return missing.Count == 0
             ? null
             : $"the partial retry did not run {missing.Count} of the {tests.Count} retried tests: {string.Join(", ", missing.Take(5))}{(missing.Count > 5 ? ", …" : "")}";
@@ -99,7 +103,8 @@ public sealed record ShardResults(IReadOnlyList<MergedTest> Tests)
     public IEnumerable<TestCaseResult> Flaky => Tests.Where(t => t.Flaky).Select(t => t.Final);
 
     /// <summary>
-    /// Merges the TRX reports of one shard's attempts, oldest first. A test counts as passed if any attempt passed it.
+    /// Merges the TRX reports of one shard's attempts, oldest first. A test counts as passed if any attempt passed it; one that
+    /// failed and was then skipped has failed.
     /// Several results of one name in a report (NUnit cases whose arguments print the same) are different tests that cannot be
     /// told apart: they are taken together, from the attempt that ran the most of them with the fewest failures, so none is
     /// lost from the count and a failed one is not mistaken for a retry of its neighbour.
@@ -123,7 +128,12 @@ public sealed record ShardResults(IReadOnlyList<MergedTest> Tests)
         static int Passes(List<TestCaseResult> results) => results.Count(t => t.Outcome == "Passed");
         return new ShardResults(order.SelectMany(k =>
         {
-            var best = attempts[k].AsEnumerable().Reverse().OrderByDescending(a => a.Count).ThenBy(Failures).ThenByDescending(Passes).First();
+            var most = attempts[k].Max(a => a.Count);
+            // Skipped in every attempt is skipped; more than that did not pass where it failed before.
+            int Skips(List<TestCaseResult> a) => a.Count - Failures(a) - Passes(a);
+            var always = attempts[k].Where(a => a.Count == most).Min(Skips);
+            var best = attempts[k].AsEnumerable().Reverse().Where(a => a.Count == most).OrderBy(a => Failures(a) + Skips(a) - always)
+                .ThenByDescending(Failures).First();
             // How many of them failed at first and not in the end: that many are flaky.
             var recovered = attempts[k].Max(Failures) - Failures(best);
             return best.Select(t => new MergedTest(t, t.Outcome == "Passed" && recovered-- > 0));

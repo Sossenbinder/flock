@@ -30,9 +30,36 @@ public sealed class HostExecutorTests : IDisposable
         return await executor.RunShardAsync(shard, 1, Ct);
     }
 
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task With_global_json_and_the_solution_in_a_folder_dotnet_runs_there()
+    {
+        var dotnet = _dir.Combine("dotnet");
+        File.WriteAllText(dotnet, $"#!/bin/sh\n[ \"$1\" = msbuild ] || echo \"${{PWD##*/}} $*\" >> '{_dir.Combine("calls")}'\n");
+        File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Shard[] shards = [new("a", "src/A/A.csproj", null, null), new("b", "src/B/B.csproj", null, null), new("c", "tools/C.csproj", null, null)];
+        var context = new RunContext("run", new TestPlan("repo", "my.runsettings", shards, null), "", "", _dir.Combine("results"), null);
+        await using var executor = new RemoteHostExecutor(new Remote(new HostConfig("local", null, 1, dotnet), _dir.Combine("home")), context, _ => { },
+            prepareWorktree: (wt, _) =>
+            {
+                Directory.CreateDirectory(_dir.Combine("home", "repo", $"wt-{wt}", "src"));
+                File.WriteAllText(_dir.Combine("home", "repo", $"wt-{wt}", "src", "global.json"), "{}");
+                return Task.FromResult(new ScriptResult(0, "", ""));
+            });
+        Assert.True(await executor.PrepareAsync(Ct));
+        await executor.RunShardAsync(shards[0], 1, Ct);
+        await executor.RunShardAsync(shards[2], 1, Ct);
+        var calls = File.ReadAllLines(_dir.Combine("calls")).Where(c => c.Contains(".csproj", StringComparison.Ordinal)).Select(c => string.Join(' ', c.Split(' ').Take(7))).ToList();
+        Assert.Contains("src test A/A.csproj --no-build -c Release -s", calls);
+        Assert.Contains("wt-0 test tools/C.csproj --no-build -c Release -s", calls);
+        Assert.Contains(calls, c => c.StartsWith("src build B/B.csproj ", StringComparison.Ordinal));
+        Assert.Contains("-s ../my.runsettings", File.ReadAllText(_dir.Combine("calls")));
+        Assert.Contains("-s my.runsettings", File.ReadAllText(_dir.Combine("calls")));
+    }
+
     [Theory(Timeout = TestTimeout.Ms)]
     [InlineData("$(MSBuildThisFileDirectory)own.runsettings")]
     [InlineData("../own.runsettings")] // from the project, as VSTest takes it
+    [InlineData("nothing.runsettings</RunSettingsFilePath><VSTestSetting>$(MSBuildThisFileDirectory)own.runsettings</VSTestSetting><RunSettingsFilePath>nothing.runsettings")]
     public async Task A_shard_with_a_filter_keeps_the_run_settings_its_project_names(string path)
     {
         var result = await RunAsync(new Shard("s", "Lib/Lib.csproj", "FullyQualifiedName~A.", null),
