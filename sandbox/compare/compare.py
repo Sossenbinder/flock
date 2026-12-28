@@ -11,7 +11,7 @@ number only, and tests whose outcome changes are listed as flaky. Then flock:
     fleet    the same shards on the fleet
 Exit 0: no difference. 1: differences, listed in the output and in DIR/report.json. 2: could not compare.
 The checkout runs foreign code: use a virtual machine or a container without credentials (README.md here)."""
-import argparse, collections, json, os, re, shutil, subprocess, sys, time
+import argparse, collections, contextlib, json, os, re, shutil, subprocess, sys, time
 import xml.etree.ElementTree as ET
 
 NS = "{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}"
@@ -79,20 +79,29 @@ class Compare:
         target = [self.a.solution] if self.a.solution else []
         if self.mtp:
             return self.baseline_platform(n, d)
-        code = run(["dotnet", "test", *target, "-c", "Release", "--logger", "trx;LogFilePrefix=r", "--results-directory", d, *self.a.dotnet_args.split()],
+        code = run(["dotnet", "test", *target, "-c", "Release", "--logger", "trx;LogFilePrefix=r", "--results-directory", d, *(["-f", self.a.framework] if self.a.framework else [])],
                    self.repo, os.path.join(d, "log.txt"), self.a.timeout)
         results = []
         for base, _, files in os.walk(d):
             for f in files:
                 if f.endswith(".trx"):
                     results += read_trx(os.path.join(base, f), [self.repo])
-        return code, results
+        return self.without_windows(code, results, d), results
+
+    def without_windows(self, code, results, d):
+        """dotnet test ends with 1 on Linux when a project also targets .NET Framework, whatever its tests do. flock leaves such a
+        framework out and says so, so what counts is what the tests did."""
+        log = open(os.path.join(d, "log.txt"), errors="replace").read()
+        if code == 0 or not re.search(r"Could not find 'mono' host|\.NETFramework,Version|\(net4\d+\).*(aborted|failed)", log):
+            return code
+        self.windows = True
+        return int(any(o in FAILURES for _, o in results))
 
     def baseline_platform(self, n, d):
         """Microsoft.Testing.Platform: which option writes a TRX depends on the framework, so the names come from one run per project,
         the exit code and the total from a run of the whole."""
         target = ["--solution", self.a.solution] if self.a.solution else []
-        code = run(["dotnet", "test", *target, "-c", "Release", "--no-progress", "--no-ansi", *self.a.dotnet_args.split()], self.repo, os.path.join(d, "log.txt"), self.a.timeout)
+        code = run(["dotnet", "test", *target, "-c", "Release", "--no-progress", "--no-ansi", *(["-f", self.a.framework] if self.a.framework else [])], self.repo, os.path.join(d, "log.txt"), self.a.timeout)
         results = []
         log = open(os.path.join(d, "log.txt"), errors="replace").read()
         for i, (project, framework) in enumerate(self.projects()):
@@ -110,38 +119,70 @@ class Compare:
         said = re.search(r"^\s*total: (\d+)", log, re.M)
         if said and int(said.group(1)) != len(results):
             print(f"  note: dotnet test says {said.group(1)} tests, one run per project {len(results)}")
-        return code, results
+        return self.without_windows(code, results, d), results
 
     def console(self, path, project, framework):
         stem = os.path.splitext(os.path.basename(project))[0].lower()
         names = re.findall(r"^(passed|failed|skipped) (.+?)(?: \((?:\d+[a-z]+ ?)+\))?$", open(path, errors="replace").read(), re.M)
         return [(Test(stem, framework or "", "", n), {"passed": "Passed", "failed": "Failed"}.get(o, "NotExecuted")) for o, n in names]
 
+    def settings(self):
+        """The checkout's .flock.json, narrowed to what dotnet test runs: flock takes every test project of a repository, also those
+        its solution does not list."""
+        config = os.path.join(self.repo, ".flock.json")
+        settings = json.load(open(config, encoding="utf-8-sig")) if os.path.exists(config) and not hasattr(self, "narrowed") else {}
+        if not hasattr(self, "narrowed"):
+            if self.a.framework:
+                settings["frameworks"] = [self.a.framework]
+            solution = self.a.solution or next((f for f in sorted(os.listdir(self.repo)) if f.endswith((".sln", ".slnx"))), None)
+            if solution and os.path.exists(os.path.join(self.repo, solution)):
+                listed = subprocess.run(["dotnet", "sln", solution, "list"], cwd=self.repo, capture_output=True, text=True).stdout.replace("\\", "/").splitlines()
+                folder = os.path.dirname(solution)
+                listed = {os.path.normpath(os.path.join(folder, l.strip())) for l in listed if l.strip().endswith("proj")}
+                self.extra = sorted({p for p, _ in self.plan() if os.path.normpath(p) not in listed}) if listed else []
+                if self.extra:
+                    settings["exclude"] = [*settings.get("exclude", []), *self.extra]
+                    print(f"  not in {solution}, left out: {', '.join(self.extra)}")
+            self.narrowed = settings
+        return json.loads(json.dumps(self.narrowed))
+
+    def plan(self):
+        r = subprocess.run([self.a.flock, "plan"], cwd=self.repo, capture_output=True, text=True, timeout=600)
+        if r.returncode:
+            sys.exit(f"flock plan: {r.stderr}")
+        return sorted({(s["project"], s.get("framework") or "") for s in json.loads(r.stdout)["shards"]})
+
     def projects(self):
-        plan = json.loads(subprocess.run([self.a.flock, "plan"], cwd=self.repo, capture_output=True, text=True, timeout=600).stdout)
-        return sorted({(s["project"], s.get("framework") or "") for s in plan["shards"]})
+        if not hasattr(self, "planned"):
+            with self.config(self.settings()):
+                self.planned = self.plan()
+        return self.planned
+
+    @contextlib.contextmanager
+    def config(self, settings):
+        path = os.path.join(self.repo, ".flock.json")
+        own = open(path, "rb").read() if os.path.exists(path) else None
+        try:
+            if settings:
+                with open(path, "w") as f:
+                    json.dump(settings, f)
+            yield
+        finally:
+            if own is not None:
+                open(path, "wb").write(own)
+            elif os.path.exists(path):
+                os.remove(path)
 
     # -------------------------------------------------------------- flock
 
     def flock(self, mode):
-        config = os.path.join(self.repo, ".flock.json")
-        own = open(config, "rb").read() if os.path.exists(config) else None
-        try:
-            if mode != "local":
-                settings = json.loads(own) if own else {}
-                store = json.load(open(os.path.join(self.repo, ".flock", "timings.json")))
-                projects = settings.setdefault("projects", {})
-                for p in {p for p, _ in self.projects()}:
-                    projects.setdefault(p, {}).setdefault("shards", self.a.shards)
-                json.dump(settings, open(config, "w"))
-                assert store
+        settings = self.settings()
+        if mode != "local":
+            for p in {p for p, _ in self.projects()}:
+                settings.setdefault("projects", {}).setdefault(p, {}).setdefault("shards", self.a.shards)
+        with self.config(settings):
             before = set(self.runs())
             code = run([self.a.flock, "test", "--fleet" if mode == "fleet" else "--local", "--json"], self.repo, os.path.join(self.out, f"flock-{mode}.txt"), self.a.timeout)
-        finally:
-            if own is not None:
-                open(config, "wb").write(own)
-            elif os.path.exists(config):
-                os.remove(config)
         new = sorted(set(self.runs()) - before)
         if not new or not os.path.exists(os.path.join(new[-1], "summary.json")):
             return code, [], None, ["flock left no summary: " + " | ".join(open(os.path.join(self.out, f"flock-{mode}.txt"), errors="replace").read().strip().split("\n")[-6:])]
@@ -167,7 +208,11 @@ class Compare:
             merged = {}
             for _, path in sorted(files.get(shard["id"], [])):
                 roots = [m.group(0) for m in [re.search(r"/[^\"<>]*?/\.flock/[^/\"]+/wt-\d+", open(path, errors="replace").read())] if m] + [self.repo]
-                for test, counts in tally(read_trx(path, roots)).items():
+                read = read_trx(path, roots)
+                names = {t.name for t, _ in read if not t.assembly}
+                # Without classes, two tests can have one name; flock numbers them then: "adds", "adds #2".
+                read = [(t._replace(name=t.name.rsplit(" #", 1)[0]) if t.name in names and re.search(r" #\d+$", t.name) and t.name.rsplit(" #", 1)[0] in names else t, o) for t, o in read]
+                for test, counts in tally(read).items():
                     if not test.assembly:  # read from console output: no classes, no assembly
                         test = test._replace(assembly=os.path.splitext(os.path.basename(shard["project"]))[0].lower(), framework=shard.get("framework") or "")
                     old = merged.get(test)
@@ -202,7 +247,7 @@ class Compare:
         outcomes = collections.Counter(o for _, o in base[0][1])
         assemblies = {(t.assembly, t.framework) for t in names}
         report.update(dotnet={"exit": [c for c, _ in base], "tests": len(base[0][1]), "outcomes": outcomes, "assemblies": len(assemblies),
-                              "namesThatChange": len(unstable), "flaky": sorted(self.show(t) for t in flaky)})
+                              "projectsNotInTheSolution": getattr(self, "extra", []), "leavesOutWindows": getattr(self, "windows", False), "namesThatChange": len(unstable), "flaky": sorted(self.show(t) for t in flaky)})
         print(f"  dotnet test: exit {report['dotnet']['exit']}, {len(base[0][1])} tests {dict(outcomes)} in {len(assemblies)} assemblies; {len(unstable)} names change from run to run, {len(flaky)} flaky")
         different = False
         for mode in self.a.runs.split(","):
@@ -264,7 +309,7 @@ if __name__ == "__main__":
     p.add_argument("--runs", default="local,split")
     p.add_argument("--baseline", type=int, default=2)
     p.add_argument("--shards", type=int, default=3)
-    p.add_argument("--dotnet-args", default="")
+    p.add_argument("--framework", help="only this target framework")
     p.add_argument("--flock", default=os.path.expanduser("~/.dotnet/tools/flock"))
     p.add_argument("--timeout", type=int, default=2400)
     p.add_argument("--show", type=int, default=20)

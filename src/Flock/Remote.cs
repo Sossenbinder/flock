@@ -106,6 +106,9 @@ public sealed class Remote
     /// <summary>Token in job command arguments that is replaced with the host's absolute FLOCK_HOME (~/.flock).</summary>
     public const string FlockHomeToken = "@FLOCK_HOME@";
 
+    /// <summary>Next to a worktree: a file whose timestamp says when a build or a shard last ended there.</summary>
+    public const string LastJobSuffix = ".last-job";
+
     /// <summary>
     /// Runs <paramref name="command"/> in <c>$FLOCK_HOME/&lt;workDir&gt;</c> as a supervised job: a new session
     /// (<c>setsid</c>) whose leader writes <c>runs/&lt;runId&gt;/&lt;job&gt;.pid</c>. Output goes to
@@ -120,7 +123,7 @@ public sealed class Remote
     {
         var script = NewScript()
             .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir)
-            .Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
+            .Var("LAST_JOB", LastJobSuffix).Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
             .Array("CMD", command);
         foreach (var (name, value) in environment ?? new Dictionary<string, string>())
         {
@@ -162,6 +165,7 @@ public sealed class Remote
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
                 rm -f "$PIDFILE"
+                touch "$FLOCK_HOME/$WORKDIR$LAST_JOB" 2>/dev/null
                 [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG" >&2
                 __flock_exit "$FLOCK_RC"
                 """);
@@ -330,18 +334,52 @@ public sealed class Remote
         return new ScriptResult(r.ExitCode, r.StandardOutput, r.StandardError);
     }
 
-    /// <summary>Checks out <paramref name="sha"/> detached in worktree <c>wt-&lt;index&gt;</c>, creating it on first use.</summary>
+    /// <summary>
+    /// Checks out <paramref name="sha"/> detached in worktree <c>wt-&lt;index&gt;</c>, creating it on first use. Then the
+    /// timestamps, by which MSBuild decides what to build: a changed file must be newer than the last build even when the clock has
+    /// been set back; and MSBuild sees a linked file with the timestamp of the link, so a link must be as new as its file, and
+    /// what lies in a linked directory as new as the link (as <c>Fleet.Worktree</c> does it).
+    /// </summary>
     public async Task<ScriptResult> CheckoutAsync(string repo, int index, string sha, CancellationToken ct)
     {
-        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line("""
+        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Var("LAST_JOB", LastJobSuffix).Line("""
             BASE="$FLOCK_HOME/$REPO"; MIRROR="$BASE/mirror.git"; WT="$BASE/$WT_NAME"
             if [ -e "$WT/.git" ] && git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then
-              git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq
+              touch "$WT.now"
+              if [ "$WT$LAST_JOB" -nt "$WT.now" ]; then
+                # What this checkout changes, also when an earlier one of the same commit was cut short.
+                git -C "$WT" diff --name-only --no-renames --diff-filter=d -z "$SHA" > "$WT.changed" || exit 1
+              else
+                : > "$WT.changed"
+              fi
+              git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
+              if [ -s "$WT.changed" ]; then (cd "$WT" && xargs -0 touch -h -r "$WT$LAST_JOB" -- < "$WT.changed") || exit 1; fi
+              rm -f "$WT.now" "$WT.changed"
             else
               rm -rf -- "$WT"
               git -C "$MIRROR" worktree prune
-              git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA"
+              git -C "$MIRROR" worktree add -q --detach "$WT" "$SHA" || exit 1
             fi
+            git -C "$WT" ls-files -s -z | tr '\0' '\n' | grep '^120000 ' > "$WT.links.new"
+            if [ -s "$WT.links.new" ] || [ -s "$WT.links" ]; then
+              ROOT="$(cd -P "$WT" && pwd)" || exit 1
+              SAME=; cmp -s "$WT.links.new" "$WT.links" && SAME=1
+              STAMP="$WT.links.new"; [ "$WT$LAST_JOB" -nt "$STAMP" ] && STAMP="$WT$LAST_JOB"
+              while IFS="$(printf '\t')" read -r _ LINK; do
+                if [ -d "$WT/$LINK" ]; then
+                  [ -n "$SAME" ] && continue
+                  DIR="$(cd -P "$WT/$LINK" && pwd)" || continue
+                  case "$DIR/" in "$ROOT"/*) (cd "$DIR" && git ls-files -z | xargs -0 touch -c -h -r "$STAMP" --) ;; esac
+                elif [ -f "$WT/$LINK" ]; then
+                  # -newer looks at the link itself.
+                  FILE="$(readlink -f "$WT/$LINK")"
+                  [ -n "$SAME" ] && [ -n "$(find "$WT/$LINK" -prune -newer "$FILE")" ] || touch -h -r "$STAMP" -- "$WT/$LINK"
+                fi
+              done < "$WT.links.new"
+              mv -f "$WT.links.new" "$WT.links"
+            fi
+            rm -f "$WT.links.new"
+            exit 0
             """);
         return await RunScriptAsync(script, ct);
     }

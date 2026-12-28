@@ -142,6 +142,9 @@ public static class Worktree
         var wanted = manifest.Entries.ToDictionary(e => e.Path, StringComparer.Ordinal);
         var (written, kept, deleted) = (0, 0, 0);
         long bytes = 0;
+        // What is new has to be newer than the last build, also when the clock has been set back since.
+        var lastJob = File.GetLastWriteTimeUtc(root + Remote.LastJobSuffix); // 1601 when there was none
+        var stamp = DateTime.UtcNow is var now && now > lastJob ? now : lastJob.AddMilliseconds(1);
 
         // Paths that left the manifest go first, so a file that becomes a directory (or back) has room.
         foreach (var path in old.Keys.Where(p => !wanted.ContainsKey(p)).OrderByDescending(p => p.Length))
@@ -156,6 +159,7 @@ public static class Worktree
         }
 
         var state = new Dictionary<string, Recorded>(StringComparer.Ordinal);
+        var links = new Dictionary<string, string>(StringComparer.Ordinal);
         var checkedDirs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var e in manifest.Entries)
         {
@@ -171,8 +175,10 @@ public static class Worktree
                 {
                     Delete(full, kind);
                     File.CreateSymbolicLink(full, target);
+                    File.SetLastWriteTimeUtc(full, stamp); // the link's own
                     written++;
                 }
+                links[e.Path] = target;
                 state[e.Path] = new Recorded(e.Mode, e.Id, e.Size, 0);
                 continue;
             }
@@ -182,7 +188,7 @@ public static class Worktree
             {
                 SetMode(full, e.Mode);
                 if (was is { MtimeTicks: Doubtful })
-                    File.SetLastWriteTimeUtc(full, DateTime.UtcNow);
+                    File.SetLastWriteTimeUtc(full, stamp);
                 kept++;
             }
             else
@@ -192,18 +198,88 @@ public static class Worktree
                 File.Copy(store.PathOf(e.Id), tmp, overwrite: true);
                 // Copied, too, is when the store got it. A change taken back would be older than the build that had the change,
                 // and MSBuild would keep that build.
-                File.SetLastWriteTimeUtc(tmp, DateTime.UtcNow);
+                File.SetLastWriteTimeUtc(tmp, stamp);
                 SetMode(tmp, e.Mode);
                 File.Move(tmp, full, overwrite: true);
                 written++;
                 bytes += e.Size;
             }
-            var info = new FileInfo(full);
+        }
+        if (links.Count > 0)
+            FreshenLinks(root, manifest, links, stamp);
+        foreach (var e in manifest.Entries.Where(e => !e.IsSymlink))
+        {
+            var info = new FileInfo(Full(root, e.Path));
             state[e.Path] = new Recorded(e.Mode, e.Id, info.Length, info.LastWriteTimeUtc.Ticks);
         }
 
         Save(StatePath(root), state);
         return new MaterializeResult(written, kept, deleted, bytes);
+    }
+
+    /// <summary>
+    /// MSBuild sees a linked file with the timestamp of the link. So a link becomes as new as the file it leads to, and what lies
+    /// in a linked directory as new as the link: otherwise other content behind an old name would not be built.
+    /// It goes by the timestamps alone, so an interrupted run is caught up on by the next.
+    /// </summary>
+    private static void FreshenLinks(string root, Manifest manifest, Dictionary<string, string> links, DateTime stamp)
+    {
+        var files = manifest.Entries.Where(e => !e.IsSymlink).Select(e => e.Path).Order(StringComparer.Ordinal).ToArray();
+        DateTime Time(string path) => File.GetLastWriteTimeUtc(Path.Combine(root, path));
+        var toFiles = new List<(string Link, string Target, List<string> Through)>();
+        foreach (var link in links.Keys)
+        {
+            var through = new List<string>();
+            if (Resolve(link, links, through) is not { } target)
+                continue; // out of the worktree, dangling or a circle
+            if (Array.BinarySearch(files, target, StringComparer.Ordinal) >= 0)
+            {
+                toFiles.Add((link, target, through));
+                continue;
+            }
+            var newest = through.Max(Time);
+            var inside = target.Length == 0 ? "" : target + "/";
+            var from = Array.BinarySearch(files, inside, StringComparer.Ordinal);
+            for (var i = from < 0 ? ~from : from; i < files.Length && files[i].StartsWith(inside, StringComparison.Ordinal); i++)
+                if (Time(files[i]) < newest)
+                    File.SetLastWriteTimeUtc(Path.Combine(root, files[i]), stamp);
+        }
+        foreach (var (link, target, through) in toFiles)
+            if (Time(link) < through.Append(target).Max(Time))
+                File.SetLastWriteTimeUtc(Path.Combine(root, link), stamp);
+    }
+
+    /// <summary>
+    /// Where a path of the snapshot leads, following its symlinks, as a path of the snapshot; null when it leaves it.
+    /// <paramref name="through"/> gets the links on the way.
+    /// </summary>
+    public static string? Resolve(string path, IReadOnlyDictionary<string, string> links, List<string> through)
+    {
+        var at = new List<string>();
+        var rest = new Stack<string>(path.Split('/').Reverse());
+        while (rest.TryPop(out var part))
+        {
+            if (part is "" or ".")
+                continue;
+            if (part == "..")
+            {
+                if (at.Count == 0)
+                    return null;
+                at.RemoveAt(at.Count - 1);
+                continue;
+            }
+            at.Add(part);
+            var here = string.Join('/', at);
+            if (!links.TryGetValue(here, out var target))
+                continue;
+            if (target.StartsWith('/') || through.Count == 40)
+                return null;
+            through.Add(here);
+            at.RemoveAt(at.Count - 1);
+            foreach (var p in target.Split('/').Reverse())
+                rest.Push(p);
+        }
+        return string.Join('/', at);
     }
 
     /// <summary>

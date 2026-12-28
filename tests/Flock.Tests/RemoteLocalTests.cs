@@ -296,6 +296,67 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_checkout_makes_what_changed_newer_than_the_last_build_also_behind_links_and_when_the_clock_was_set_back()
+    {
+        var repo = _home.Combine("src");
+        Directory.CreateDirectory(repo);
+        string In(string path) => _home.Combine("shop", "wt-0", path);
+        DateTime Time(string path) => File.GetLastWriteTimeUtc(In(path)); // of a link: its own, as MSBuild sees it
+        async Task<string> Git(params string[] args) => (await Cli.Wrap("git").WithWorkingDirectory(repo).WithArguments(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", .. args]).ExecuteBufferedAsync(Ct)).StandardOutput.Trim();
+        async Task CheckoutAsync()
+        {
+            await Git("add", "-A");
+            await Git("commit", "-qm", "x", "--allow-empty");
+            var sha = await Git("rev-parse", "HEAD");
+            Assert.True((await _remote.PushAsync(repo, "shop", sha, "r" + sha[..6], Ct)).Ok);
+            var r = await _remote.CheckoutAsync("shop", 0, sha, Ct);
+            Assert.True(r.Ok && r.StdErr == "", r.ErrorText);
+        }
+        // As if a build had just ended there: everything is older than its output.
+        async Task<DateTime> BuiltAsync(double minutesAhead = 0)
+        {
+            foreach (var f in Directory.EnumerateFileSystemEntries(In(""), "*", SearchOption.AllDirectories))
+                File.SetLastWriteTimeUtc(f, new DateTime(2020, 1, 1, 0, 0, new FileInfo(f).LinkTarget is null ? 0 : 1, DateTimeKind.Utc));
+            await Git("-C", In(""), "update-index", "-q", "--refresh"); // or git takes them all for changed
+            var ended = DateTime.UtcNow.AddMinutes(minutesAhead);
+            File.WriteAllText(In("").TrimEnd('/') + Remote.LastJobSuffix, "");
+            File.SetLastWriteTimeUtc(In("").TrimEnd('/') + Remote.LastJobSuffix, ended);
+            return ended.AddMilliseconds(-20);
+        }
+        void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(repo, path))!); File.WriteAllText(Path.Combine(repo, path), text); }
+
+        await Git("init", "-q");
+        Assert.True((await _remote.EnsureMirrorAsync("shop", Ct)).Ok);
+        Write("one/a b.txt", "1"); Write("two/a b.txt", "2"); Write("two/c.txt", "2"); Write("plain.txt", "p"); Write("plain2.txt", "p");
+        File.CreateSymbolicLink(Path.Combine(repo, "to a file"), "one/a b.txt");
+        File.CreateSymbolicLink(Path.Combine(repo, "to-plain"), "plain.txt");
+        Directory.CreateSymbolicLink(Path.Combine(repo, "dir"), "one");
+        await CheckoutAsync();
+
+        var built = await BuiltAsync();
+        Write("one/a b.txt", "1, changed");
+        await CheckoutAsync();
+        Assert.True(Time("one/a b.txt") > built && Time("to a file") > built);
+        Assert.True(Time("to-plain") < built && Time("plain.txt") < built);
+
+        built = await BuiltAsync();
+        await CheckoutAsync(); // nothing new
+        Assert.All(["one/a b.txt", "to a file", "to-plain", "two/c.txt"], f => Assert.True(Time(f) < built, f));
+
+        Directory.Delete(Path.Combine(repo, "dir"));
+        Directory.CreateSymbolicLink(Path.Combine(repo, "dir"), "two");
+        await CheckoutAsync();
+        Assert.Equal("2", File.ReadAllText(In("dir/a b.txt")));
+        Assert.True(Time("two/a b.txt") > built && Time("two/c.txt") > built && Time("plain.txt") < built);
+
+        built = await BuiltAsync(minutesAhead: 7);
+        Write("plain.txt", "changed");
+        await CheckoutAsync();
+        Assert.True(Time("plain.txt") > built && Time("to-plain") > built);
+        Assert.True(Time("plain2.txt") < built);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task Probe_reports_load_and_cpus()
     {
         var load = await _remote.ProbeAsync(Ct);

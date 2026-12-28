@@ -126,6 +126,58 @@ public sealed class WorktreeTests : IDisposable
         Assert.Equal(touched, File.GetLastWriteTimeUtc(InWt("a.cs")));
     }
 
+    private ManifestEntry Link(string path, string target) => Entry(path, target, ManifestEntry.Symlink);
+
+    /// <summary>As if a build had just ended here: everything is older than its output.</summary>
+    private DateTime Built()
+    {
+        foreach (var f in Directory.EnumerateFileSystemEntries(Wt, "*", SearchOption.AllDirectories))
+            File.SetLastWriteTimeUtc(f, Old);
+        return DateTime.UtcNow.AddMilliseconds(-1);
+    }
+
+    private DateTime Time(string path) => File.GetLastWriteTimeUtc(InWt(path)); // of a link: its own, as MSBuild sees it
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_link_is_as_new_as_the_file_it_leads_to()
+    {
+        ManifestEntry[] links = [Link("p/one", "../shared/a.txt"), Link("p/two", "one"), Link("p/three", "../dir/a.txt"), Link("dir", "shared"), Link("p/other", "../shared/b.txt"),
+            Link("out", "/etc/hostname"), Link("up", "../../elsewhere"), Link("dangling", "nothing"), Link("round", "round")];
+        await Apply([Entry("shared/a.txt", "A"), Entry("shared/b.txt", "B"), .. links]);
+        var built = Built();
+        await Apply([Entry("shared/a.txt", "A2"), Entry("shared/b.txt", "B"), .. links]);
+        Assert.All(["shared/a.txt", "p/one", "p/two", "p/three"], f => Assert.True(Time(f) > built, f));
+        Assert.All(["shared/b.txt", "p/other"], f => Assert.True(Time(f) < built, f));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_lies_in_a_linked_directory_is_as_new_as_the_link()
+    {
+        ManifestEntry[] files = [Entry("one/a.txt", "1"), Entry("one/sub/b.txt", "1"), Entry("one-more/a.txt", "1"), Entry("two/a.txt", "2"), Link("file", "dir/a.txt")];
+        await Apply([.. files, Link("dir", "two")]);
+        var built = Built();
+        await Apply([.. files, Link("dir", "one")]);
+        Assert.Equal("1", Read("dir/a.txt"));
+        Assert.All(["one/a.txt", "one/sub/b.txt", "file"], f => Assert.True(Time(f) > built, f));
+        Assert.All(["one-more/a.txt", "two/a.txt"], f => Assert.True(Time(f) < built, f));
+
+        var before = Time("one/a.txt");
+        Assert.Equal(0, (await Apply([.. files, Link("dir", "one")])).Written);
+        Assert.Equal(before, Time("one/a.txt"));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_is_new_is_newer_than_the_last_build_when_the_clock_was_set_back()
+    {
+        await Apply(Entry("a.cs", "A"), Entry("b.cs", "B"));
+        var ended = DateTime.UtcNow.AddMinutes(7);
+        File.WriteAllText(Wt + Remote.LastJobSuffix, "");
+        File.SetLastWriteTimeUtc(Wt + Remote.LastJobSuffix, ended);
+        await Apply(Entry("a.cs", "A2"), Entry("b.cs", "B"));
+        Assert.True(Time("a.cs") > ended);
+        Assert.True(Time("b.cs") < ended);
+    }
+
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task What_tests_left_behind_is_deleted_before_the_next_build_and_build_output_is_not()
     {
