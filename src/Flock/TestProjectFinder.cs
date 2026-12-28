@@ -9,7 +9,7 @@ namespace Flock;
 
 /// <summary>
 /// The repository's test projects: every tracked or new <c>.csproj</c> in the snapshot whose MSBuild evaluation says
-/// <c>IsTestProject</c> (read from the project file when evaluation says nothing, e.g. before a restore). The answer is
+/// <c>IsTestProject</c> or <c>IsTestingPlatformApplication</c> (read from the project file when evaluation says nothing, e.g. before a restore). The answer is
 /// kept in <c>.flock/test-projects.json</c> until a project, props or targets file changes.
 /// </summary>
 public static partial class TestProjectFinder
@@ -52,7 +52,7 @@ public static partial class TestProjectFinder
                                           p[1].EndsWith("global.json", StringComparison.Ordinal) ||
                                           p[1].EndsWith(RuntimeConfigTemplate, StringComparison.Ordinal)))
             .ToList();
-        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward, each framework").Concat(named ?? [])))));
+        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward, each framework, either platform").Concat(named ?? [])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
         Cache? cached = null;
         try
@@ -131,18 +131,23 @@ public static partial class TestProjectFinder
             {
                 frameworks = Frameworks(r.StandardOutput);
                 roll |= Property(r.StandardOutput, "RollForward").Contains("Major", StringComparison.OrdinalIgnoreCase);
-                var answer = Evaluated(r.StandardOutput, testingPlatform);
+                var answer = Evaluated(r.StandardOutput);
                 // With several frameworks, the project as a whole need not know: what Microsoft.NET.Test.Sdk 18 says, say, it
                 // says for each framework only.
                 if (answer == false && Property(r.StandardOutput, "IsTestProject").Length == 0 && Property(r.StandardOutput, "TargetFrameworks").Length > 0)
                     foreach (var framework in frameworks.Where(AutoPlan.RunsHere))
                     {
-                        if (await AskAsync($"-p:TargetFramework={framework}") is not { ExitCode: 0 } one || Evaluated(one.StandardOutput, testingPlatform) != true)
+                        if (await AskAsync($"-p:TargetFramework={framework}") is not { ExitCode: 0 } one || Evaluated(one.StandardOutput) != true)
                             continue;
                         answer = true;
                         roll |= Property(one.StandardOutput, "RollForward").Contains("Major", StringComparison.OrdinalIgnoreCase);
                         break;
                     }
+                // A project that says it is no test project may still be a Microsoft.Testing.Platform application, which dotnet test
+                // then runs; its packages say so, once they are restored.
+                if (testingPlatform && Property(r.StandardOutput, "IsTestProject").Equals("false", StringComparison.OrdinalIgnoreCase)
+                    && (ReferencesTestPackage(r.StandardOutput) || IsTestProjectText(await File.ReadAllTextAsync(full, ct))))
+                    answer = Evaluated((await AskAsync(["-restore", .. frameworks.Where(AutoPlan.RunsHere).Take(frameworks.Count > 1 ? 1 : 0).Select(f => $"-p:TargetFramework={f}")])).StandardOutput) ?? answer;
                 if (answer is { } known)
                     return (known, true, frameworks, roll, null);
                 // Not restored yet: the packages say it, also those a Directory.Build.props adds.
@@ -211,13 +216,11 @@ public static partial class TestProjectFinder
 
     /// <summary>
     /// MSBuild's answer, or null when it cannot be trusted: an empty <c>IsTestProject</c> means "no" only once the project
-    /// is restored (a test SDK referenced through a package sets it only then).
+    /// is restored (a test SDK referenced through a package sets it only then). One that says <c>IsTestingPlatformApplication</c>
+    /// (xUnit v3 without Microsoft.NET.Test.Sdk) counts whatever else it says: on Microsoft.Testing.Platform <c>dotnet test</c> runs
+    /// it, elsewhere it fails for it, and a run that left it out would be green.
     /// </summary>
-    /// <param name="testingPlatform">
-    /// The repository runs its tests on Microsoft.Testing.Platform: <c>dotnet test</c> then also takes a project that only says
-    /// <c>IsTestingPlatformApplication</c> (xUnit v3 without Microsoft.NET.Test.Sdk).
-    /// </param>
-    public static bool? Evaluated(string json, bool testingPlatform = false)
+    public static bool? Evaluated(string json)
     {
         try
         {
@@ -227,10 +230,10 @@ public static partial class TestProjectFinder
             var assets = props.TryGetProperty("ProjectAssetsFile", out var a) ? a.GetString() ?? "" : "";
             if (value.Equals("true", StringComparison.OrdinalIgnoreCase))
                 return true;
+            if (props.TryGetProperty("IsTestingPlatformApplication", out var app) && "true".Equals(app.GetString(), StringComparison.OrdinalIgnoreCase))
+                return true;
             if (value.Equals("false", StringComparison.OrdinalIgnoreCase))
                 return false;
-            if (testingPlatform && props.TryGetProperty("IsTestingPlatformApplication", out var app) && "true".Equals(app.GetString(), StringComparison.OrdinalIgnoreCase))
-                return true;
             return assets.Length > 0 && File.Exists(assets) ? false : null;
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)

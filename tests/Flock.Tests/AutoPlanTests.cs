@@ -163,12 +163,11 @@ public sealed class AutoPlanTests
     }
 
     [Fact]
-    public void A_testing_platform_application_counts_only_where_dotnet_test_runs_the_platform()
+    public void A_testing_platform_application_counts_whatever_else_it_says()
     {
         const string xunitV3 = """{ "Properties": { "IsTestProject": "", "IsTestingPlatformApplication": "true", "ProjectAssetsFile": "/dev/null" } }""";
-        Assert.True(TestProjectFinder.Evaluated(xunitV3, testingPlatform: true));
-        Assert.False(TestProjectFinder.Evaluated(xunitV3));
-        Assert.False(TestProjectFinder.Evaluated("""{ "Properties": { "IsTestProject": "false", "IsTestingPlatformApplication": "true" } }""", testingPlatform: true));
+        Assert.True(TestProjectFinder.Evaluated(xunitV3));
+        Assert.True(TestProjectFinder.Evaluated("""{ "Properties": { "IsTestProject": "false", "IsTestingPlatformApplication": "true" } }"""));
     }
 
     [Theory]
