@@ -344,13 +344,7 @@ public sealed class RemoteLocalTests : IDisposable
         var locked = Path.Combine(wt, "bin", "out put", "deep");
         File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         await CheckoutAsync();
-        if (Directory.Exists(Path.Combine(wt, "bin", "unreadable")))
-        {
-            var shown = new System.Text.StringBuilder();
-            await Cli.Wrap("bash").WithArguments(["-c", "cd \"$0\"; ls -la bin; find . -type d; find ./bin/unreadable -type d ! -perm -700 -exec chmod -v u+rwx {} \\;; ls -ld bin/unreadable; rm -rf -- ./bin/unreadable; ls -ld bin/unreadable; exit 0", wt])
-                .WithStandardErrorPipe(PipeTarget.ToStringBuilder(shown)).WithStandardOutputPipe(PipeTarget.ToStringBuilder(shown)).ExecuteAsync(Ct);
-            Assert.Fail($"the locked folder is still there: {shown}");
-        }
+        Assert.False(Directory.Exists(Path.Combine(wt, "bin", "unreadable")));
         Assert.Equal([".gitignore", "a.txt", "bin/a.dll", "bin/tmp\n../neighbour.txt", "obj/a.cache", "obj/later.cache", "old/b.txt"], Left());
         Assert.Equal(["empty", "tmp\n.."], Directory.EnumerateDirectories(Path.Combine(wt, "bin")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
         Assert.True(File.Exists(_home.Combine("shop", "neighbour.txt")));
