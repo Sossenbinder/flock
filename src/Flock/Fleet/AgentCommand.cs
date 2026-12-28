@@ -122,14 +122,19 @@ public static class AgentCommand
                 try
                 {
                     var membership = host.Services.GetRequiredService<Orleans.Runtime.IClusterMembershipService>();
+                    var worker = host.Services.GetServices<IHostedService>().OfType<AgentWorker>().Single();
+                    var ahead = false;
                     await StoreForgotAsync(async c =>
                     {
+                        if (ahead = worker.Idle && host.Services.GetRequiredService<TimeProvider>() is SteadyTime { TooFarAhead: true })
+                            return true;
                         // First what this silo believes: it learns of a new one from the store.
                         var here = membership.CurrentSnapshot.Members.Values.Where(m => m.Status == Orleans.Runtime.SiloStatus.Active).Select(m => m.SiloAddress.ToParsableString()).ToList();
                         return await FleetDiagnostics.ReadAsync(cfg, tls, c) is { StoreProblem: null } r
                             && ListLost(here, r.Members.Where(m => m.Protocol == FleetProtocol.Version).Select(m => m.Address));
                     }, TimeSpan.FromSeconds(30), either.Token);
-                    logger.LogWarning("agent {Name}: the store has lost the fleet's member list (was its data deleted?)", name);
+                    logger.LogWarning("agent {Name}: {Why}", name, ahead ? "this machine's clock was set back by minutes, and by its old time others could not join"
+                        : "the store has lost the fleet's member list (was its data deleted?)");
                 }
                 catch (OperationCanceledException) { }
             }

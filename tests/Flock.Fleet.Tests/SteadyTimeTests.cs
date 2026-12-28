@@ -26,8 +26,10 @@ public sealed class SteadyTimeTests
         Assert.Equal(start + TimeSpan.FromSeconds(5), time.GetUtcNow());
         Pass(TimeSpan.FromSeconds(60));
         Assert.Equal(start + TimeSpan.FromSeconds(35), time.GetUtcNow());
+        Assert.True(time.TooFarAhead);
         Pass(TimeSpan.FromSeconds(1), set: TimeSpan.FromMinutes(7)); // put right
         Assert.Equal(start + TimeSpan.FromSeconds(71), time.GetUtcNow());
+        Assert.False(time.TooFarAhead);
         Pass(TimeSpan.FromMinutes(1), set: TimeSpan.FromMinutes(-1));
         time.GetUtcNow();
         Pass(TimeSpan.FromMinutes(2)); // the clock has caught up

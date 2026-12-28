@@ -26,6 +26,9 @@ public sealed partial class AgentWorker(
     // Runs this agent left because their coordinator stayed unreachable: it joins them again once they answer.
     private readonly ConcurrentDictionary<string, byte> _orphaned = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _joined = new(StringComparer.Ordinal);
+
+    /// <summary>It takes part in no run.</summary>
+    public bool Idle => _joined.IsEmpty;
     private readonly ToolCheck _tools = new();
     private int _busy;
     private readonly Queue<DateTimeOffset> _ended = new();

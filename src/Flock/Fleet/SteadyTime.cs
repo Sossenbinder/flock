@@ -23,6 +23,12 @@ public sealed class SteadyTime(Func<DateTimeOffset>? clock = null, Func<long>? t
     /// </summary>
     public static DateTimeOffset Passed => Start.Clock + Stopwatch.GetElapsedTime(Start.Timestamp);
 
+    /// <summary>
+    /// So far ahead, a silo takes one that joins for one that has tried in vain for minutes, and marks it as dead. It happens when the
+    /// agent started before the machine's clock was put right, and lasts twice as long as the clock was wrong.
+    /// </summary>
+    public bool TooFarAhead => GetUtcNow() - _clock() > TimeSpan.FromMinutes(3);
+
     public override DateTimeOffset GetUtcNow()
     {
         lock (_gate)
