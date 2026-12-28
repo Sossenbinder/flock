@@ -28,20 +28,20 @@ two machines.
 | --- | --- | --- | --- |
 | Humanizer | 192,597 | xUnit v3, MTP | same |
 | NodaTime | 48,561 | NUnit | same, 10 fail in both |
-| MathNet.Numerics, `-f net8.0` | 22,529 | NUnit | same; when split, `[Explicit]` tests are not listed as skipped |
+| MathNet.Numerics, `-f net8.0` | 22,529 | NUnit | same |
 | Newtonsoft.Json | 7,222 | NUnit | same, 12 fail in both |
 | SharpCompress, `-f net10.0` | 6,023 | xUnit v3, MTP | same |
 | Shouldly | 3,371 | xUnit v3 and TUnit, MTP | same |
 | Spectre.Console | 2,884 | xUnit | same |
-| NSubstitute, `-f net10.0` | 2,700 | NUnit | same; without `-f`, `dotnet test` fails on Linux and flock leaves .NET Framework out |
-| Tomlyn | 2,001 | NUnit, MSTest | same |
+| NSubstitute, `-f net10.0` | 900 | NUnit, MTP | same; without `-f`, `dotnet test` fails on Linux and flock leaves .NET Framework out |
+| Tomlyn | 2,001 | NUnit | same |
 | Scriban | 1,732 | NUnit | same, 1 fails in both |
-| FsUnit (F#) | 946 | NUnit, MSTest, xUnit v3 | same |
+| FsUnit (F#) | 946 | NUnit, MSTest and xUnit v3, MTP | same |
 | SmartEnum | 862 | xUnit | same |
 | Moq | 834 | xUnit | same |
-| SharpZipLib | 428 | NUnit | same; when split, 13 `[Explicit]` tests are not listed as skipped |
-| FsCheck (F#) | 366 | xUnit, NUnit, MSTest | same, red in both |
-| CliWrap | 142 | TUnit | same |
+| SharpZipLib | 428 | NUnit | same |
+| FsCheck (F#) | 366 | xUnit v2 and v3, NUnit, MSTest, MTP | same, red in both |
+| CliWrap | 142 | TUnit, MTP | same |
 | Visual Basic samples of dotnet/samples | 33 | MSTest, NUnit, xUnit | same |
 
 Kiota and Mapperly could not be compared: `dotnet test` itself does not get through them on the machine that was used, and flock's run

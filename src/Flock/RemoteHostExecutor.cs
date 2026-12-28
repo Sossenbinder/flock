@@ -97,8 +97,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 whole = await BuildTestsAsync(ct);
                 // What was built after that looks older than what was built before it, and may have been left out of what uses it.
                 sound = whole && !clock.WentBackUntil(await remote.ClockAsync(ct));
-                if (sound && !incomplete)
-                    sound = (gone = OfThisRun(await remote.NotBuiltAgainAsync(WorkDir, ct))).Count == 0;
+                if (sound && !incomplete && _notBuilt.Count == 0) // else they may be those of a project that does not build
+                    sound = (gone = await remote.NotBuiltAgainAsync(WorkDir, ct)).Count == 0;
             }
             finally
             {
@@ -126,13 +126,6 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             _notBuilt.Clear();
             clock = await WriteWorktreeAsync(anew: true, ct);
         }
-    }
-
-    /// <summary>Without what belongs to projects this run does not build: a run that does will ask again.</summary>
-    private List<string> OfThisRun(IEnumerable<string> files)
-    {
-        var projects = run.Plan.Shards.Select(s => s.Project).Distinct(StringComparer.Ordinal).ToList();
-        return [.. files.Where(f => projects.Any(p => f.StartsWith($"./{Path.GetDirectoryName(p)}/".Replace("//", "/"), StringComparison.Ordinal) || f.Contains($"/{AutoPlan.StemOf(p)}/", StringComparison.Ordinal)))];
     }
 
     /// <summary>Several people may test the same repository at once; who comes third waits for one of the others.</summary>

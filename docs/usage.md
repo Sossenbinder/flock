@@ -77,9 +77,9 @@ because of the test platform:
   note then), one it does not build at all, and dependencies between projects that are not references. Targets that a
   project without tests hooks after `VSTest`, and those in the outer build of a project with several frameworks, do not run.
 - **What an earlier build left** in the output is there in the next one, as in your own folder: a file that a target of the project's
-  own copied stays after its source is deleted, where a fresh clone does not have it. What tests left or changed there is gone
-  before the next build, except in `obj`, `node_modules` and folders with a dot (`.next`), and, with SSH hosts and on this machine, while a
-  [warm environment](warm-env.md) runs there.
+  own copied stays after its source is deleted, where a fresh clone does not have it. Before the next build,
+  what tests left there is deleted and what they changed is put back; not in `obj`, `node_modules` and folders with a dot (`.next`), and
+  on this machine and SSH hosts not while a [warm environment](warm-env.md) runs there.
 - **A results file name of the project's own** (`--report-trx-filename` in `TestingPlatformCommandLineArguments`) makes the run red;
   the message names the option.
 - **git in the checkout**: there is no history to ask. Tests that call `git describe` or look for a directory `.git`, and builds that

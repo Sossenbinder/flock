@@ -131,7 +131,9 @@ fleet, `flock test` uses the quicker one.
 - **Tests run as Release builds**, where `dotnet test` takes Debug unless told otherwise. Code under `#if DEBUG` and
   `Debug.Assert` is not in them.
 - **Tried on**, unchanged and green on one machine that has the .NET SDKs and runtimes each repository asks for: AngleSharp,
-  Castle Core, CsvHelper, FluentValidation, FSharp.Control.TaskSeq, Giraffe, markdig, MediatR and Polly.
+  Castle Core, CsvHelper, FluentValidation, FSharp.Control.TaskSeq, Giraffe, markdig, MediatR and Polly. On 17 more, from Moq to
+  Humanizer with its 192,597 tests, every test has the same outcome as with `dotnet test`:
+  [what was compared](sandbox/compare/README.md#compared-so-far).
 
 ## Documentation
 

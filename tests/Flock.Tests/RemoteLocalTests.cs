@@ -348,6 +348,29 @@ public sealed class RemoteLocalTests : IDisposable
         Write("bin/gone.txt");
         Assert.Empty(await _remote.NotBuiltAgainAsync("shop/wt-0", Ct));
 
+        // From now on there is a copy to put back.
+        File.SetLastWriteTimeUtc(Path.Combine(wt, "bin", "data 1.txt"), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        await _remote.RecordBuiltAsync("shop/wt-0", Ct);
+        await Task.Delay(20, Ct);
+        Write("bin/data 1.txt", "changed again");
+        File.Delete(Path.Combine(wt, "bin", "gone.txt"));
+        File.WriteAllText(Path.Combine(wt, "a.txt"), "changed as well"); // the checkout's business
+        await CheckoutAsync();
+        Assert.Equal("x", File.ReadAllText(Path.Combine(wt, "bin", "data 1.txt")));
+        Assert.Equal(2020, File.GetLastWriteTimeUtc(Path.Combine(wt, "bin", "data 1.txt")).Year);
+        Assert.True(File.Exists(Path.Combine(wt, "bin", "gone.txt")));
+        Assert.Equal("one\n", File.ReadAllText(Path.Combine(wt, "a.txt")));
+        Assert.Empty(await _remote.NotBuiltAgainAsync("shop/wt-0", Ct));
+        // Not through a link that leads elsewhere.
+        await _remote.RecordBuiltAsync("shop/wt-0", Ct);
+        await Task.Delay(20, Ct);
+        Directory.CreateDirectory(_home.Combine("outside"));
+        Directory.Delete(Path.Combine(wt, "bin"), recursive: true);
+        Directory.CreateSymbolicLink(Path.Combine(wt, "bin"), _home.Combine("outside"));
+        await CheckoutAsync();
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_home.Combine("outside")));
+        Assert.Equal("x", File.ReadAllText(Path.Combine(wt, "bin", "data 1.txt")));
+
         // A folder nobody may read, while the list is made.
         Directory.CreateDirectory(Path.Combine(wt, "bin", "unreadable"));
         File.SetUnixFileMode(Path.Combine(wt, "bin", "unreadable"), UnixFileMode.None);

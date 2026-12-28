@@ -215,6 +215,18 @@ public sealed class WorktreeTests : IDisposable
         Assert.Equal(["./src/bin/a.dll", "./src/bin/keep/data.json"], File.ReadLines(Wt + ".changed").Order(StringComparer.Ordinal));
         Write("src/bin/a.dll");
         Write("src/bin/keep/data.json");
+        File.SetLastWriteTimeUtc(Path.Combine(Wt, "src/bin/keep/data.json"), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.Delete(Wt + ".changed");
+        // From now on there is a copy to put back, also where a folder has become a link that leads elsewhere.
+        Worktree.RecordBuilt(Wt);
+        Directory.Delete(Path.Combine(Wt, "src/bin/keep"), recursive: true);
+        Directory.CreateSymbolicLink(Path.Combine(Wt, "src/bin/keep"), _dir.Combine("outside"));
+        File.Delete(Path.Combine(Wt, "src/bin/a.dll"));
+        await Apply(snapshot);
+        Assert.True(Has("src/bin/a.dll") && Has("src/bin/keep/data.json"));
+        Assert.Equal(2020, File.GetLastWriteTimeUtc(Path.Combine(Wt, "src/bin/keep/data.json")).Year);
+        Assert.Equal(["precious"], Directory.EnumerateFileSystemEntries(_dir.Combine("outside")).Select(Path.GetFileName));
+        Assert.Empty(File.ReadAllText(Wt + ".changed"));
         Worktree.RecordBuilt(Wt);
         await Task.Delay(20);
         Write("src/bin/keep/data.json", "changed");
