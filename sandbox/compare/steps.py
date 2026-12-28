@@ -304,7 +304,9 @@ def main():
         if (code == 0) != (got == 0): lines.append(f"exit code: fresh copy {code}, flock {got}")
         if compiles: lines += problems
         note = ""
-        if lines and disturb and a.may_fail and got not in (0, "timeout"):
+        # Two people share a fleet: what was done to it for the other one may end this run too, and then the run says so.
+        others = a.fleet and re.search("flock: .*giving up", open(repo.root + ".flock.txt", errors="replace").read())
+        if lines and (disturb or others) and a.may_fail and got not in (0, "timeout"):
             out = [l for l in open(repo.root + ".flock.txt", errors="replace").read().splitlines() if l.strip()]
             said = [l for l in out if re.search(r"FAILED|flock:|dropped|lost|not here|did not", l)][-4:] or out[-4:]
             lines, failed, note = [], failed + 1, f"; red, exit {got}: " + " | ".join(l.strip()[:220] for l in said)
