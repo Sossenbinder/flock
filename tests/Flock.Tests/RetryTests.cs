@@ -251,6 +251,15 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.Equal(5 + 3 + 1, timings.Projects["Shop"]["Ns.A"]);
     }
 
+    [Fact]
+    public void A_class_in_which_nothing_ran_is_not_remembered_so_no_shard_selects_only_it()
+    {
+        // NUnit runs [Explicit] tests when a filter selects nothing else; dotnet test never runs them.
+        var trx = TrxFile.Write(_dir.Combine("t.trx"), [TrxFile.Pass("Ns.Usual", "One"), new("Ns.Usual", "ByHand", "NotExecuted"), new("Ns.ByHand", "Hours", "NotExecuted"), TrxFile.Fail("Ns.Red", "One")]);
+        var schedule = new ScheduleResult([new ShardAttempt(Shop, "a", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(9), 1, trx, null)], [], [], false);
+        Assert.Equal(["Ns.Red", "Ns.Usual"], Assert.Single(Results.ClassTimingsFrom([Shop], schedule).Projects).Value.Keys);
+    }
+
     [Fact(Timeout = TestTimeout.Ms)]
     public async Task Shard_passes_when_the_partial_retry_passes()
     {

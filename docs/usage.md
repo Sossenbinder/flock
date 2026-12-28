@@ -28,14 +28,32 @@ submodules with their files.
 - **NUnit with many thousands of tests in one project** gains less from splitting: NUnit compares every selected name with
   every test, which can take longer than the tests. So flock remembers how long a project took in one, two or four shards, and
   stays with the quickest.
-- **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
-  own build and CI still say it.
 - **Retries**: a failed shard runs once more, on another machine if there is one, and only its failed tests. A test that
   passes then counts as passed and is listed as flaky.
 
 After 60 s without a line, the terminal says where the run stands ("progress: 3 of 10 shards done, 2 running (Shop.Tests-4 on
 server, …)"). Results are in `.flock/runs/<runId>/` (`<machine>/*.trx`, `plan.json`; `.flock/` ignores itself). A failed run
 prints the command that runs only what failed: `flock test --plan .flock/runs/<runId>/rerun.json`.
+
+## Where the answer can differ from `dotnet test`
+
+flock runs `dotnet test` itself, so a test passes or fails for the same reasons. Its tests of itself compare the two, on public
+repositories and after random changes ([sandbox/compare](../sandbox/compare/README.md)). What remains different, on purpose or
+because of the test platform:
+
+- **Retries**: a test that fails and then passes makes `dotnet test` red and flock green, listed as flaky. `--no-retry` ends that.
+- **Code analyzers do not run** in flock's build, so what only an analyzer reports as an error does not make a run red. Your
+  own build and CI still say it.
+- **Every test project** of the repository runs, also one that the solution leaves out. `exclude` in `.flock.json` leaves it out here too.
+- **Frameworks** that do not run on Linux are left out, and the plan says which; `dotnet test` on Linux fails on them.
+- **`-c Release`**, always.
+- **Ignored files stay behind**: the tests run in a checkout below `~/.flock`, on every machine, also this one. What `.gitignore` names
+  is not there, and the path is another.
+- **Skipped** counts every test the results file lists as not executed. With NUnit those are also inconclusive tests (`Assume`) and
+  `[Explicit]` ones, which `dotnet test` leaves out of its last line. NUnit does not list `[Explicit]` tests at all when there is a
+  filter, so a project that is split shows fewer skipped ones. They run in neither case.
+
+A shard that ended without results, or with results that cannot be read, never counts as passed, whatever its exit code.
 
 ## Settings in the repository
 

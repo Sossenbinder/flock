@@ -283,6 +283,8 @@ public static class Results
     /// Builds class-timings.json in the planner's cache format:
     /// <c>{"version":1,"projects":{"&lt;csproj stem&gt;":{"&lt;FQ class&gt;":seconds}}}</c>, from each shard's
     /// per-test results merged over its attempts (a test a partial retry did not rerun keeps its first duration).
+    /// A class none of whose tests ran is not in it, so no shard ever names it: a filter that selects nothing but NUnit's
+    /// <c>[Explicit]</c> tests runs them, and <c>dotnet test</c> never does. It stays in the shard that takes everything else.
     /// </summary>
     public static ClassTimings ClassTimingsFrom(IReadOnlyList<Shard> plan, ScheduleResult schedule)
     {
@@ -298,7 +300,8 @@ public static class Results
             var stem = final.Shard.ProjectStem;
             if (!projects.TryGetValue(stem, out var classes))
                 projects[stem] = classes = new SortedDictionary<string, double>(StringComparer.Ordinal);
-            foreach (var t in results.Tests.Select(t => t.Final).Where(t => t.ClassName is not null))
+            var ran = results.Tests.Select(t => t.Final).Where(t => t.Outcome == "Passed" || TrxReport.IsFailure(t.Outcome)).Select(t => t.ClassName).ToHashSet(StringComparer.Ordinal);
+            foreach (var t in results.Tests.Select(t => t.Final).Where(t => t.ClassName is not null && ran.Contains(t.ClassName)))
                 classes[t.ClassName!] = classes.GetValueOrDefault(t.ClassName!) + t.Duration.TotalSeconds;
         }
 

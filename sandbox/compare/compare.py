@@ -259,12 +259,14 @@ class Compare:
             found += [f"assembly only in flock: {a} {f}" for a, f in sorted(here - assemblies)]
             both = assemblies & here
             loose = {(t.assembly, t.framework, t.cls, self.method(t)) for t in unstable}
-            again = []
+            again, unlisted = [], []
             for t in sorted((names | set(mine)), key=str):
                 if (t.assembly, t.framework) not in both or (t.assembly, t.framework, t.cls, self.method(t)) in loose:
                     continue
                 theirs = [x.get(t, collections.Counter()) for x in tallies]
-                if mine.get(t, collections.Counter()) not in theirs:
+                if t not in mine and all(set(x) <= {"NotExecuted"} for x in theirs):
+                    unlisted.append(self.show(t))  # NUnit does not mention its [Explicit] tests once there is a filter
+                elif mine.get(t, collections.Counter()) not in theirs:
                     line = f"{self.show(t)}: dotnet test {[dict(x) for x in theirs]}, flock {dict(mine.get(t, {}))}"
                     (again if t in flaky else found).append(line)
             groups = [collections.Counter() for _ in range(len(tallies) + 1)]
@@ -282,8 +284,8 @@ class Compare:
             retried = [f["name"] for f in (summary or {}).get("flakyTests") or []]
             report["runs"][mode] = {"exit": code, "tests": len(results), "outcomes": collections.Counter(o for _, o in results), "shards": shards,
                                     "machines": sorted({s["host"] for s in summary["shards"]}) if summary else [], "passedOnRetry": retried,
-                                    "differences": found, "flakyWithDotnetTest": again}
-            print(f"  flock {mode}: exit {code}, {len(results)} tests {dict(report['runs'][mode]['outcomes'])}, {shards} shards; {len(found)} differences, {len(retried)} passed on retry")
+                                    "differences": found, "skippedByDotnetTestAndNotListed": unlisted, "flakyWithDotnetTest": again}
+            print(f"  flock {mode}: exit {code}, {len(results)} tests {dict(report['runs'][mode]['outcomes'])}, {shards} shards; {len(found)} differences, {f'{len(unlisted)} skipped ones not listed, ' if unlisted else ''}{len(retried)} passed on retry")
             for line in found[:self.a.show]:
                 print("    " + line[:400])
             if len(found) > self.a.show:
