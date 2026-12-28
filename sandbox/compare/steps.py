@@ -305,7 +305,7 @@ def main():
         if compiles: lines += problems
         note = ""
         # Two people share a fleet: what was done to it for the other one may end this run too, and then the run says so.
-        others = a.fleet and re.search("flock: .*giving up", open(repo.root + ".flock.txt", errors="replace").read())
+        others = a.fleet and re.search("flock: .*giving up|results cannot be read", open(repo.root + ".flock.txt", errors="replace").read())
         if lines and (disturb or others) and a.may_fail and got not in (0, "timeout"):
             out = [l for l in open(repo.root + ".flock.txt", errors="replace").read().splitlines() if l.strip()]
             said = [l for l in out if re.search(r"FAILED|flock:|dropped|lost|not here|did not", l)][-4:] or out[-4:]

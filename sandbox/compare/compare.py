@@ -215,7 +215,8 @@ class Compare:
             merged = {}
             for _, path in sorted(files.get(shard["id"], [])):
                 roots = [m.group(0) for m in [re.search(r"/[^\"<>]*?/\.flock/[^/\"]+/wt-\d+", open(path, errors="replace").read())] if m] + [self.repo]
-                read = read_trx(path, roots)
+                try: read = read_trx(path, roots)
+                except ET.ParseError as e: problems.append(f"{os.path.basename(path)} cannot be read: {e}"); continue
                 names = {t.name for t, _ in read if not t.assembly}
                 # Without classes, two tests can have one name; flock numbers them then: "adds", "adds #2".
                 read = [(t._replace(name=t.name.rsplit(" #", 1)[0]) if t.name in names and re.search(r" #\d+$", t.name) and t.name.rsplit(" #", 1)[0] in names else t, o) for t, o in read]

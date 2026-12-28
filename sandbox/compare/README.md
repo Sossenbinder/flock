@@ -44,8 +44,8 @@ two machines.
 | CliWrap | 142 | TUnit, MTP | same |
 | Visual Basic samples of dotnet/samples | 33 | MSTest, NUnit, xUnit | same |
 
-Kiota and Mapperly could not be compared: `dotnet test` itself does not get through them on the machine that was used, and flock's run
-is red as well.
+Mapperly needs more memory than those machines have left: there `dotnet test` loses its test process halfway and is red. Project by
+project it gets through, with the 1,842 tests and outcomes that flock had. Kiota could not be compared: `dotnet test` does not get through its build and its tests there, and flock's run is red as well.
 
 ## `edges.py`: what test frameworks lose
 
