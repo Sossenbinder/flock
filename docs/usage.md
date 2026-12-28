@@ -9,7 +9,7 @@ In a repository, `flock test` makes its own plan. It snapshots the working tree 
 ignored ones not) without touching your index, HEAD or stash. Files in Git LFS go along with their content, and checked-out
 submodules with their files.
 
-- **Test projects**: every `.csproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
+- **Test projects**: every `.csproj`, `.fsproj` and `.vbproj` in the snapshot that MSBuild says is a test project: `IsTestProject`, a reference to
   `Microsoft.NET.Test.Sdk`, or, where `global.json` selects Microsoft.Testing.Platform, a project that builds a test
   application of it. No restore is needed for that. The answer is cached in `.flock/` until a project, props or targets file
   changes.

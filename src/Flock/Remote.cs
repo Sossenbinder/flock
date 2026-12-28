@@ -106,9 +106,6 @@ public sealed class Remote
     /// <summary>Token in job command arguments that is replaced with the host's absolute FLOCK_HOME (~/.flock).</summary>
     public const string FlockHomeToken = "@FLOCK_HOME@";
 
-    /// <summary>Next to a worktree: a file whose timestamp says when a build or a shard last ended there.</summary>
-    public const string LastJobSuffix = ".last-job";
-
     /// <summary>
     /// Runs <paramref name="command"/> in <c>$FLOCK_HOME/&lt;workDir&gt;</c> as a supervised job: a new session
     /// (<c>setsid</c>) whose leader writes <c>runs/&lt;runId&gt;/&lt;job&gt;.pid</c>. Output goes to
@@ -123,7 +120,7 @@ public sealed class Remote
     {
         var script = NewScript()
             .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir)
-            .Var("LAST_JOB", LastJobSuffix).Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
+            .Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
             .Array("CMD", command);
         foreach (var (name, value) in environment ?? new Dictionary<string, string>())
         {
@@ -165,7 +162,6 @@ public sealed class Remote
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
                 rm -f "$PIDFILE"
-                touch "$FLOCK_HOME/$WORKDIR$LAST_JOB" 2>/dev/null
                 [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG" >&2
                 __flock_exit "$FLOCK_RC"
                 """);
@@ -335,26 +331,56 @@ public sealed class Remote
     }
 
     /// <summary>
-    /// Checks out <paramref name="sha"/> detached in worktree <c>wt-&lt;index&gt;</c>, creating it on first use. Then the
-    /// timestamps, by which MSBuild decides what to build: a changed file must be newer than the last build even when the clock has
-    /// been set back; and MSBuild sees a linked file with the timestamp of the link, so a link must be as new as its file, and
-    /// what lies in a linked directory as new as the link (as <c>Fleet.Worktree</c> does it).
+    /// Before the files of a run go into <paramref name="workDir"/>. MSBuild builds what is newer than its output, so output from
+    /// before the clock was set back would pass for newer than any change, in whatever project of the graph: a worktree with a file
+    /// from the future is deleted, and everything is built anew. So it is when <paramref name="anew"/> says so.
+    /// Returns that file (null: none), and the machine's clock to compare with <see cref="ClockAsync"/> after the build.
+    /// </summary>
+    public async Task<(string? FromTheFuture, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct)
+    {
+        var before = await ClockAsync(ct);
+        var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Line("""
+            WT="$FLOCK_HOME/$WORKDIR"
+            [ -d "$WT" ] || exit 0
+            : > "$WT.now" || exit 0
+            FUTURE="$(find "$WT" -name node_modules -prune -o -type f -newer "$WT.now" -print 2>/dev/null | head -n 1)"
+            rm -f "$WT.now"
+            [ -n "$ANEW$FUTURE" ] || exit 0
+            rm -rf -- "$WT" "$WT.state" "$WT.built" "$WT.links"
+            printf '%s' "${FUTURE#"$WT/"}"
+            """), ct);
+        return (r.StdOut.Length > 0 ? r.StdOut : null, before);
+    }
+
+    /// <param name="Offset">The machine's clock minus the time since it started, in seconds: constant unless somebody sets the clock.</param>
+    /// <param name="SetBack">On this machine: how often its clock was set back since flock started, also when it was corrected at once.</param>
+    public sealed record ClockReading(double? Offset, long SetBack)
+    {
+        public bool WentBackUntil(ClockReading later) => later.SetBack > SetBack || later.Offset < Offset - 0.5;
+    }
+
+    public async Task<ClockReading> ClockAsync(CancellationToken ct)
+    {
+        if (Host.IsLocal)
+            return new ClockReading(null, ClockWatch.SetBack);
+        var r = await RunScriptAsync(NewScript().Line("""
+            read -r UP _ < /proc/uptime && echo "$(date +%s.%N) $UP"
+            """), ct);
+        return new ClockReading(r.StdOut.Trim().Split(' ') is [var now, var up]
+            && double.TryParse(now, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.TryParse(up, System.Globalization.CultureInfo.InvariantCulture, out var u) ? n - u : null, 0);
+    }
+
+    /// <summary>
+    /// Checks out <paramref name="sha"/> detached in worktree <c>wt-&lt;index&gt;</c>, creating it on first use. MSBuild sees a
+    /// linked file with the timestamp of the link, so a link is then made as new as its file, and what lies in a linked directory
+    /// as new as the link (as <c>Fleet.Worktree</c> does it).
     /// </summary>
     public async Task<ScriptResult> CheckoutAsync(string repo, int index, string sha, CancellationToken ct)
     {
-        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Var("LAST_JOB", LastJobSuffix).Line("""
+        var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line("""
             BASE="$FLOCK_HOME/$REPO"; MIRROR="$BASE/mirror.git"; WT="$BASE/$WT_NAME"
             if [ -e "$WT/.git" ] && git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then
-              touch "$WT.now"
-              if [ "$WT$LAST_JOB" -nt "$WT.now" ]; then
-                # What this checkout changes, also when an earlier one of the same commit was cut short.
-                git -C "$WT" diff --name-only --no-renames --diff-filter=d -z "$SHA" > "$WT.changed" || exit 1
-              else
-                : > "$WT.changed"
-              fi
               git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
-              if [ -s "$WT.changed" ]; then (cd "$WT" && xargs -0 touch -h -r "$WT$LAST_JOB" -- < "$WT.changed") || exit 1; fi
-              rm -f "$WT.now" "$WT.changed"
             else
               rm -rf -- "$WT"
               git -C "$MIRROR" worktree prune
@@ -364,7 +390,7 @@ public sealed class Remote
             if [ -s "$WT.links.new" ] || [ -s "$WT.links" ]; then
               ROOT="$(cd -P "$WT" && pwd)" || exit 1
               SAME=; cmp -s "$WT.links.new" "$WT.links" && SAME=1
-              STAMP="$WT.links.new"; [ "$WT$LAST_JOB" -nt "$STAMP" ] && STAMP="$WT$LAST_JOB"
+              STAMP="$WT.links.new"
               while IFS="$(printf '\t')" read -r _ LINK; do
                 if [ -d "$WT/$LINK" ]; then
                   [ -n "$SAME" ] && continue

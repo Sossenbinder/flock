@@ -296,7 +296,7 @@ public sealed class RemoteLocalTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
-    public async Task A_checkout_makes_what_changed_newer_than_the_last_build_also_behind_links_and_when_the_clock_was_set_back()
+    public async Task A_checkout_makes_what_changed_newer_than_the_last_build_also_behind_links()
     {
         var repo = _home.Combine("src");
         Directory.CreateDirectory(repo);
@@ -313,14 +313,12 @@ public sealed class RemoteLocalTests : IDisposable
             Assert.True(r.Ok && r.StdErr == "", r.ErrorText);
         }
         // As if a build had just ended there: everything is older than its output.
-        async Task<DateTime> BuiltAsync(double minutesAhead = 0)
+        async Task<DateTime> BuiltAsync()
         {
             foreach (var f in Directory.EnumerateFileSystemEntries(In(""), "*", SearchOption.AllDirectories))
                 File.SetLastWriteTimeUtc(f, new DateTime(2020, 1, 1, 0, 0, new FileInfo(f).LinkTarget is null ? 0 : 1, DateTimeKind.Utc));
             await Git("-C", In(""), "update-index", "-q", "--refresh"); // or git takes them all for changed
-            var ended = DateTime.UtcNow.AddMinutes(minutesAhead);
-            File.WriteAllText(In("").TrimEnd('/') + Remote.LastJobSuffix, "");
-            File.SetLastWriteTimeUtc(In("").TrimEnd('/') + Remote.LastJobSuffix, ended);
+            var ended = DateTime.UtcNow;
             return ended.AddMilliseconds(-20);
         }
         void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(repo, path))!); File.WriteAllText(Path.Combine(repo, path), text); }
@@ -348,12 +346,47 @@ public sealed class RemoteLocalTests : IDisposable
         await CheckoutAsync();
         Assert.Equal("2", File.ReadAllText(In("dir/a b.txt")));
         Assert.True(Time("two/a b.txt") > built && Time("two/c.txt") > built && Time("plain.txt") < built);
+    }
 
-        built = await BuiltAsync(minutesAhead: 7);
-        Write("plain.txt", "changed");
-        await CheckoutAsync();
-        Assert.True(Time("plain.txt") > built && Time("to-plain") > built);
-        Assert.True(Time("plain2.txt") < built);
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_worktree_with_a_file_from_the_future_goes_as_a_whole()
+    {
+        var wt = _home.Combine("shop", "wt-0");
+        void Files()
+        {
+            foreach (var f in new[] { "a.cs", "obj/T0.dll", "obj/Lib.dll", "node_modules/x/index.js" })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(wt, f))!);
+                File.WriteAllText(Path.Combine(wt, f), "");
+            }
+            foreach (var suffix in new[] { ".state", ".built", ".links", ".lock" })
+                File.WriteAllText(wt + suffix, "");
+        }
+        Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture); // the first run
+        Files();
+        File.SetLastWriteTimeUtc(Path.Combine(wt, "node_modules/x/index.js"), DateTime.UtcNow.AddDays(1)); // a package's own time
+        Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture);
+        Assert.True(File.Exists(Path.Combine(wt, "obj/T0.dll")) && File.Exists(wt + ".state"));
+
+        // Built while the clock was seven minutes ahead: Lib.dll, built again now, would look older than T0.dll.
+        File.SetLastWriteTimeUtc(Path.Combine(wt, "obj/T0.dll"), DateTime.UtcNow.AddMinutes(7));
+        Assert.Equal("obj/T0.dll", (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture);
+        Assert.Equal([wt + ".lock"], Directory.GetFileSystemEntries(_home.Combine("shop")));
+
+        Files();
+        await _remote.StartWorktreeAsync("shop/wt-0", anew: true, Ct);
+        Assert.False(Directory.Exists(wt));
+    }
+
+    [Fact]
+    public void A_clock_that_was_set_back_shows_in_two_readings()
+    {
+        static bool Back(Remote.ClockReading a, Remote.ClockReading b) => a.WentBackUntil(b);
+        Assert.False(Back(new(1000, 0), new(1000.1, 0)));
+        Assert.False(Back(new(1000, 0), new(1420, 0))); // ahead: the next run finds files from the future
+        Assert.False(Back(new(null, 3), new(null, 3)));
+        Assert.True(Back(new(1000, 0), new(580, 0)));
+        Assert.True(Back(new(null, 3), new(null, 4))); // set back and right again
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

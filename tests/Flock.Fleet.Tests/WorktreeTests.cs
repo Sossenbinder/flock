@@ -167,18 +167,6 @@ public sealed class WorktreeTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
-    public async Task What_is_new_is_newer_than_the_last_build_when_the_clock_was_set_back()
-    {
-        await Apply(Entry("a.cs", "A"), Entry("b.cs", "B"));
-        var ended = DateTime.UtcNow.AddMinutes(7);
-        File.WriteAllText(Wt + Remote.LastJobSuffix, "");
-        File.SetLastWriteTimeUtc(Wt + Remote.LastJobSuffix, ended);
-        await Apply(Entry("a.cs", "A2"), Entry("b.cs", "B"));
-        Assert.True(Time("a.cs") > ended);
-        Assert.True(Time("b.cs") < ended);
-    }
-
-    [Fact(Timeout = TestTimeout.Ms)]
     public async Task What_tests_left_behind_is_deleted_before_the_next_build_and_build_output_is_not()
     {
         ManifestEntry[] snapshot = [Entry("src/a.cs", "A")];

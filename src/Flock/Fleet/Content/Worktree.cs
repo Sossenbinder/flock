@@ -142,9 +142,7 @@ public static class Worktree
         var wanted = manifest.Entries.ToDictionary(e => e.Path, StringComparer.Ordinal);
         var (written, kept, deleted) = (0, 0, 0);
         long bytes = 0;
-        // What is new has to be newer than the last build, also when the clock has been set back since.
-        var lastJob = File.GetLastWriteTimeUtc(root + Remote.LastJobSuffix); // 1601 when there was none
-        var stamp = DateTime.UtcNow is var now && now > lastJob ? now : lastJob.AddMilliseconds(1);
+        var stamp = DateTime.UtcNow; // later than any build here: Remote.StartWorktreeAsync saw to it
 
         // Paths that left the manifest go first, so a file that becomes a directory (or back) has room.
         foreach (var path in old.Keys.Where(p => !wanted.ContainsKey(p)).OrderByDescending(p => p.Length))

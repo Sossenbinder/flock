@@ -63,23 +63,14 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             throw new InvalidOperationException($"no free worktree (all {WorktreePoolSize} locked by other runs)");
         log($"[{Name}] runs in its checkout wt-{_lease.Index}");
 
-        if (prepareWorktree is not null)
-        {
-            var prepared = await prepareWorktree(_lease.Index, ct);
-            if (!prepared.Ok)
-                throw new InvalidOperationException($"code transfer failed: {prepared.ErrorText}");
-        }
-        else
+        if (prepareWorktree is null)
         {
             _refPushed = true; // set first: a push that dies halfway may still have created the ref
             var push = await remote.PushAsync(run.RepoRoot, Repo, run.Commit, run.RunId, ct);
             if (!push.Ok)
                 throw new InvalidOperationException($"git push failed: {push.ErrorText}");
-
-            var checkout = await remote.CheckoutAsync(Repo, _lease.Index, run.Commit, ct);
-            if (!checkout.Ok)
-                throw new InvalidOperationException($"checkout failed: {checkout.ErrorText}");
         }
+        var clock = await WriteWorktreeAsync(anew: false, ct);
 
         // The warm environment comes up alongside the test build (docs/warm-env.md).
         using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -87,6 +78,16 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         try
         {
             await BuildTestsAsync(ct);
+            // What was built after that looks older than what was built before it, and may have been left out of what uses it.
+            for (var again = 1; clock.WentBackUntil(await remote.ClockAsync(ct)); again++)
+            {
+                if (again > 3)
+                    throw new InvalidOperationException("this machine's clock is set back again and again while it builds, so nobody knows what is in the build");
+                log($"[{Name}] this machine's clock was set back while it built: building everything again");
+                _notBuilt.Clear();
+                clock = await WriteWorktreeAsync(anew: true, ct);
+                await BuildTestsAsync(ct);
+            }
         }
         catch
         {
@@ -96,6 +97,16 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         }
         _envVariables = await envTask;
         return true;
+    }
+
+    /// <summary>The run's files into the worktree. Returns the machine's clock from before.</summary>
+    private async Task<Remote.ClockReading> WriteWorktreeAsync(bool anew, CancellationToken ct)
+    {
+        var (future, clock) = await remote.StartWorktreeAsync(WorkDir, anew, ct);
+        if (future is not null && !anew)
+            log($"[{Name}] {future} is from the future: this machine's clock was set back since the last run, so everything is built again");
+        var written = prepareWorktree is not null ? await prepareWorktree(_lease!.Index, ct) : await remote.CheckoutAsync(Repo, _lease!.Index, run.Commit, ct);
+        return written.Ok ? clock : throw new InvalidOperationException($"{(prepareWorktree is not null ? "code transfer" : "checkout")} failed: {written.ErrorText}");
     }
 
     /// <summary>
