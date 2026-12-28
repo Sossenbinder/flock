@@ -305,7 +305,8 @@ def main():
         if compiles: lines += problems
         note = ""
         if lines and disturb and a.may_fail and got not in (0, "timeout"):
-            said = [l for l in open(repo.root + ".flock.txt", errors="replace").read().splitlines() if re.search(r"FAILED|flock:|dropped|lost|not here|did not", l)][-4:]
+            out = [l for l in open(repo.root + ".flock.txt", errors="replace").read().splitlines() if l.strip()]
+            said = [l for l in out if re.search(r"FAILED|flock:|dropped|lost|not here|did not", l)][-4:] or out[-4:]
             lines, failed, note = [], failed + 1, f"; red, exit {got}: " + " | ".join(l.strip()[:220] for l in said)
         tests += len(results); broken += not compiles; in_a_row = 0 if compiles else in_a_row + 1
         print(f"step {n} ({time.time() - started:.0f} s): {'; '.join(what)}{disturb}: {len(results)} tests{'' if code == 0 else ', red' if compiles else ', does not compile'}{note}{'' if not lines else ' DIFFERENT'}", flush=True)

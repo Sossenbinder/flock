@@ -70,6 +70,7 @@ public sealed class RetryFilterTests
         await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], TestContext.Current.CancellationToken);
         Directory.CreateDirectory(Path.GetDirectoryName(repo.Combine(file))!);
         await File.WriteAllTextAsync(repo.Combine(file), text, TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(repo.Combine(".gitattributes"), "*.json -diff\n*.xml binary\n", TestContext.Current.CancellationToken);
         Assert.Equal(stops, await Retry.StopsEarlyAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, TestContext.Current.CancellationToken)).Commit, TestContext.Current.CancellationToken));
     }
 

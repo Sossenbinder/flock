@@ -42,6 +42,13 @@ public static class Git
     }
 
     /// <summary>
+    /// Pathspecs for a search with <c>-a</c> through everything: without it git leaves out what the repository's attributes call binary, a
+    /// settings file marked <c>-diff</c> too. These are left out because they only cost time.
+    /// </summary>
+    public static readonly IReadOnlyList<string> NotMedia = [.. "7z avi bak bin bmp bz2 dat db dll dylib eot exe gif gz ico jar jpeg jpg mdf mov mp3 mp4 nupkg ogg onnx otf parquet pdb pdf png psd rar so snupkg sqlite tar tgz tif tiff ttf wav webm webp woff woff2 xls xlsx xz zip"
+        .Split(' ').Select(e => $":(top,exclude,icase)*.{e}")];
+
+    /// <summary>
     /// What <c>git grep -E</c> prints, whatever the user's configuration would add to it (line numbers, colours). Nothing found is
     /// nothing printed.
     /// </summary>
@@ -393,10 +400,12 @@ public static partial class Snapshot
         {
             // Whatever goes through a folder of that name, from where the file lies; what a property says is taken for either.
             var folder = System.Text.RegularExpressions.Regex.Replace(path.Split('/')[^1], @"[][\\.^$*+?(){}|]", @"\$0");
-            var found = await Git.GrepAsync(repoRoot, ["--cached", "-I", "-o", "-z", "[^\"'<>;]*[\"'<>;/\\]" + folder + @"[/\\]", "--", "*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.props", "*.targets"], ct, env);
+            var found = await Git.GrepAsync(repoRoot, ["--cached", "-a", "-o", "-z", "[^\"'`<>;]*[]\"'`<>;,|=)[:space:]/\\]" + folder + @"[/\\]|Combine\(.*[""'`]" + folder + "[\"'`]", "--", "*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.props", "*.targets"], ct, env);
             return found.Split('\n').Select(l => l.Split('\0', 2)).Where(l => l.Length == 2).Any(l =>
             {
-                var named = l[1][(l[1].LastIndexOfAny(['"', '\'', '<', '>', ';']) + 1)..].Replace('\\', '/').Trim().TrimEnd('/');
+                if (l[1].StartsWith("Combine(", StringComparison.Ordinal))
+                    return true;
+                var named = l[1][(l[1].LastIndexOfAny(['"', '\'', '`', '<', '>', ';', ',', '|', '=']) + 1)..].Replace('\\', '/').Trim().TrimEnd('/');
                 if (named.LastIndexOf(')') is var property and >= 0)
                     named = named[(property + 1)..].TrimStart('/');
                 return Path.GetFullPath(Path.Combine("/", Path.GetDirectoryName(l[0])!, named) + "/").StartsWith($"/{path}/", StringComparison.Ordinal)

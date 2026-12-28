@@ -54,7 +54,8 @@ public static partial class TestProjectFinder
                                           p[1].EndsWith("nuget.config", StringComparison.OrdinalIgnoreCase) || IsSolution(p[1]) ||
                                           p[1].EndsWith(RuntimeConfigTemplate, StringComparison.Ordinal)))
             .ToList();
-        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append("frameworks, roll forward, each framework, either platform, Release, restored, solution").Concat(named ?? [])))));
+        // Another build of flock may answer differently.
+        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', relevant.Select(p => p[0] + p[1]).Append(typeof(TestProjectFinder).Module.ModuleVersionId.ToString()).Concat(named ?? [])))));
         var cacheFile = Path.Combine(flockDir, "test-projects.json");
         Cache? cached = null;
         try
@@ -118,7 +119,9 @@ public static partial class TestProjectFinder
             await AskAsync(all.Where(p => !before[p].Known || Written(byPackages[p].Assets) != before[p].Written).ToList());
             // One that MSBuild or NuGet cannot make sense of at all keeps the others from being restored: find it.
             List<string> Left() => [.. byPackages.Where(p => !p.Value.Known && !Failed(p.Value.Assets)).Select(p => p.Key).Order(StringComparer.Ordinal)];
-            if (!done && all.Count > 1 && Left() is { Count: > 0 } left)
+            if (done is null)
+                log("`dotnet restore` did not come to an end within 5 minutes (does a package source not answer?); going on without it");
+            if (done is false && all.Count > 1 && Left() is { Count: > 0 } left)
             {
                 await RestoreHalvesAsync(left);
                 await AskAsync(left);
@@ -127,7 +130,7 @@ public static partial class TestProjectFinder
             async Task RestoreHalvesAsync(List<string> some)
             {
                 foreach (var half in some.Count == 1 ? [some] : some.Chunk((some.Count + 1) / 2).Select(h => h.ToList()))
-                    if (!await RestoreAsync(repoRoot, half, ct) && half.Count > 1)
+                    if (await RestoreAsync(repoRoot, half, ct) is false && half.Count > 1)
                         await RestoreHalvesAsync(half);
             }
             broken = byPackages.Where(p => !p.Value.Known).Select(p => p.Key).Order(StringComparer.Ordinal).ToList();
@@ -188,7 +191,7 @@ public static partial class TestProjectFinder
     /// </summary>
     private static async Task<HashSet<string>> ImportableAsync(string repoRoot, string commit, CancellationToken ct)
     {
-        var found = await Git.GrepAsync(repoRoot, ["-l", "-z", "-I", "-i", "<Project([[:space:]>]|$)", commit, "--", ":(top)", ":(top,exclude)*.cs", ":(top,exclude)*.fs", ":(top,exclude)*.vb", ":(top,exclude)*.md"], ct);
+        var found = await Git.GrepAsync(repoRoot, ["-l", "-z", "-a", "-i", "<Project([[:space:]>]|$)", commit, "--", ":(top)", ":(top,exclude)*.cs", ":(top,exclude)*.fs", ":(top,exclude)*.vb", ":(top,exclude)*.md", .. Git.NotMedia], ct);
         return found.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(f => f[(f.IndexOf(':') + 1)..]).ToHashSet(StringComparer.Ordinal);
     }
 
@@ -213,25 +216,33 @@ public static partial class TestProjectFinder
         {
             var text = await Git.RunAsync(repoRoot, ["cat-file", "blob", $"{commit}:{solution}"], ct);
             var folder = Path.Combine("/", Path.GetDirectoryName(solution)!);
-            foreach (System.Text.RegularExpressions.Match m in ProjectPath().Matches(text))
-            {
-                var path = solution.EndsWith("x", StringComparison.OrdinalIgnoreCase) ? System.Net.WebUtility.HtmlDecode(m.Groups[2].Value) : m.Groups[2].Value;
+            foreach (var path in ProjectsIn(text, solution.EndsWith("x", StringComparison.OrdinalIgnoreCase)))
                 projects.Add(Path.GetRelativePath("/", Path.GetFullPath(Path.Combine(folder, path.Replace('\\', '/')))));
-            }
         }
         var there = files.ToHashSet(OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         return new(solutions[0], projects, solutions.Count == 1 ? [.. projects.Where(p => !there.Contains(p)).Order(StringComparer.Ordinal)] : []);
     }
 
-    [GeneratedRegex("""(["'])((?:(?!\1)[^\r\n])+\.(?:cs|fs|vb)proj)\1""", RegexOptions.IgnoreCase)]
-    private static partial Regex ProjectPath();
+    /// <summary>The C#, F# and Visual Basic projects a solution lists, as it writes them.</summary>
+    public static IEnumerable<string> ProjectsIn(string solution, bool xml)
+    {
+        try
+        {
+            return (xml ? System.Xml.Linq.XDocument.Parse(solution.TrimStart('\uFEFF')).Descendants().Where(e => e.Name.LocalName == "Project").Select(e => (string?)e.Attribute("Path") ?? "")
+                : ProjectLine().Matches(solution).Select(m => m.Groups[1].Value)).Where(IsProjectFile).ToList();
+        }
+        catch (System.Xml.XmlException) { return []; } // `dotnet` will say so
+    }
+
+    [GeneratedRegex(@"^[ \t]*Project\([^)\r\n]*\)[ \t]*=[ \t]*""[^""\r\n]*""[ \t]*,[ \t]*""([^""\r\n]+)""", RegexOptions.Multiline)]
+    private static partial Regex ProjectLine();
 
     /// <summary>Whether a restore wrote down that it failed.</summary>
     private static bool Failed(string? assets) =>
         assets is not null && File.Exists(assets) && File.ReadAllText(assets).Contains("\"level\": \"Error\"", StringComparison.Ordinal);
 
-    /// <summary>Restores what it can of them, all at once, as the SDK restores a solution. Which ones it could, their next evaluation tells.</summary>
-    private static async Task<bool> RestoreAsync(string repoRoot, IReadOnlyList<string> projects, CancellationToken ct)
+    /// <summary>Restores what it can of them, all at once, as the SDK restores a solution. Which ones it could, their next evaluation tells. Null: it took too long.</summary>
+    private static async Task<bool?> RestoreAsync(string repoRoot, IReadOnlyList<string> projects, CancellationToken ct)
     {
         // Nobody else writes there, and MSBuild takes no Directory.Build.rsp from above it: the temp folder may be everybody's.
         var folder = Directory.CreateTempSubdirectory("flock-restore-").FullName;
@@ -247,7 +258,8 @@ public static partial class TestProjectFinder
                 .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(timeout.Token);
             return r.ExitCode == 0;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { return false; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return false; }
         finally { Directory.Delete(folder, recursive: true); }
     }
 

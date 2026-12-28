@@ -108,7 +108,7 @@ public sealed class AutoPlanTests
         Assert.Contains("N.Plain", await DoubtfulAsync(("a.cs", "[TestFixture(Explicit = true)] public class Plain { }")));
         await DoubtfulAsync(("a.cs", "public class Plain { }"), ("own.cs", "class DangerAttribute : ExplicitAttribute { }"));
         Assert.Contains("N.F", await DoubtfulAsync(("f.cs", "[Danger] class F { }")));
-        await DoubtfulAsync(("own.cs", "class Manual : ExplicitAttribute { }"), ("derived.cs", "class SlowAttribute : Manual { }"), ("f.cs", "class F { }"));
+        await DoubtfulAsync(("own.cs", "class Manual\t:\tExplicitAttribute\r\n{\r\n}\r\n"), ("derived.cs", "class SlowAttribute : Manual { }"), ("f.cs", "class F { }"));
         Assert.Contains("N.F", await DoubtfulAsync(("f.cs", "[Slow] class F { }")));
         File.Delete(repo.Combine("derived.cs"));
         File.Delete(repo.Combine("own.cs"));
@@ -116,6 +116,22 @@ public sealed class AutoPlanTests
         Assert.Equal(["N.Child(1,\"a.b\")", "N.Gone", "N.Slow", "N.Slow+Inner`1"], await DoubtfulAsync(("b.cs", "[Test, Explicit]\nclass Slow\n{ class Inner<T> { } }"),
             ("c c.cs", "sealed class Child : Slow { }"), ("d.fs", "type F() =\n  member _.X = 1")));
         Assert.Equal(6, (await DoubtfulAsync(("e.cs", "[assembly: Explicit(\"all\")]"))).Length);
+    }
+
+    [Fact]
+    public void A_solution_lists_projects_and_no_comments_or_folders()
+    {
+        Assert.Equal(["a/A.csproj", "R&D/B.fsproj"], TestProjectFinder.ProjectsIn("""
+            \uFEFF<Solution>
+              <!-- <Project Path="Old/Old.csproj" /> -->
+              <Folder Name="/a/"><Project Path="a/A.csproj"><BuildDependency Project="Gone.csproj" /></Project></Folder>
+              <Project Path="R&amp;D/B.fsproj" /><Project Path="web/web.esproj" />
+            </Solution>
+            """.Replace("\\uFEFF", "\uFEFF"), xml: true));
+        Assert.Equal([@"a\A.csproj", @"b b\B.vbproj"], TestProjectFinder.ProjectsIn(
+            "Microsoft Visual Studio Solution File\r\n# Project(\"{1}\") = \"Old\", \"Old.csproj\", \"{2}\"\r\nProject(\"{1}\") = \"A\", \"a\\A.csproj\", \"{3}\"\r\n\tEndProject\r\n" +
+            "\tProject(\"{1}\")=\"B\",\"b b\\B.vbproj\", \"{4}\"\r\nProject(\"{5}\") = \"docs\", \"docs\", \"{6}\"\r\n", xml: false));
+        Assert.Empty(TestProjectFinder.ProjectsIn("<Solution>", xml: true));
     }
 
     [Fact]

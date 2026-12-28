@@ -15,8 +15,8 @@ public static class Retry
     {
         // In whatever file: a wrong guess costs a longer retry, no more.
         string[] sources = ["cs", "fs", "vb", "md", "yml", "yaml", "js", "ts", "sh", "ps1"];
-        return (await Git.GrepAsync(repoRoot, ["-l", "-I", "-i", "stop-?on-?(fail|error)\"?[[:space:]]*[:=>]?[[:space:]]*\"?(true|on|1|[$])|--?fail-fast|--?maximum-failed-tests", commit, "--",
-            ":(top)", .. sources.Select(s => $":(top,exclude,icase)*.{s}")], ct)).Length > 0;
+        return (await Git.GrepAsync(repoRoot, ["-l", "-a", "-i", "stop-?on-?(fail|error)\"?[[:space:]]*[:=>]?[[:space:]]*\"?(true|on|1|[$])|--?fail-fast|--?maximum-failed-tests", commit, "--",
+            ":(top)", .. sources.Select(s => $":(top,exclude,icase)*.{s}"), .. Git.NotMedia], ct)).Length > 0;
     }
 
     /// <summary>

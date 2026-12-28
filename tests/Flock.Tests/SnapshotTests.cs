@@ -323,6 +323,9 @@ public sealed class SnapshotTests
     [InlineData("nested", """<Solution><Project Path="nested/N/N.csproj" /></Solution>""", true)]
     [InlineData("nested", """Project("{9A19103F}") = "N", "nested\N\N.csproj", "{1}" """, true, "a.sln")]
     [InlineData("nested", """<Project><ItemGroup><ProjectReference Include="nested/L.csproj" /></ItemGroup></Project>""", true, "a.csproj")]
+    [InlineData("shared", """<Compile Include="$(MSBuildThisFileDirectory)shared\**\*.cs" />""", true, "Directory.Build.targets")]
+    [InlineData("shared", """<Compile Include=" shared/B.cs" />""", true, "a.csproj")]
+    [InlineData("shared", """<Compile Include="$([System.IO.Path]::Combine($(MSBuildThisFileDirectory), `shared`, `B.cs`))" />""", true, "a.csproj")]
     [InlineData("a.b", """<Solution><Project Path="aXb/B.csproj" /></Solution>""", false)]
     [InlineData("tree", """<Solution><Project Path="src/tree/B.csproj" /></Solution>""", false)]
     public async Task A_repository_inside_goes_along_when_the_solution_names_it(string path, string solution, bool along, string file = "App.slnx")

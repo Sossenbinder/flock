@@ -41,4 +41,15 @@ public sealed class AgentLeaveTests
         Assert.Empty(answers);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AgentCommand.StoreForgotAsync(_ => Task.FromResult(true), TimeSpan.FromMinutes(1), Ending));
     }
+
+    [Fact]
+    public void A_member_list_without_a_machine_that_counts_as_alive_was_lost()
+    {
+        string[] both = ["10.0.0.1:11311@5", "10.0.0.2:11311@7"];
+        Assert.False(AgentCommand.ListLost(both, both.Append("10.0.0.2:11311@3")));
+        Assert.True(AgentCommand.ListLost(both, []));
+        // The store lost its data and the other machine died before it could write itself down again.
+        Assert.True(AgentCommand.ListLost(both, ["10.0.0.1:11311@5"]));
+        Assert.True(AgentCommand.ListLost(both, ["10.0.0.1:11311@5", "10.0.0.2:11311@9"]));
+    }
 }

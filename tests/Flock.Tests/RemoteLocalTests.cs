@@ -401,7 +401,10 @@ public sealed class RemoteLocalTests : IDisposable
         }
 
         Assert.Null(await AfterAsync("exit 0", Ct, "ok"));
-        Assert.Null(await AfterAsync("echo 'error CS1002'; exit 1", Ct, "failed"));
+        Assert.Null(await AfterAsync("echo 'a.cs(1,2): error CS1002: ; expected'; echo '/x/a.csproj : error NU1101: no such package'; exit 1", Ct, "failed"));
+        // The build itself lives on when something it started was killed; what that had written may be half a file.
+        Assert.Contains("cut off", await AfterAsync("echo 'a.cs(1,2): error CS1002: ; expected'; echo '/x/a.csproj(7,5): error MSB3073: The command \"gen.sh\" exited with code 137.'; exit 1", Ct, "tool"));
+        Assert.Contains("cut off", await AfterAsync("exit 1", Ct, "silent"));
         Assert.Contains("cut off", await AfterAsync("kill -KILL $$", Ct, "killed"));
         Assert.Contains("cut off", await AfterAsync("echo 'error : No space left on device'; exit 1", Ct, "full"));
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(1));
@@ -412,14 +415,9 @@ public sealed class RemoteLocalTests : IDisposable
         var orphan = _remote.RunJobAsync("orphan", "local.build", "shop/wt-0", ["sh", "-c", "while mkdir -p obj && echo > obj/x; do sleep 0.1; done; sleep 60"], null, Ct, builds: "shop/wt-0");
         while (!File.Exists(Path.Combine(wt, "obj/x")))
             await Task.Delay(50, Ct);
-        if (OperatingSystem.IsLinux())
-        {
-            Assert.Contains("cut off", (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).Deleted);
-            await orphan;
-            Assert.False(Directory.Exists(wt));
-        }
-        else
-            await _remote.KillJobAsync("orphan", "local.build");
+        Assert.Contains("cut off", (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).Deleted);
+        await orphan;
+        Assert.False(Directory.Exists(wt));
     }
 
     [Fact]

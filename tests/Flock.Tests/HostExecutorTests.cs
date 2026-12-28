@@ -155,6 +155,37 @@ public sealed class HostExecutorTests : IDisposable
         Assert.Single(log, m => m.Contains("set back while it built"));
     }
 
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task What_a_build_that_was_cut_off_leaves_behind_is_not_built_on()
+    {
+        var dotnet = _dir.Combine("dotnet");
+        // Gen starts a tool that the kernel kills, with half a file written; `dotnet build` lives on and says so.
+        File.WriteAllText(dotnet, """
+            #!/bin/sh
+            [ "$1" = build ] || exit 0
+            [ ! -e half ] || echo "$2" >> ../on-half
+            case "$2" in *.proj) grep -q Gen.csproj "$2" ;; *) [ "$2" = Gen.csproj ] ;; esac || exit 0
+            echo x > half; echo '/x/Gen.csproj(7,5): error MSB3073: The command "gen.sh" exited with code 137.'; exit 1
+            """);
+        File.SetUnixFileMode(dotnet, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Shard[] shards = [new("a", "A.csproj", null, null), new("g", "Gen.csproj", null, null), new("b", "B.csproj", null, null), new("c", "C.csproj", null, null)];
+        var context = new RunContext("run", new TestPlan("repo", null, shards, null), "", "", _dir.Combine("results"), null);
+        var written = 0;
+        await using var executor = new RemoteHostExecutor(new Remote(new HostConfig("local", null, 1, dotnet), _dir.Combine("home")), context, _ => { }, prepareWorktree: (wt, _) =>
+        {
+            written++;
+            Directory.CreateDirectory(_dir.Combine("home", "repo", $"wt-{wt}"));
+            return Task.FromResult(new ScriptResult(0, "", ""));
+        });
+
+        Assert.True(await executor.PrepareAsync(Ct));
+        Assert.False(File.Exists(_dir.Combine("home", "repo", "on-half")));
+        Assert.Equal(3, written); // all together, one by one as far as Gen, and the others
+        Assert.True((await executor.RunShardAsync(shards[1], 1, Ct)).CannotRunHere);
+        Assert.False((await executor.RunShardAsync(shards[2], 1, Ct)).CannotRunHere);
+        Assert.Empty(Directory.GetFiles(_dir.Combine("home", "repo"), "*unfinished*"));
+    }
+
     /// <summary>A repository for an SDK before 10: <c>dotnet test</c> runs the tests through the VSTest target and passes no logger on.</summary>
     [Theory(Timeout = TestTimeout.Ms)]
     [InlineData("<IsTestingPlatformApplication>true</IsTestingPlatformApplication><TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>", false)]

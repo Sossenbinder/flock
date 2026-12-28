@@ -121,8 +121,14 @@ public static class AgentCommand
             {
                 try
                 {
-                    await StoreForgotAsync(async c => await FleetDiagnostics.ReadAsync(cfg, tls, c) is { StoreProblem: null } r && r.Members.All(m => m.Protocol != FleetProtocol.Version),
-                        TimeSpan.FromSeconds(30), either.Token);
+                    var membership = host.Services.GetRequiredService<Orleans.Runtime.IClusterMembershipService>();
+                    await StoreForgotAsync(async c =>
+                    {
+                        // First what this silo believes: it learns of a new one from the store.
+                        var here = membership.CurrentSnapshot.Members.Values.Where(m => m.Status == Orleans.Runtime.SiloStatus.Active).Select(m => m.SiloAddress.ToParsableString()).ToList();
+                        return await FleetDiagnostics.ReadAsync(cfg, tls, c) is { StoreProblem: null } r
+                            && ListLost(here, r.Members.Where(m => m.Protocol == FleetProtocol.Version).Select(m => m.Address));
+                    }, TimeSpan.FromSeconds(30), either.Token);
                     logger.LogWarning("agent {Name}: the store has lost the fleet's member list (was its data deleted?)", name);
                 }
                 catch (OperationCanceledException) { }
@@ -143,7 +149,18 @@ public static class AgentCommand
     }
 
     /// <summary>
-    /// Returns once the store has twice in a row answered without any member of the fleet. Orleans does not join again by itself
+    /// Whether the store's member list is not the one this silo joined: it is empty, or a member is missing that counts as active
+    /// here (Orleans marks the dead, it does not delete them). A silo that died just when the list was lost would stay alive for
+    /// the others for ever, with all the grains it held: they cannot mark as dead what is not on the list.
+    /// </summary>
+    public static bool ListLost(IReadOnlyCollection<string> activeHere, IEnumerable<string> list)
+    {
+        var listed = list.ToHashSet(StringComparer.Ordinal);
+        return listed.Count == 0 || activeHere.Any(a => !listed.Contains(a));
+    }
+
+    /// <summary>
+    /// Returns once the store has twice in a row answered without the members of the fleet. Orleans does not join again by itself
     /// when its member list is gone; it would write to nothing for ever, and no client would find the agent.
     /// </summary>
     public static async Task StoreForgotAsync(Func<CancellationToken, Task<bool>> noMembers, TimeSpan every, CancellationToken ct)

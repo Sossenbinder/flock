@@ -9,8 +9,8 @@ namespace Flock;
 /// </summary>
 public static partial class ExplicitTests
 {
-    private const string Marker = @"(^|[^A-Za-z0-9_])Explicit(Attribute)?[ \t]*($|[](,>;={])";
-    private const string Declaration = @"(^|[^A-Za-z0-9_])(class|Class|record|struct|type|module|Module)[ \t]+[A-Za-z_]";
+    private const string Marker = @"(^|[^A-Za-z0-9_])Explicit(Attribute)?[[:space:]]*($|[](,>;={])";
+    private const string Declaration = @"(^|[^A-Za-z0-9_])(class|Class|record|struct|type|module|Module)[[:space:]]+[A-Za-z_]";
 
     [GeneratedRegex(@"(?:^|\W)(?:class|record|struct|type|module)\s+(?:(?:struct|class|public|private|internal|rec)\s+)*(\w+)(.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex Declared();
@@ -30,7 +30,7 @@ public static partial class ExplicitTests
         var declared = await GrepAsync(repoRoot, commit, Declaration, ct);
         var own = OwnAttributes(marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal), declared);
         if (own.Count > 0)
-            marked.AddRange(await GrepAsync(repoRoot, commit, $@"(^|[^A-Za-z0-9_])({string.Join('|', own)})(Attribute)?[ \t]*($|[](,>])", ct));
+            marked.AddRange(await GrepAsync(repoRoot, commit, $@"(^|[^A-Za-z0-9_])({string.Join('|', own)})(Attribute)?[[:space:]]*($|[](,>])", ct));
         if (marked.Any(m => m.Line.Contains("assembly", StringComparison.OrdinalIgnoreCase)))
             return asked.ToHashSet(StringComparer.Ordinal);
         return MaybeOnly(asked, marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal), declared);

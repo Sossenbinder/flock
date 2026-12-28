@@ -15,7 +15,8 @@ public sealed record ScriptResult(int ExitCode, string StdOut, string StdErr)
 /// <see cref="HostLost"/>: the SSH connection failed (ssh exit 255) before the job reported, so the host is
 /// unreachable and the job's own outcome is unknown.
 /// </summary>
-public sealed record JobResult(int ExitCode, string OutputTail, bool HostLost = false);
+/// <param name="Unfinished">A build that may have left half-written output behind (<see cref="Remote.StartWorktreeAsync"/>).</param>
+public sealed record JobResult(int ExitCode, string OutputTail, bool HostLost = false, bool Unfinished = false);
 
 /// <summary>
 /// Runs commands on one host: <c>bash -s</c> locally, <c>ssh host bash -s</c> otherwise. Scripts go on stdin with
@@ -157,7 +158,7 @@ public sealed class Remote
                 done
                 MARK=
                 if [ -n "$BUILDS" ]; then
-                  MARK="$FLOCK_HOME/$BUILDS.unfinished.$JOB"
+                  MARK="$FLOCK_HOME/$BUILDS.unfinished.$RUN_ID.$JOB"
                   echo "$PIDFILE" > "$MARK" || __flock_exit 95
                 fi
                 # A shell starts background commands with SIGINT and SIGQUIT ignored, and everything below them inherits that:
@@ -168,8 +169,14 @@ public sealed class Remote
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
                 rm -f "$PIDFILE"
-                # A build that failed has come to its end as well, but not one that was killed or found the disk full.
-                if [ -n "$MARK" ] && [ "$FLOCK_RC" -lt 128 ] && [ ! -e "$CANCEL" ] && ! grep -q 'No space left on device' "$LOG"; then rm -f "$MARK"; fi
+                # Compilers and NuGet write nothing half when they find an error. After any other one (a tool the build starts was
+                # killed or failed, the disk is full) a file may be there that the next build takes for finished.
+                if [ -n "$MARK" ]; then
+                  SOUND=': error (CS|FS|BC|RZ|NU|NETSDK|CA|IDE|SYSLIB)[0-9]+|: error MSB(1003|1009|4019|4025|4236)' # those: it could not begin
+                  if [ "$FLOCK_RC" -eq 0 ] || { [ "$FLOCK_RC" -lt 128 ] && [ ! -e "$CANCEL" ] && grep -qE "$SOUND" "$LOG" \
+                      && ! grep -E ': error ' "$LOG" | grep -qvE "$SOUND" && ! grep -q 'No space left on device' "$LOG"; }; then rm -f "$MARK"
+                  else echo __FLOCK_JOB_UNFINISHED; fi
+                fi
                 [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG" >&2
                 __flock_exit "$FLOCK_RC"
                 """);
@@ -212,7 +219,7 @@ public sealed class Remote
         if (reported is null)
             return new JobResult(result!.ExitCode is 0 ? -1 : result.ExitCode,
                 $"job supervisor on {Name} exited with {result.ExitCode} without reporting the job's exit code; the job was killed\n{PrivateFeed.Redact(result.StdErr.Trim())}".Trim());
-        return new JobResult(reported.Value, PrivateFeed.Redact(result!.StdErr.Trim()));
+        return new JobResult(reported.Value, PrivateFeed.Redact(result!.StdErr.Trim()), Unfinished: result.StdOut.Contains("__FLOCK_JOB_UNFINISHED", StringComparison.Ordinal));
     }
 
     private const int SshErrorExit = 255;
@@ -372,7 +379,8 @@ public sealed class Remote
               PIDFILE="$(cat "$MARK")"; PID=
               [ -n "$PIDFILE" ] && [ -s "$PIDFILE" ] && PID="$(cat "$PIDFILE")"
               case "$PID$ROOT" in "$ROOT"|"$PID"|*[!0-9]"$ROOT") continue ;; esac
-              case "$(readlink "/proc/$PID/cwd" 2>/dev/null)/" in "$ROOT"/*) kill -KILL -- "-$PID" 2>/dev/null; sleep 1 ;; esac
+              CWD="$(readlink "/proc/$PID/cwd" 2>/dev/null || lsof -a -p "$PID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" # macOS has no /proc
+              case "$CWD/" in "$ROOT"/*) kill -KILL -- "-$PID" 2>/dev/null; sleep 1 ;; esac
             done
             [ -d "$WT" ] || { rm -f -- "$WT".unfinished.*; exit 0; }
             : > "$WT.now" || exit 1
@@ -384,6 +392,10 @@ public sealed class Remote
             mv -- "$WT" "$WT.old.$$" || exit 1
             rm -rf -- "$WT.state" "$WT.built" "$WT.links" "$WT".unfinished.*
             rm -rf -- "$WT.old.$$" 2>/dev/null
+            # What a warm environment serves from there is gone: it starts again.
+            for FROM in "${WT%/*}"/env/*/worktree; do
+              [ -f "$FROM" ] && [ "$(cat "$FROM")" = "$WORKDIR" ] && rm -f -- "$FROM" "${FROM%/*}/env.json"
+            done
             if [ -n "$UNFINISHED" ]; then printf 'the last run was cut off while it wrote or built here'
             elif [ -n "$FUTURE" ]; then printf '%s' "${FUTURE#"$WT/"} is from the future: this machine's clock was set back since the last run"; fi
             """), ct);

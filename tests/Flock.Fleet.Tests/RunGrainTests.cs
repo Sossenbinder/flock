@@ -165,7 +165,9 @@ public sealed class RunGrainTests(FleetClusterFixture fixture)
     {
         var runId = NewRunId();
         var run = Grains.GetGrain<IRunGrain>(runId);
+        Assert.True((await run.GetEvents(0, TimeSpan.Zero)).Unknown); // so is one the store has lost: the client ends
         await run.Start(Spec(runId, PlanJson(("a", 10), ("b", 20))));
+        Assert.False((await run.GetEvents(0, TimeSpan.Zero)).Unknown);
         Assert.Contains(await Grains.GetGrain<IFleetGrain>(IFleetGrain.Key).GetActiveRuns(), r => r.RunId == runId);
 
         Assert.True((await run.Join("m1", "s1", 1, "test", FleetProtocol.Version, null)).Accepted);

@@ -93,6 +93,7 @@ lease in the run's state rather than a grain activation that placement could put
 | A write to Redis fails for another reason | The write throws | The grain reloads the stored state, so memory never runs ahead of storage, and the caller retries |
 | The client dies | No `GetEvents` for 120 s | The run is cancelled; agents kill their attempts at the next renewal |
 | The coordinator is unreachable from an agent | Calls fail; a failed renewal is not a "no" | After 3 min the agent kills the attempt and leaves the run |
+| The store loses its data | The coordinator finds no such run | The client ends the run, red, and says so. An agent whose member list no longer has everyone it knows to be alive joins anew within about a minute |
 | No agent is left in the run | The client sees no machine in it | Gives up after `--agent-wait` (120 s), or after 15 s when every online agent has already been in the run and left |
 
 ## Code, packages and images
@@ -110,6 +111,12 @@ once per run, however many machines there are.
 wrote it (same id, size and timestamp in `wt-N.state`) keeps its timestamp, so builds stay incremental. Once everything is
 built, the agent notes which files are there; the next run deletes what tests have left behind since. Build output,
 `node_modules` and directories with a leading dot stay. Symlinks are never written through.
+
+A build that was killed can leave output that the next one takes for finished: NuGet writes the packages of a project first and
+that they are up to date afterwards, and MSBuild goes by timestamps. So writing the files and every build leave a mark next to the worktree
+(`wt-N.unfinished.*`) that goes when they end; it also stays when a tool that the build starts was killed or failed. A worktree
+that has one when the next run starts, or when the same run builds again, or a file from the future after
+the clock was set back, is deleted as a whole (`Remote.StartWorktreeAsync`, in both modes).
 
 **Results.** An agent puts each TRX into its store and reports the id; the client reads it from there into
 `.flock/runs/<run>/<machine>/`. All that comes from the agent is a hex id and a plain file name.

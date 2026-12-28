@@ -11,7 +11,7 @@ that is online, builds and tests there, and brings back one result.
 - **Nothing to change in the repository.** No package, no attributes. xUnit, NUnit, MSTest and TUnit, on VSTest or
   Microsoft.Testing.Platform, on every target framework that runs on Linux.
 - **The same answer as `dotnet test`.** Every test accounted for, by name and outcome; a run in which one is missing is not green.
-  Two scripts [try to prove that wrong](sandbox/compare/README.md), and [the known differences](docs/usage.md#where-the-answer-can-differ-from-dotnet-test) are listed.
+  Three scripts [try to prove that wrong](sandbox/compare/README.md), and [the known differences](docs/usage.md#where-the-answer-can-differ-from-dotnet-test) are listed.
 - **One queue for all machines.** Test projects are split by how long their classes took last time, and a machine takes the
   next piece when it is free. Machines may join or disappear during a run; the others take over their work.
 - **Flaky tests get named.** A failed test runs once more, on another machine if there is one. If it passes then, the run is

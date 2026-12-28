@@ -191,8 +191,9 @@ public sealed record FleetEvent(
 /// <summary>A page of a run's events plus where the run stands.</summary>
 [GenerateSerializer, Immutable]
 /// <param name="Unplaceable">Queued shards that no machine now in the run can take (it lacks a required tool).</param>
+/// <param name="Unknown">The store has no such run (any more): it will never be done.</param>
 public sealed record EventPage(FleetEvent[] Events, bool Done, int Pending, int Running, int MachinesInRun, int Unplaceable = 0,
-    string[]? MissingTools = null);
+    string[]? MissingTools = null, bool Unknown = false);
 
 [GenerateSerializer, Immutable]
 public sealed record JoinResult(bool Accepted, string? Reason);

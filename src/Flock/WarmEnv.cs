@@ -625,7 +625,7 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
                 throw new EnvStartException($"invalid environment variable name '{name}'");
             script.Line("export " + name + "=\"$(__flock_d '" + BashScript.B64(value) + "')\"");
         }
-        return await remote.RunScriptAsync(script.Var("STEM", stem)
+        return await remote.RunScriptAsync(script.Var("STEM", stem).Var("WORKDIR", workDir())
             .Var("DASH_PORT", ports.Dashboard.ToString(CultureInfo.InvariantCulture))
             .Var("OTLP_PORT", ports.Otlp.ToString(CultureInfo.InvariantCulture))
             .Var("RES_PORT", ports.ResourceService.ToString(CultureInfo.InvariantCulture))
@@ -659,6 +659,7 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
             [ -n "$LAN" ] || LAN=127.0.0.1
             rm -f env.json env.json.tmp apphost.pid
             export FLOCK_ENV_FILE="$ENV_DIR/env.json"
+            echo "$WORKDIR" > "$ENV_DIR/worktree"
             export DOTNET_ENVIRONMENT=Development ASPNETCORE_ENVIRONMENT=Development
             export ASPNETCORE_URLS="http://$LAN:$DASH_PORT"
             export ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL="http://localhost:$OTLP_PORT"

@@ -45,7 +45,8 @@ they stay out.
   that was never timed gets an hour. `shardTimeoutMinutes` sets the 15 (and with it the hour). `dotnet test` has no limit.
 
 The checkouts below `~/.flock` keep their build output, so the next run builds only what changed. After a build that was cut off
-(Ctrl-C, an agent that was killed, a full disk) the checkout is made anew, and that run builds everything.
+(Ctrl-C, an agent that was killed, a full disk), or in which something else than a compiler or the restore failed, the checkout is
+made anew and everything is built: a file may be there that is only half written.
 
 After 60 s without a line, the terminal says where the run stands ("progress: 3 of 10 shards done, 2 running (Shop.Tests-4 on
 server, …)"). Results are in `.flock/runs/<runId>/` (`<machine>/*.trx`, `plan.json`; `.flock/` ignores itself). A failed run

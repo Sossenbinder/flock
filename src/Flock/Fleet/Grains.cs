@@ -290,12 +290,14 @@ public sealed class RunGrain(
     {
         store.State.ClientSeenAt = SteadyTime.Passed;
         if (!Queue.Started)
-            return new EventPage([], false, 0, 0, 0);
+            return new EventPage([], false, 0, 0, 0, Unknown: true);
         if (_persistedSeq <= since && !Queue.Done)
         {
             var changed = _changed.Task;
             await Task.WhenAny(changed, Task.Delay(wait));
         }
+        if (!Queue.Started) // lost meanwhile: nothing queued and nothing running would pass for done
+            return new EventPage([], false, 0, 0, 0, Unknown: true);
         return Queue.EventsSince(since, upTo: _persistedSeq);
     }
 

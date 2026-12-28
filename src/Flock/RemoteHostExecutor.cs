@@ -83,17 +83,17 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         }
         var clock = await WriteWorktreeAsync(anew: false, ct);
 
-        for (var again = 1; ; again++)
+        for (var (again, cutOff) = (1, 0); ;)
         {
             // The warm environment comes up alongside the test build (docs/warm-env.md), from the same checkout.
             using var envCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var envTask = PrepareEnvironmentAsync(envCts.Token);
-            var sound = false;
+            var (sound, whole) = (false, false);
             try
             {
-                await BuildTestsAsync(ct);
+                whole = await BuildTestsAsync(ct);
                 // What was built after that looks older than what was built before it, and may have been left out of what uses it.
-                sound = !clock.WentBackUntil(await remote.ClockAsync(ct));
+                sound = whole && !clock.WentBackUntil(await remote.ClockAsync(ct));
             }
             finally
             {
@@ -108,9 +108,12 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 _envVariables = await envTask;
                 return true;
             }
-            if (again > 3)
+            if (!whole && ++cutOff > 6)
+                throw new InvalidOperationException("the build is cut off again and again here, so nobody knows what is in it: " + string.Join('\n', _cutOff.Values));
+            if (whole && ++again > 4)
                 throw new InvalidOperationException("this machine's clock is set back again and again while it builds, so nobody knows what is in the build");
-            log($"[{Name}] this machine's clock was set back while it built: building everything again");
+            log(whole ? $"[{Name}] this machine's clock was set back while it built: building everything again"
+                : $"[{Name}] that build did not end with an error of the compiler, so it may have left something half done: building again from nothing");
             _notBuilt.Clear();
             clock = await WriteWorktreeAsync(anew: true, ct);
         }
@@ -192,7 +195,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         }, ct);
     }
 
-    private async Task BuildTestsAsync(CancellationToken ct)
+    /// <summary>False: a build stopped halfway, and what it left must not be built on. The next call, in a new checkout, goes around it.</summary>
+    private async Task<bool> BuildTestsAsync(CancellationToken ct)
     {
         var targets = run.Plan.Shards.Select(s => (s.Project, s.Framework)).Distinct().ToList();
         _folders = await FoldersAsync(ct);
@@ -200,13 +204,26 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             if (await MissingRuntime.SdkAsync(remote, dir, ct) is { } noSdk)
                 throw new InvalidOperationException(noSdk);
         await LeaveOutWithoutRuntimeAsync(targets, ct);
+        foreach (var (target, why) in _cutOff)
+            _notBuilt[target] = why;
+        targets.RemoveAll(_cutOff.ContainsKey);
         var projects = targets.Select(t => t.Project).ToList();
         // MSBuild reads a Directory.Build.rsp from above the project it builds; the one for all of them lies elsewhere.
-        if (targets.Count > 1 && !_responseFile && targets.Select(t => At(t.Project).Dir).Distinct(StringComparer.Ordinal).Count() == 1 && await BuildTogetherAsync(targets, ct))
+        if (targets.Count > 1 && !_responseFile && targets.Select(t => At(t.Project).Dir).Distinct(StringComparer.Ordinal).Count() == 1 && !_oneByOne)
         {
-            _testApps = await TestAppsAsync(projects.Distinct(StringComparer.Ordinal).ToList(), ct);
-            return;
+            var (built, unfinished) = await BuildTogetherAsync(targets, ct);
+            if (built)
+            {
+                _testApps = await TestAppsAsync(projects.Distinct(StringComparer.Ordinal).ToList(), ct);
+                return true;
+            }
+            if (unfinished)
+            {
+                _oneByOne = true;
+                return false;
+            }
         }
+        _oneByOne = false;
         var errors = new List<string>();
         for (var i = 0; i < projects.Count; i++)
         {
@@ -246,6 +263,11 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 if (errors.Count == targets.Count || (i == 2 && errors.Count == 3 && errors.Distinct().Count() == 1))
                     throw new InvalidOperationException(_notBuilt[targets[0]]);
                 log($"[{Name}] could not build {label}, its shards fail here: {reason ?? FirstError(error)}");
+                if (build.Unfinished && i < projects.Count - 1)
+                {
+                    _cutOff[targets[i]] = _notBuilt[targets[i]];
+                    return false;
+                }
                 continue;
             }
             log($"[{Name}] built {label} ({sw.Elapsed.TotalSeconds:0} s)");
@@ -255,7 +277,12 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             });
         }
         _testApps = await TestAppsAsync(targets.Where(t => !_notBuilt.ContainsKey(t)).Select(t => t.Project).Distinct(StringComparer.Ordinal).ToList(), ct);
+        return true;
     }
+
+    /// <summary>Those whose build stopped halfway: everything else is built without them.</summary>
+    private readonly Dictionary<(string Project, string? Framework), string> _cutOff = [];
+    private bool _oneByOne;
 
     /// <summary>
     /// Takes out what this machine has no runtime for: it would build it and then fail to start it. Throws when nothing is left.
@@ -285,7 +312,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// and they build next to each other. One by one, ten projects with nothing to do took 45 s. False when that failed; then
     /// building one by one tells which project it is, and the others still run.
     /// </summary>
-    private async Task<bool> BuildTogetherAsync(IReadOnlyList<(string Project, string? Framework)> targets, CancellationToken ct)
+    private async Task<(bool Built, bool Unfinished)> BuildTogetherAsync(IReadOnlyList<(string Project, string? Framework)> targets, CancellationToken ct)
     {
         const string file = "all-tests.proj";
         var label = Scheduler.Plural(targets.Select(t => t.Project).Distinct(StringComparer.Ordinal).Count(), "test project");
@@ -293,11 +320,13 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         log($"[{Name}] building {label}");
         events?.Append(new RunEvent { Type = EventTypes.BuildStarted, Host = Name, Project = label });
         string? error = "cancelled";
+        bool unfinished;
         try
         {
             var build = await remote.RunJobAsync(run.RunId, $"{Name}.build", At(targets[0].Project).Dir,
                 ["dotnet", "build", $"{Remote.RunDirToken}/{file}", "-c", "Release", .. BuildProperties],
                 new Dictionary<string, string> { [file] = AllTestsProject(targets.Select(t => (At(t.Project).Project, t.Framework))) }, ct, builds: WorkDir);
+            unfinished = build.Unfinished;
             error = build.ExitCode == 0 ? null : "not all of them build; one by one to see which";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -314,7 +343,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             });
         }
         log($"[{Name}] {(error is null ? "built " + label : $"{label}: {error}")} ({sw.Elapsed.TotalSeconds:0} s)");
-        return error is null;
+        return (error is null, unfinished);
     }
 
     /// <summary>

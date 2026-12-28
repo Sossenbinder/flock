@@ -187,6 +187,7 @@ public static class FleetRun
         string? lastError = null;
         string[]? lastMissing = null;
         var errorSince = (Stopwatch?)null;
+        var cancelledSince = (Stopwatch?)null;
         while (true)
         {
             if (ct.IsCancellationRequested && cancel.Reason is null)
@@ -197,6 +198,12 @@ public static class FleetRun
             if (!await cancel.TrySendAsync(grain.Cancel, log))
             {
                 log("flock: the run coordinator did not take the cancel for 2 minutes; giving up");
+                return new FleetRunResult(null, [], ExitCodes.Failed);
+            }
+            // Whatever a coordinator that keeps moving answers in between: a run that is cancelled ends.
+            if (cancel.Reason is not null && (cancelledSince ??= Stopwatch.StartNew()).Elapsed > TimeSpan.FromMinutes(3))
+            {
+                log("flock: the run did not end within 3 minutes of its cancel; giving up");
                 return new FleetRunResult(null, [], ExitCodes.Failed);
             }
 
@@ -222,6 +229,12 @@ public static class FleetRun
                 }
                 await Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None);
                 continue;
+            }
+
+            if (page.Unknown)
+            {
+                log(StoreLostRun);
+                return new FleetRunResult(null, [], ExitCodes.Failed);
             }
 
             foreach (var pageEvent in page.Events)
@@ -294,6 +307,11 @@ public static class FleetRun
         await RetryAsync(async () => outcome = await grain.Collect(), "collect the run's outcome", log, CancellationToken.None);
         if (outcome is null)
             return new FleetRunResult(null, [], ExitCodes.Failed);
+        if (outcome is { Attempts.Length: 0, NotRun.Length: 0, Machines.Length: 0, Cancelled: false })
+        {
+            log(StoreLostRun);
+            return new FleetRunResult(null, [], ExitCodes.Failed);
+        }
         lock (reports)
             if (reports.Count > 0)
                 log($"code transfer: {FormatBytes(reports.Sum(r => r.FromClient))} sent from here, " +
@@ -358,6 +376,8 @@ public static class FleetRun
             catch (Exception ex) when (ex is not OperationCanceledException) { log($"[{m.Name}] could not send a wake packet: {ex.Message}"); }
         }
     }
+
+    private const string StoreLostRun = "flock: the fleet's store has lost this run (was its Redis started anew without its data?); giving up. Start it again";
 
     /// <summary>Retries a call for up to 2 minutes: the coordinator may be moving after its silo died.</summary>
     private static async Task<bool> RetryAsync(Func<Task> call, string what, Action<string> log, CancellationToken ct)
