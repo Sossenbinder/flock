@@ -576,7 +576,7 @@ public sealed class RemoteEnvHost(Remote remote, string repo, string runId, stri
         var job = $"{remote.Name}.env-build";
         var result = await remote.RunJobAsync(runId, job, workDir(),
             ["dotnet", "build", appHost, "-c", "Release", "-o", $"{Remote.FlockHomeToken}/{repo}/env/{envKey}/bin",
-                .. RemoteHostExecutor.BuildProperties], files: null, ct);
+                .. RemoteHostExecutor.BuildProperties], files: null, ct, builds: workDir());
         if (result.HostLost)
             throw new EnvStartException("lost the connection while building the AppHost");
         if (result.ExitCode != 0)

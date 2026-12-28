@@ -1,6 +1,3 @@
-using CliWrap;
-using CliWrap.Buffered;
-
 namespace Flock;
 
 /// <summary>
@@ -16,11 +13,10 @@ public static class Retry
     /// </summary>
     public static async Task<bool> StopsEarlyAsync(string repoRoot, string commit, CancellationToken ct)
     {
-        var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None)
-            .WithArguments(["grep", "-l", "-i", "-E", "stopOnFail\"?[[:space:]]*[:>][[:space:]]*\"?true|<StopOnError>[[:space:]]*true|--?fail-fast|--?maximum-failed-tests", commit, "--",
-                ":(top,icase)*.json", ":(top,icase)*.runsettings", ":(top,icase)*.*proj", ":(top,icase)*.props", ":(top,icase)*.targets", ":(top,icase)*.rsp", ":(top,icase)*.config"])
-            .ExecuteBufferedAsync(ct);
-        return r.ExitCode == 0;
+        // In whatever file: a wrong guess costs a longer retry, no more.
+        string[] sources = ["cs", "fs", "vb", "md", "yml", "yaml", "js", "ts", "sh", "ps1"];
+        return (await Git.GrepAsync(repoRoot, ["-l", "-I", "-i", "stop-?on-?(fail|error)\"?[[:space:]]*[:=>]?[[:space:]]*\"?(true|on|1|[$])|--?fail-fast|--?maximum-failed-tests", commit, "--",
+            ":(top)", .. sources.Select(s => $":(top,exclude,icase)*.{s}")], ct)).Length > 0;
     }
 
     /// <summary>

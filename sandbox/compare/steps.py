@@ -139,7 +139,9 @@ class Repo:
         at = self.any_class()
         if not at or self.r.random() < 0.6: return None
         os.remove(self.path(f"src/{at[0]}/{at[1]}.cs")); return f"{at}, still used"
-    def repair(self): self.uses(); return "test code matches the libraries"
+    def repair(self):
+        for t in self.dirs("tests"): f = f"tests/{t}/{t}.csproj"; self.write(f, self.read(f).replace('"13.0.2"', '"13.0.3"'))
+        self.uses(); return "test code matches the libraries"
     def delete_suite(self):
         t = self.r.choice(self.dirs("tests")); ks = self.suites(t)
         if len(ks) < 2: return None
@@ -184,7 +186,7 @@ class Repo:
         os.remove(p); self.write(f"src/{lib}/res/linked.txt", self.word()); return lib
     def mark(self): self.write("Directory.Build.props", self.props(self.word())); return "Directory.Build.props"
     def package(self):
-        t = self.r.choice(self.dirs("tests")); f = f"tests/{t}/{t}.csproj"; v = self.r.choice(["13.0.1", "13.0.2", "13.0.3"])
+        t = self.r.choice(self.dirs("tests")); f = f"tests/{t}/{t}.csproj"; v = self.r.choice(["13.0.3", "13.0.3", "13.0.4", "13.0.4", "13.0.2"])  # 13.0.2: older than the test SDK wants, an error
         self.write(f, re.sub(r'("Newtonsoft\.Json" Version=)"[^"]+"', rf'\1"{v}"', self.read(f))); return f"{t} {v}"
     def frameworks(self):
         t = self.r.choice(self.dirs("tests")); f = f"tests/{t}/{t}.csproj"; v = ";".join(self.r.sample(FRAMEWORKS, min(len(FRAMEWORKS), self.r.choice([1, 1, 2]))))
@@ -265,12 +267,13 @@ def main():
     repo = Repo(os.path.abspath(a.dir), rng)
     repo.create()
     runner = compare.Compare(argparse.Namespace(checkout=repo.root, out=repo.root + ".out", solution=None, flock=a.flock, timeout=900, shards=2, framework=None))
-    started, tests, broken, cancelled, failed = time.time(), 0, 0, 0, 0
+    started, tests, broken, cancelled, failed, in_a_row = time.time(), 0, 0, 0, 0, 0
     print(f"seed {seed}", flush=True)
     for n in range(a.steps):
         if time.time() - started > a.minutes * 60:
             break
         what = [repo.step() for _ in range(rng.choice([1, 1, 2, 3]))] if n else ["the first run"]
+        if in_a_row > 1: what.append("repair: " + (repo.repair() if in_a_row < 4 else repo.undo_all()))  # a tree that stays broken proves little
         disturb = stopped = ""
         if a.disturb and chance.random() < a.often:
             for command in chance.sample(a.disturb, min(len(a.disturb), chance.choice([1, 1, 2]) if a.may_fail else 1)):
@@ -304,7 +307,7 @@ def main():
         if lines and disturb and a.may_fail and got not in (0, "timeout"):
             said = [l for l in open(repo.root + ".flock.txt", errors="replace").read().splitlines() if re.search(r"FAILED|flock:|dropped|lost|not here|did not", l)][-4:]
             lines, failed, note = [], failed + 1, f"; red, exit {got}: " + " | ".join(l.strip()[:220] for l in said)
-        tests += len(results); broken += not compiles
+        tests += len(results); broken += not compiles; in_a_row = 0 if compiles else in_a_row + 1
         print(f"step {n} ({time.time() - started:.0f} s): {'; '.join(what)}{disturb}: {len(results)} tests{'' if code == 0 else ', red' if compiles else ', does not compile'}{note}{'' if not lines else ' DIFFERENT'}", flush=True)
         if lines:
             print("\n".join("  " + l for l in lines[:20])); print(f"seed {seed}, step {n}; the tree is in {repo.root}, the fresh copy in {repo.root}.fresh, flock's output in {repo.root}.flock.txt")

@@ -3,7 +3,8 @@ using System.Diagnostics;
 namespace Flock.Fleet;
 
 /// <summary>
-/// The time Orleans goes by: this machine's clock, except that it never runs backwards. Orleans waits until a time of day, so with
+/// The time Orleans goes by: this machine's clock, except that it never runs backwards. While it is ahead of the clock it goes at half
+/// the speed, until the clock has caught up. Orleans waits until a time of day, so with
 /// the clock set back by seven minutes a silo would neither look at the member list nor at the other silos for seven minutes, also
 /// when the clock is put right after one, and would go on calling an agent that has long started anew.
 /// </summary>
@@ -27,7 +28,7 @@ public sealed class SteadyTime(Func<DateTimeOffset>? clock = null, Func<long>? t
         lock (_gate)
         {
             var (now, at) = (_clock(), _timestamp());
-            var passed = _last + Stopwatch.GetElapsedTime(_at, at);
+            var passed = _last + Stopwatch.GetElapsedTime(_at, at) / 2;
             (_last, _at) = (_at == 0 || now > passed ? now : passed, at);
             return _last;
         }

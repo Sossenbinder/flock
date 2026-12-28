@@ -23,11 +23,15 @@ public sealed class SteadyTimeTests
 
         var start = time.GetUtcNow();
         Pass(TimeSpan.FromSeconds(10), set: TimeSpan.FromMinutes(-7));
-        Assert.Equal(start + TimeSpan.FromSeconds(10), time.GetUtcNow());
+        Assert.Equal(start + TimeSpan.FromSeconds(5), time.GetUtcNow());
         Pass(TimeSpan.FromSeconds(60));
-        Assert.Equal(start + TimeSpan.FromSeconds(70), time.GetUtcNow());
+        Assert.Equal(start + TimeSpan.FromSeconds(35), time.GetUtcNow());
         Pass(TimeSpan.FromSeconds(1), set: TimeSpan.FromMinutes(7)); // put right
         Assert.Equal(start + TimeSpan.FromSeconds(71), time.GetUtcNow());
+        Pass(TimeSpan.FromMinutes(1), set: TimeSpan.FromMinutes(-1));
+        time.GetUtcNow();
+        Pass(TimeSpan.FromMinutes(2)); // the clock has caught up
+        Assert.Equal(clock, time.GetUtcNow());
         Pass(TimeSpan.Zero, set: TimeSpan.FromHours(8)); // the machine slept
         Assert.Equal(clock, time.GetUtcNow());
     }

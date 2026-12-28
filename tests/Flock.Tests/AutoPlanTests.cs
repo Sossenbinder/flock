@@ -108,6 +108,9 @@ public sealed class AutoPlanTests
         Assert.Contains("N.Plain", await DoubtfulAsync(("a.cs", "[TestFixture(Explicit = true)] public class Plain { }")));
         await DoubtfulAsync(("a.cs", "public class Plain { }"), ("own.cs", "class DangerAttribute : ExplicitAttribute { }"));
         Assert.Contains("N.F", await DoubtfulAsync(("f.cs", "[Danger] class F { }")));
+        await DoubtfulAsync(("own.cs", "class Manual : ExplicitAttribute { }"), ("derived.cs", "class SlowAttribute : Manual { }"), ("f.cs", "class F { }"));
+        Assert.Contains("N.F", await DoubtfulAsync(("f.cs", "[Slow] class F { }")));
+        File.Delete(repo.Combine("derived.cs"));
         File.Delete(repo.Combine("own.cs"));
         File.Delete(repo.Combine("f.cs"));
         Assert.Equal(["N.Child(1,\"a.b\")", "N.Gone", "N.Slow", "N.Slow+Inner`1"], await DoubtfulAsync(("b.cs", "[Test, Explicit]\nclass Slow\n{ class Inner<T> { } }"),
@@ -760,6 +763,34 @@ public sealed class AutoPlanTests
         // `dotnet test` fails for a project of the solution that it cannot restore.
         await File.WriteAllTextAsync(repo.Combine("App.slnx"), """<Solution><Project Path="Broken/Broken.csproj" /></Solution>""", Ct);
         await FindsAsync("Broken", "Later", "Own", "ViaLater", "ViaOwn");
+        // Whatever the user's git prints; one that is not there; two of a name, of which the solution has the other one; and one that
+        // NuGet cannot make sense of at all, which keeps the others from being restored with it.
+        await Git.RunAsync(repo.Path, ["config", "grep.lineNumber", "true"], Ct);
+        await Git.RunAsync(repo.Path, ["config", "color.ui", "always"], Ct);
+        await File.WriteAllTextAsync(repo.Combine("App.slnx"), """<Solution><Project Path="R&amp;D/Broken.csproj" /><Project Path="Gone/Gone.csproj" /></Solution>""", Ct);
+        Directory.CreateDirectory(repo.Combine("R&D"));
+        File.Copy(repo.Combine("Broken", "Broken.csproj"), repo.Combine("R&D", "Broken.csproj"));
+        await ProjectAsync("Template", """<PackageReference Include="Own.Testing" Version="{{version}}" />""");
+        foreach (var name in new[] { "Later", "Own", "ViaLater", "ViaOwn", "Broken" })
+            Directory.Delete(repo.Combine(name, "obj"), recursive: true);
+        log.Clear();
+        var last = await TestProjectFinder.FindAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit, repo.Combine(".flock"), log.Add, Ct);
+        Assert.True(last.Keys.Order(StringComparer.Ordinal).SequenceEqual(["Gone/Gone.csproj", "Later/Later.csproj", "Own/Own.csproj", "R&D/Broken.csproj", "ViaLater/ViaLater.csproj", "ViaOwn/ViaOwn.csproj"]),
+            string.Join('\n', log.Concat(last.Keys)));
+        Assert.Contains(log, l => l.StartsWith("App.slnx names 1 project that is not there", StringComparison.Ordinal));
+    }
+
+    [Theory(Timeout = TestTimeout.Ms)]
+    [InlineData("<IsTestProject Condition=\"'$(TargetFramework)' == 'net10.0'\">true</IsTestProject>")]
+    [InlineData("<IsTestProject>false</IsTestProject><IsTestProject Condition=\"'$(TargetFramework)' == 'net10.0'\">true</IsTestProject>")]
+    public async Task A_project_with_tests_in_one_of_its_frameworks_is_a_test_project(string says)
+    {
+        using var repo = new TempDir();
+        await Git.RunAsync(repo.Path, ["init", "-q", "-b", "main"], Ct);
+        await File.WriteAllTextAsync(repo.Combine("M.csproj"), """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net9.0;net10.0</TargetFrameworks></PropertyGroup></Project>""", Ct);
+        await File.WriteAllTextAsync(repo.Combine("Directory.Build.targets"), $"<Project><PropertyGroup>{says}</PropertyGroup></Project>", Ct);
+        await File.WriteAllTextAsync(repo.Combine(".gitignore"), "obj/\n", Ct);
+        Assert.Equal(["M.csproj"], (await TestProjectFinder.FindAsync(repo.Path, (await Snapshot.CreateAsync(repo.Path, Ct)).Commit, repo.Combine(".flock"), _ => { }, Ct)).Keys);
     }
 
     [Theory]

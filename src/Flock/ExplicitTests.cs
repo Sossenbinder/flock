@@ -1,6 +1,4 @@
 using System.Text.RegularExpressions;
-using CliWrap;
-using CliWrap.Buffered;
 
 namespace Flock;
 
@@ -30,15 +28,31 @@ public static partial class ExplicitTests
         if (marked.Count == 0)
             return new HashSet<string>();
         var declared = await GrepAsync(repoRoot, commit, Declaration, ct);
-        // An attribute of one's own may say it, too: derived from ExplicitAttribute, or one that sets RunState.Explicit.
-        var files = marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal);
-        var own = declared.Where(d => files.Contains(d.File)).Select(d => Declared().Match(d.Line).Groups[1].Value)
-            .Where(n => n.EndsWith("Attribute", StringComparison.Ordinal) && n.Length > "Attribute".Length).Select(n => n[..^"Attribute".Length]).Distinct(StringComparer.Ordinal).ToList();
+        var own = OwnAttributes(marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal), declared);
         if (own.Count > 0)
             marked.AddRange(await GrepAsync(repoRoot, commit, $@"(^|[^A-Za-z0-9_])({string.Join('|', own)})(Attribute)?[ \t]*($|[](,>])", ct));
         if (marked.Any(m => m.Line.Contains("assembly", StringComparison.OrdinalIgnoreCase)))
             return asked.ToHashSet(StringComparer.Ordinal);
         return MaybeOnly(asked, marked.Select(m => m.File).ToHashSet(StringComparer.Ordinal), declared);
+    }
+
+    /// <summary>
+    /// Attributes of one's own that may say it, too, without their ending: those derived from <c>ExplicitAttribute</c>, those in a file that
+    /// says <c>Explicit</c> (one may set <c>RunState.Explicit</c>), and what derives from either.
+    /// </summary>
+    private static IReadOnlyCollection<string> OwnAttributes(IReadOnlySet<string> markedFiles, IEnumerable<(string File, string Line)> declarations)
+    {
+        static string Short(string name) => name.EndsWith("Attribute", StringComparison.Ordinal) && name.Length > "Attribute".Length ? name[..^"Attribute".Length] : name;
+        var all = declarations.Select(d => (d.File, Match: Declared().Match(d.Line))).Where(d => d.Match.Success)
+            .Select(d => (d.File, Name: Short(d.Match.Groups[1].Value), Ends: d.Match.Groups[1].Value.EndsWith("Attribute", StringComparison.Ordinal),
+                Bases: Word().Matches(d.Match.Groups[2].Value).Select(w => Short(w.Value)).ToList())).ToList();
+        var own = all.Where(d => d.Bases.Contains("Explicit") || d.Ends && markedFiles.Contains(d.File)).Select(d => d.Name).ToHashSet(StringComparer.Ordinal);
+        for (var before = -1; before != own.Count;)
+        {
+            before = own.Count;
+            own.UnionWith(all.Where(d => d.Bases.Any(own.Contains)).Select(d => d.Name).ToList());
+        }
+        return own;
     }
 
     public static IReadOnlySet<string> MaybeOnly(IEnumerable<string> classes, IReadOnlySet<string> markedFiles, IEnumerable<(string File, string Line)> declarations)
@@ -72,12 +86,8 @@ public static partial class ExplicitTests
 
     private static async Task<List<(string File, string Line)>> GrepAsync(string repoRoot, string commit, string pattern, CancellationToken ct)
     {
-        var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot)
-            .WithArguments(["grep", "-a", "-E", "-z", "--full-name", "-e", pattern, commit, "--", ":(top)*.cs", ":(top)*.fs", ":(top)*.vb"])
-            .WithValidation(CommandResultValidation.None).ExecuteBufferedAsync(ct);
-        if (r.ExitCode > 1) // 1: nothing found
-            throw new GitException($"git grep failed ({r.ExitCode}): {r.StandardError.Trim()}");
+        var found = await Git.GrepAsync(repoRoot, ["-a", "-z", "--full-name", "-e", pattern, commit, "--", ":(top)*.cs", ":(top)*.fs", ":(top)*.vb"], ct);
         // "<commit>:<file>\0<line>\n"
-        return [.. r.StandardOutput.Split('\n').Select(l => l.Split('\0', 2)).Where(p => p.Length == 2).Select(p => (p[0][(p[0].IndexOf(':') + 1)..], p[1]))];
+        return [.. found.Split('\n').Select(l => l.Split('\0', 2)).Where(p => p.Length == 2).Select(p => (p[0][(p[0].IndexOf(':') + 1)..], p[1]))];
     }
 }

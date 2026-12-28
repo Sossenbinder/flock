@@ -61,6 +61,8 @@ public sealed class RetryFilterTests
     [InlineData("a/xunit.runner.json", """{ "stopOnFail": false }""", false)]
     [InlineData("t.runsettings", "<RunSettings><NUnit><StopOnError> true</StopOnError></NUnit></RunSettings>", true)]
     [InlineData("Directory.Build.props", "<Project><PropertyGroup><TestingPlatformCommandLineArguments>--maximum-failed-tests 1</TestingPlatformCommandLineArguments></PropertyGroup></Project>", true)]
+    [InlineData("a/a.csproj", "<Project><PropertyGroup><TestingPlatformCommandLineArguments>--stop-on-fail on</TestingPlatformCommandLineArguments></PropertyGroup></Project>", true)]
+    [InlineData("tests.settings.xml", "<RunSettings><NUnit><StopOnError>true</StopOnError></NUnit></RunSettings>", true)]
     [InlineData("README.md", "stopOnFail: true, --fail-fast", false)]
     public async Task Where_a_framework_stops_at_the_first_failure_the_whole_shard_runs_again(string file, string text, bool stops)
     {

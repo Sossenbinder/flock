@@ -405,15 +405,16 @@ public sealed class RunGrain(
     /// </summary>
     private async Task ReloadAsync()
     {
-        var clientSeen = store.State.ClientSeenAt;
         var renewed = store.State.Leases.ToDictionary(l => l.Key, l => l.Value.RenewedAt, StringComparer.Ordinal);
         await store.ReadStateAsync();
         _persistedSeq = store.State.NextSeq;
         var now = SteadyTime.Passed;
         foreach (var (id, l) in store.State.Leases.ToList())
             store.State.Leases[id] = l with { RenewedAt = renewed.TryGetValue(id, out var at) ? at : now };
-        if (clientSeen > store.State.ClientSeenAt)
-            store.State.ClientSeenAt = clientSeen;
+        // Another machine's times mean nothing here, and the client may have been there: it gets its full time again.
+        store.State.ClientSeenAt = now;
+        foreach (var m in store.State.Machines.Values)
+            m.LeavingSince = null;
     }
 
     private static bool IsConflict(Exception ex)

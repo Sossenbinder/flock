@@ -362,15 +362,15 @@ public sealed class RemoteLocalTests : IDisposable
             foreach (var suffix in new[] { ".state", ".built", ".links", ".lock" })
                 File.WriteAllText(wt + suffix, "");
         }
-        Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture); // the first run
+        Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).Deleted); // the first run
         Files();
         // What a test, a package or the repository gave a file is no sign of anything.
         File.SetLastWriteTimeUtc(Path.Combine(wt, "obj/T0.dll"), DateTime.UtcNow.AddDays(30));
-        Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).FromTheFuture);
+        Assert.Null((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).Deleted);
         Assert.True(File.Exists(Path.Combine(wt, "obj/T0.dll")) && File.Exists(wt + ".state"));
 
         // Built while the clock was seven minutes ahead: Lib.dll, built again now, would look older than T0.dll.
-        Assert.NotNull((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct, now: DateTimeOffset.UtcNow.AddMinutes(-7))).FromTheFuture);
+        Assert.NotNull((await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct, now: DateTimeOffset.UtcNow.AddMinutes(-7))).Deleted);
         Assert.Equal([wt + ".lock"], Directory.GetFileSystemEntries(_home.Combine("shop")));
 
         Files();
@@ -382,6 +382,44 @@ public sealed class RemoteLocalTests : IDisposable
             File.SetUnixFileMode(Path.Combine(left, "obj"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct);
         Assert.Empty(Directory.GetDirectories(_home.Combine("shop")));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_worktree_whose_build_was_cut_off_goes_as_a_whole()
+    {
+        var wt = _home.Combine("shop", "wt-0");
+        async Task<string?> AfterAsync(string build, CancellationToken ct, string run)
+        {
+            Directory.CreateDirectory(Path.Combine(wt, "src"));
+            File.WriteAllText(wt + ".state", "");
+            try { await _remote.RunJobAsync(run, "local.build", "shop/wt-0/src", ["sh", "-c", build], null, ct, builds: "shop/wt-0"); }
+            catch (OperationCanceledException) { }
+            var deleted = (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).Deleted;
+            Assert.Equal(deleted is null, Directory.Exists(wt) && File.Exists(wt + ".state"));
+            Assert.Empty(Directory.GetFileSystemEntries(_home.Combine("shop"), "*unfinished*"));
+            return deleted;
+        }
+
+        Assert.Null(await AfterAsync("exit 0", Ct, "ok"));
+        Assert.Null(await AfterAsync("echo 'error CS1002'; exit 1", Ct, "failed"));
+        Assert.Contains("cut off", await AfterAsync("kill -KILL $$", Ct, "killed"));
+        Assert.Contains("cut off", await AfterAsync("echo 'error : No space left on device'; exit 1", Ct, "full"));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        Assert.Contains("cut off", await AfterAsync("trap 'exit 1' TERM; sleep 60 & wait", cancel.Token, "cancelled"));
+
+        // Only the agent was killed: its build still writes there.
+        Directory.CreateDirectory(wt);
+        var orphan = _remote.RunJobAsync("orphan", "local.build", "shop/wt-0", ["sh", "-c", "while mkdir -p obj && echo > obj/x; do sleep 0.1; done; sleep 60"], null, Ct, builds: "shop/wt-0");
+        while (!File.Exists(Path.Combine(wt, "obj/x")))
+            await Task.Delay(50, Ct);
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.Contains("cut off", (await _remote.StartWorktreeAsync("shop/wt-0", anew: false, Ct)).Deleted);
+            await orphan;
+            Assert.False(Directory.Exists(wt));
+        }
+        else
+            await _remote.KillJobAsync("orphan", "local.build");
     }
 
     [Fact]

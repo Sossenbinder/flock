@@ -263,7 +263,7 @@ public sealed class SnapshotTests
         var files = new Dictionary<string, string>
         {
             ["crlf.txt"] = "a\r\nb\r\n", ["lf.txt"] = "a\nb\n", ["lf.cmd"] = "a\nb\n", ["crlf.cmd"] = "a\r\nb\r\n",
-            ["odd\nname.txt"] = "x\r\n", ["a.key"] = "secret\n", ["a.id"] = "$Id: mine $\n", ["a.bin"] = "a\r\n",
+            ["odd\nname.txt"] = "x\r\n", ["Icon\r"] = "i\r\n", ["a.key"] = "secret\n", ["a.id"] = "$Id: mine $\n", ["a.bin"] = "a\r\n",
         };
         foreach (var (name, text) in files)
         {
@@ -320,6 +320,9 @@ public sealed class SnapshotTests
     [InlineData("ext/B", """<Import Project="$(MSBuildThisFileDirectory)../ext/B/B/x.props" />""", true, "src/App.props")]
     [InlineData("src/ext/B", """<Solution><Project Path="ext/B/B.csproj" /></Solution>""", true, "src/App.slnx")]
     [InlineData("ext/B", """<Solution><Project Path="../ext/B/B.csproj" /></Solution>""", true, "src/App.slnx")]
+    [InlineData("nested", """<Solution><Project Path="nested/N/N.csproj" /></Solution>""", true)]
+    [InlineData("nested", """Project("{9A19103F}") = "N", "nested\N\N.csproj", "{1}" """, true, "a.sln")]
+    [InlineData("nested", """<Project><ItemGroup><ProjectReference Include="nested/L.csproj" /></ItemGroup></Project>""", true, "a.csproj")]
     [InlineData("a.b", """<Solution><Project Path="aXb/B.csproj" /></Solution>""", false)]
     [InlineData("tree", """<Solution><Project Path="src/tree/B.csproj" /></Solution>""", false)]
     public async Task A_repository_inside_goes_along_when_the_solution_names_it(string path, string solution, bool along, string file = "App.slnx")
@@ -327,6 +330,8 @@ public sealed class SnapshotTests
         using var repo = await NewRepoAsync();
         Directory.CreateDirectory(Path.GetDirectoryName(repo.Combine(file))!);
         await File.WriteAllTextAsync(repo.Combine(file), solution, Ct);
+        foreach (var (name, value) in new[] { ("grep.lineNumber", "true"), ("grep.column", "true"), ("color.ui", "always") })
+            await Git(repo.Path, "config", name, value);
         foreach (var (dir, commit) in new[] { (path, true), (path + "2", false) })
         {
             Directory.CreateDirectory(repo.Combine(dir));

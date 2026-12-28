@@ -16,7 +16,9 @@ they stay out.
   selects that platform; elsewhere it fails, or with some versions ends with 0 and runs nothing. In flock both are red). Any package
   can make a test project, also one of a project it references, so flock restores the others here first, as `dotnet test` would. One
   that cannot be restored or read counts as a test project when a solution names it, or when there is no solution, and the run is
-  red: `dotnet test` fails there, too. `exclude` leaves it out. The answer is cached in `.flock/` until a project file, or a file one
+  red: `dotnet test` fails there, too. So is one with a project that the only solution names and that is not there, or that git
+  ignores. `exclude` leaves it out. That restore writes what `dotnet restore` writes (`obj`, and a `packages.lock.json` where the
+  repository uses them). The answer is cached in `.flock/` until a project file, or a file one
   may import, changes.
 - **Where `dotnet` runs**: at the repository's root. When the root has no `global.json`, solution or project, in the folder of the
   `global.json` above the project (`src`, usually), as you would.
@@ -41,6 +43,9 @@ they stay out.
   shard runs again, for nobody knows what it left out.
 - **Time limit**: an attempt counts as hanging after 15 minutes, or four times what the shard took before if that is longer. One
   that was never timed gets an hour. `shardTimeoutMinutes` sets the 15 (and with it the hour). `dotnet test` has no limit.
+
+The checkouts below `~/.flock` keep their build output, so the next run builds only what changed. After a build that was cut off
+(Ctrl-C, an agent that was killed, a full disk) the checkout is made anew, and that run builds everything.
 
 After 60 s without a line, the terminal says where the run stands ("progress: 3 of 10 shards done, 2 running (Shop.Tests-4 on
 server, …)"). Results are in `.flock/runs/<runId>/` (`<machine>/*.trx`, `plan.json`; `.flock/` ignores itself). A failed run

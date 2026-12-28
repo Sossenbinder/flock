@@ -134,7 +134,7 @@ public static class TestCommand
             }
             if (plan.Runsettings is not null)
             {
-                try { baseRunsettings = await Git.RunAsync(repoRoot, ["show", $"{snapshot.Commit}:{plan.Runsettings}"], ct); }
+                try { baseRunsettings = await Git.RunAsync(repoRoot, ["cat-file", "blob", $"{snapshot.Commit}:{plan.Runsettings}"], ct); }
                 catch (GitException) { throw new PlanException($"runsettings '{plan.Runsettings}' is not in the working tree"); }
             }
         }

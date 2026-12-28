@@ -57,6 +57,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     private (string Dir, string Project) At(string project) =>
         _folders.GetValueOrDefault(project) is { } folder ? ($"{WorkDir}/{folder}", project[(folder.Length + 1)..]) : (WorkDir, project);
     private IReadOnlyDictionary<string, string> _folders = new Dictionary<string, string>();
+    private bool _responseFile;
 
     /// <summary>The worktree this executor holds, once prepared (wt-&lt;index&gt; under the repository's directory).</summary>
     public int? WorktreeIndex => _lease?.Index;
@@ -143,9 +144,9 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// <summary>The run's files into the worktree. Returns the machine's clock from before.</summary>
     private async Task<Remote.ClockReading> WriteWorktreeAsync(bool anew, CancellationToken ct)
     {
-        var (future, clock) = await remote.StartWorktreeAsync(WorkDir, anew, ct);
-        if (future is not null && !anew)
-            log($"[{Name}] {future} is from the future: this machine's clock was set back since the last run, so everything is built again");
+        var (deleted, clock) = await remote.StartWorktreeAsync(WorkDir, anew, ct);
+        if (deleted is not null && !anew)
+            log($"[{Name}] {deleted}, so everything is built again");
         var written = prepareWorktree is not null ? await prepareWorktree(_lease!.Index, ct) : await remote.CheckoutAsync(Repo, _lease!.Index, run.Commit, ct);
         return written.Ok ? clock : throw new InvalidOperationException($"{(prepareWorktree is not null ? "code transfer" : "checkout")} failed: {written.ErrorText}");
     }
@@ -200,7 +201,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
                 throw new InvalidOperationException(noSdk);
         await LeaveOutWithoutRuntimeAsync(targets, ct);
         var projects = targets.Select(t => t.Project).ToList();
-        if (targets.Count > 1 && targets.Select(t => At(t.Project).Dir).Distinct(StringComparer.Ordinal).Count() == 1 && await BuildTogetherAsync(targets, ct))
+        // MSBuild reads a Directory.Build.rsp from above the project it builds; the one for all of them lies elsewhere.
+        if (targets.Count > 1 && !_responseFile && targets.Select(t => At(t.Project).Dir).Distinct(StringComparer.Ordinal).Count() == 1 && await BuildTogetherAsync(targets, ct))
         {
             _testApps = await TestAppsAsync(projects.Distinct(StringComparer.Ordinal).ToList(), ct);
             return;
@@ -216,7 +218,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             try
             {
                 build = await remote.RunJobAsync(run.RunId, $"{Name}.build-{i}", At(projects[i]).Dir,
-                    ["dotnet", "build", At(projects[i]).Project, "-c", "Release", .. (string[])(targets[i].Framework is { } f ? ["-f", f] : []), .. BuildProperties], files: null, ct);
+                    ["dotnet", "build", At(projects[i]).Project, "-c", "Release", .. (string[])(targets[i].Framework is { } f ? ["-f", f] : []), .. BuildProperties], files: null, ct, builds: WorkDir);
             }
             catch (Exception ex)
             {
@@ -295,7 +297,7 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         {
             var build = await remote.RunJobAsync(run.RunId, $"{Name}.build", At(targets[0].Project).Dir,
                 ["dotnet", "build", $"{Remote.RunDirToken}/{file}", "-c", "Release", .. BuildProperties],
-                new Dictionary<string, string> { [file] = AllTestsProject(targets.Select(t => (At(t.Project).Project, t.Framework))) }, ct);
+                new Dictionary<string, string> { [file] = AllTestsProject(targets.Select(t => (At(t.Project).Project, t.Framework))) }, ct, builds: WorkDir);
             error = build.ExitCode == 0 ? null : "not all of them build; one by one to see which";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -374,11 +376,12 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         var listed = await remote.RunScriptAsync(remote.NewScript().Var("WORKDIR", WorkDir).Line("""
             cd "$FLOCK_HOME/$WORKDIR" || exit 0
             find . -maxdepth 1 \( -type f -o -type l \) | cut -c3-
-            find . -mindepth 2 -name node_modules -prune -o \( -type f -o -type l \) -name global.json -print | cut -c3-
+            find . -mindepth 2 -name node_modules -prune -o \( -type f -o -type l \) \( -name global.json -o -name Directory.Build.rsp \) -print | cut -c3-
             """), ct);
         if (!listed.Ok)
             throw new InvalidOperationException($"could not look through the checkout: {listed.ErrorText}");
         var files = listed.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        _responseFile = files.Any(f => f.Split('/')[^1] == "Directory.Build.rsp");
         return run.Plan.Shards.Select(s => s.Project).Distinct(StringComparer.Ordinal).Select(p => (Project: p, Folder: TestProjectFinder.BelowGlobalJson(files, p)))
             .Where(p => p.Folder is not null).ToDictionary(p => p.Project, p => p.Folder!, StringComparer.Ordinal);
     }

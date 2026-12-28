@@ -211,6 +211,24 @@ public sealed class WorktreeTests : IDisposable
     }
 
     [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_worktree_whose_files_were_only_half_written_is_not_built_on()
+    {
+        var remote = new Remote(new HostConfig("local", null, 1), _dir.Path);
+        async Task<string?> DeletedAsync() => (await remote.StartWorktreeAsync("repo/wt-0", anew: false, CancellationToken.None)).Deleted;
+        await Apply(Entry("a.cs", "A"));
+        Assert.Null(await DeletedAsync());
+
+        // The agent ends after new.cs: it is on no list, and the next build would compile it.
+        var missing = new ManifestEntry("z.cs", ManifestEntry.File, ContentId.Of("not here"u8), 8);
+        await Assert.ThrowsAnyAsync<IOException>(() => Apply(Entry("a.cs", "A"), Entry("new.cs", "N"), missing));
+        Assert.True(Has("new.cs"));
+        Assert.Contains("cut off", await DeletedAsync());
+        await Apply(Entry("a.cs", "A"));
+        Assert.False(Has("new.cs"));
+        Assert.Null(await DeletedAsync());
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
     public async Task A_file_a_test_changed_is_put_back()
     {
         await Apply(Entry("data.json", "{}"));

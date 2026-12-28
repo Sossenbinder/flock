@@ -35,8 +35,11 @@ public static class Worktree
     {
         Directory.CreateDirectory(worktree);
         var old = await LoadOrMigrateAsync(worktree, ct);
+        // Until the state is saved nobody knows what lies here (Remote.StartWorktreeAsync).
+        await File.WriteAllTextAsync(UnfinishedPath(worktree), "", ct);
         var (leftovers, leftoverBytes) = DeleteLeftovers(Path.GetFullPath(worktree), old);
         var result = Materialize(store, manifest, worktree, old) with { Leftovers = leftovers, LeftoverBytes = leftoverBytes };
+        File.Delete(UnfinishedPath(worktree));
         await EnsureRepositoryAsync(worktree, ct);
         return result;
     }
@@ -69,6 +72,8 @@ public static class Worktree
     }
 
     // ------------------------------------------------------------------ what tests leave behind
+
+    private static string UnfinishedPath(string worktree) => worktree.TrimEnd('/') + ".unfinished.files";
 
     private static string BuiltPath(string worktree) => worktree.TrimEnd('/') + ".built";
 

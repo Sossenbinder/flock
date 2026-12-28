@@ -114,12 +114,13 @@ public sealed class Remote
     /// job's process group is killed through the pidfile before this method throws
     /// <see cref="OperationCanceledException"/>. <paramref name="environment"/> is exported to the job.
     /// </summary>
+    /// <param name="builds">The worktree the job builds in: marked until the build has come to its end (<see cref="StartWorktreeAsync"/>).</param>
     public async Task<JobResult> RunJobAsync(string runId, string job, string workDir, IReadOnlyList<string> command,
         IReadOnlyDictionary<string, string>? files, CancellationToken ct,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null, string? builds = null)
     {
         var script = NewScript()
-            .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir)
+            .Var("RUN_ID", runId).Var("JOB", job).Var("WORKDIR", workDir).Var("BUILDS", builds ?? "")
             .Var("RUN_DIR_TOKEN", RunDirToken).Var("FLOCK_HOME_TOKEN", FlockHomeToken)
             .Array("CMD", command);
         foreach (var (name, value) in environment ?? new Dictionary<string, string>())
@@ -154,6 +155,11 @@ public sealed class Remote
                   __flock_replace "$FLOCK_HOME_TOKEN" "$FLOCK_HOME" "$REPLACED"
                   CMD[$i]="$REPLACED"; i=$((i + 1))
                 done
+                MARK=
+                if [ -n "$BUILDS" ]; then
+                  MARK="$FLOCK_HOME/$BUILDS.unfinished.$JOB"
+                  echo "$PIDFILE" > "$MARK" || __flock_exit 95
+                fi
                 # A shell starts background commands with SIGINT and SIGQUIT ignored, and everything below them inherits that:
                 # tests that interrupt a child process would fail here and pass under a plain dotnet test.
                 ( trap - INT QUIT
@@ -162,6 +168,8 @@ public sealed class Remote
                 FLOCK_CHILD=$!
                 wait "$FLOCK_CHILD"; FLOCK_RC=$?
                 rm -f "$PIDFILE"
+                # A build that failed has come to its end as well, but not one that was killed or found the disk full.
+                if [ -n "$MARK" ] && [ "$FLOCK_RC" -lt 128 ] && [ ! -e "$CANCEL" ] && ! grep -q 'No space left on device' "$LOG"; then rm -f "$MARK"; fi
                 [ "$FLOCK_RC" -ne 0 ] && tail -n 80 "$LOG" >&2
                 __flock_exit "$FLOCK_RC"
                 """);
@@ -343,27 +351,41 @@ public sealed class Remote
     /// before the clock was set back would pass for newer than any change, in whatever project of the graph: a worktree with a file
     /// written in the future is deleted, and everything is built anew. So it is when <paramref name="anew"/> says so. When a file
     /// was written is its ctime; its mtime may be any a test, a package or the repository gave it.
-    /// Returns that file (null: none), and the machine's clock to compare with <see cref="ClockAsync"/> after the build.
+    /// It is deleted, too, when the last run was cut off while it wrote files or built there (<c>wt-N.unfinished.*</c>). NuGet, killed
+    /// between its two files, takes the packages of one version for those of the next; a source file nobody listed yet would
+    /// be compiled into every later build.
+    /// Returns why it was deleted (null: it was not), and the machine's clock to compare with <see cref="ClockAsync"/> after the build.
     /// </summary>
     /// <param name="now">For tests: what counts as now.</param>
-    public async Task<(string? FromTheFuture, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct, DateTimeOffset? now = null)
+    public async Task<(string? Deleted, ClockReading Clock)> StartWorktreeAsync(string workDir, bool anew, CancellationToken ct, DateTimeOffset? now = null)
     {
         var before = await ClockAsync(ct);
         // Moved away first: what cannot be deleted (files a container wrote as root) must not stay in the way of the next checkout.
         var r = await RunScriptAsync(NewScript().Var("WORKDIR", workDir).Var("ANEW", anew ? "1" : "").Var("NOW", now?.ToLocalTime().ToString("yyyyMMddHHmm.ss", System.Globalization.CultureInfo.InvariantCulture) ?? "").Line("""
             WT="$FLOCK_HOME/$WORKDIR"
             for OLD in "$WT".old.*; do [ -e "$OLD" ] && rm -rf -- "$OLD" 2>/dev/null; done
-            [ -d "$WT" ] || exit 0
+            UNFINISHED=; ROOT="$(cd -P "$WT" 2>/dev/null && pwd)"
+            for MARK in "$WT".unfinished.*; do
+              [ -e "$MARK" ] || continue
+              UNFINISHED=1
+              # That build may still be running when only the agent was killed.
+              PIDFILE="$(cat "$MARK")"; PID=
+              [ -n "$PIDFILE" ] && [ -s "$PIDFILE" ] && PID="$(cat "$PIDFILE")"
+              case "$PID$ROOT" in "$ROOT"|"$PID"|*[!0-9]"$ROOT") continue ;; esac
+              case "$(readlink "/proc/$PID/cwd" 2>/dev/null)/" in "$ROOT"/*) kill -KILL -- "-$PID" 2>/dev/null; sleep 1 ;; esac
+            done
+            [ -d "$WT" ] || { rm -f -- "$WT".unfinished.*; exit 0; }
             : > "$WT.now" || exit 1
             [ -z "$NOW" ] || touch -t "$NOW" "$WT.now" || exit 1
             WRITTEN=-cnewer; find "$WT.now" -cnewer "$WT.now" >/dev/null 2>&1 || WRITTEN=-newer # BusyBox
             FUTURE="$(find "$WT" -name node_modules -prune -o -type f "$WRITTEN" "$WT.now" -print 2>/dev/null | head -n 1)"
             rm -f "$WT.now"
-            [ -n "$ANEW$FUTURE" ] || exit 0
+            [ -n "$ANEW$FUTURE$UNFINISHED" ] || exit 0
             mv -- "$WT" "$WT.old.$$" || exit 1
-            rm -rf -- "$WT.state" "$WT.built" "$WT.links"
+            rm -rf -- "$WT.state" "$WT.built" "$WT.links" "$WT".unfinished.*
             rm -rf -- "$WT.old.$$" 2>/dev/null
-            printf '%s' "${FUTURE#"$WT/"}"
+            if [ -n "$UNFINISHED" ]; then printf 'the last run was cut off while it wrote or built here'
+            elif [ -n "$FUTURE" ]; then printf '%s' "${FUTURE#"$WT/"} is from the future: this machine's clock was set back since the last run"; fi
             """), ct);
         if (!r.Ok)
             throw new InvalidOperationException($"could not look through the checkout {workDir}: {r.ErrorText}");
@@ -405,6 +427,7 @@ public sealed class Remote
     {
         var script = NewScript().Var("REPO", repo).Var("WT_NAME", $"wt-{index}").Var("SHA", sha).Line("""
             BASE="$FLOCK_HOME/$REPO"; MIRROR="$BASE/mirror.git"; WT="$BASE/$WT_NAME"
+            : > "$WT.unfinished.files" || exit 1
             # An agent on this machine makes a repository of its own there.
             if [ -e "$WT/.git" ] && [ "$(cd "$WT" && cd -P "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd)" = "$(cd -P "$MIRROR" && pwd)" ]; then
               git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -fdq || exit 1
@@ -431,7 +454,7 @@ public sealed class Remote
               done < "$WT.links.new"
               mv -f "$WT.links.new" "$WT.links"
             fi
-            rm -f "$WT.links.new"
+            rm -f "$WT.links.new" "$WT.unfinished.files"
             exit 0
             """);
         return await RunScriptAsync(script, ct);

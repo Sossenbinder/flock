@@ -41,6 +41,20 @@ public static class Git
         return args.Contains("-z") ? r.StandardOutput : r.StandardOutput.Trim();
     }
 
+    /// <summary>
+    /// What <c>git grep -E</c> prints, whatever the user's configuration would add to it (line numbers, colours). Nothing found is
+    /// nothing printed.
+    /// </summary>
+    public static async Task<string> GrepAsync(string workDir, IReadOnlyList<string> args, CancellationToken ct, IReadOnlyDictionary<string, string?>? env = null)
+    {
+        var cmd = Cli.Wrap("git").WithWorkingDirectory(workDir).WithValidation(CommandResultValidation.None)
+            .WithArguments(["-c", "submodule.recurse=false", "-c", "grep.lineNumber=false", "-c", "grep.column=false", "-c", "color.ui=false", "-c", "color.grep=false", "grep", "-E", .. args]);
+        var r = await (env is null ? cmd : cmd.WithEnvironmentVariables(env)).ExecuteBufferedAsync(ct);
+        if (r.ExitCode > 1) // 1: nothing found
+            throw new GitException($"git grep failed ({r.ExitCode}): {r.StandardError.Trim()}");
+        return r.StandardOutput;
+    }
+
     public static async Task<string> TopLevelAsync(string dir, CancellationToken ct) =>
         await RunAsync(dir, ["rev-parse", "--show-toplevel"], ct);
 }
@@ -139,7 +153,7 @@ public static partial class Snapshot
         }
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex("'([^'\n]+)/' does not have a commit checked out")]
+    [System.Text.RegularExpressions.GeneratedRegex("'([^\n]+)/' does not have a commit checked out")]
     private static partial System.Text.RegularExpressions.Regex NoCommitCheckedOut();
 
     /// <summary>
@@ -214,7 +228,7 @@ public static partial class Snapshot
         if (toRead.Count > 0)
         {
             // One name per line; one with a line break, or that begins as a quoted one would, goes alone.
-            static bool Odd(string path) => path.Contains('\n') || path[0] == '"';
+            static bool Odd(string path) => path.Contains('\n') || path.EndsWith('\r') || path[0] == '"';
             var plain = toRead.Where(f => !Odd(f.Path)).ToList();
             var ids = plain.Count == 0 ? [] : (await Git.RunAsync(repoRoot, ["hash-object", "-w", "--no-filters", "--stdin-paths"], ct,
                 stdin: string.Concat(plain.Select(f => f.Path + "\n")))).Split('\n').ToList();
@@ -379,12 +393,10 @@ public static partial class Snapshot
         {
             // Whatever goes through a folder of that name, from where the file lies; what a property says is taken for either.
             var folder = System.Text.RegularExpressions.Regex.Replace(path.Split('/')[^1], @"[][\\.^$*+?(){}|]", @"\$0");
-            var r = await Cli.Wrap("git").WithWorkingDirectory(repoRoot).WithValidation(CommandResultValidation.None).WithEnvironmentVariables(env)
-                .WithArguments(["grep", "--cached", "-I", "-o", "-z", "-E", "[^\"'<>;]*[\"'<>;/\\]" + folder + @"[/\\]", "--", "*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.props", "*.targets"])
-                .ExecuteBufferedAsync(ct);
-            return r.StandardOutput.Split('\n').Select(l => l.Split('\0', 2)).Where(l => l.Length == 2).Any(l =>
+            var found = await Git.GrepAsync(repoRoot, ["--cached", "-I", "-o", "-z", "[^\"'<>;]*[\"'<>;/\\]" + folder + @"[/\\]", "--", "*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.props", "*.targets"], ct, env);
+            return found.Split('\n').Select(l => l.Split('\0', 2)).Where(l => l.Length == 2).Any(l =>
             {
-                var named = l[1].Replace('\\', '/').TrimStart('"', '\'', '<', '>', ';', ' ').TrimEnd('/');
+                var named = l[1][(l[1].LastIndexOfAny(['"', '\'', '<', '>', ';']) + 1)..].Replace('\\', '/').Trim().TrimEnd('/');
                 if (named.LastIndexOf(')') is var property and >= 0)
                     named = named[(property + 1)..].TrimStart('/');
                 return Path.GetFullPath(Path.Combine("/", Path.GetDirectoryName(l[0])!, named) + "/").StartsWith($"/{path}/", StringComparison.Ordinal)
