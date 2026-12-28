@@ -46,7 +46,10 @@ public interface ISchedulerObserver
 /// <summary>Raw result of one shard attempt as reported by a host.</summary>
 public sealed record ShardExecution(int ExitCode, string? TrxPath, string? Output)
 {
-    public bool Succeeded => ExitCode == 0;
+    public bool Succeeded => ExitCode == 0 && !ResultsMissing;
+
+    /// <summary>It ended with exit code 0 but left no results, so it is no pass (<see cref="RemoteHostExecutor.NoResultsFile"/>).</summary>
+    public bool ResultsMissing { get; init; }
 
     /// <summary>This host cannot run the shard (its project does not build here, a runtime is missing): only another host is worth a retry.</summary>
     public bool CannotRunHere { get; init; }

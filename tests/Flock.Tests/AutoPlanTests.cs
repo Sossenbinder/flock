@@ -520,6 +520,7 @@ public sealed class AutoPlanTests
         using var tmp = new TempDir();
         var trx = tmp.Combine("s1.trx");
         File.Copy(TestPaths.TestData("sample.trx"), trx);
+        File.WriteAllText(tmp.Combine("s3.trx"), Trx.Empty);
         var s1 = new Shard("s1", "src/Shop.Tests/Shop.Tests.csproj", "A=1", 10, ["ffmpeg"]);
         var crashed = new Shard("s2", "src/Other.Tests/Other.Tests.csproj", "A=2", 5);
         var passed = new Shard("s3", "src/Other.Tests/Other.Tests.csproj", "A=3", 5);
@@ -529,7 +530,7 @@ public sealed class AutoPlanTests
             [
                 new ShardAttempt(s1, "a", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(9), 1, trx, null),
                 new ShardAttempt(crashed, "a", 1, AttemptOutcome.Failed, TimeSpan.FromSeconds(1), 1, null, "crash"),
-                new ShardAttempt(passed, "a", 1, AttemptOutcome.Passed, TimeSpan.FromSeconds(1), 0, null, null),
+                new ShardAttempt(passed, "a", 1, AttemptOutcome.Passed, TimeSpan.FromSeconds(1), 0, tmp.Combine("s3.trx"), null),
             ],
             [new HostRunStatus("a", true, null)], [notRun], false);
 

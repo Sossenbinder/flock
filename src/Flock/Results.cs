@@ -66,6 +66,9 @@ public static partial class Trx
     [GeneratedRegex(@"'2'.*aka\.ms/testingplatform/exitcodes", RegexOptions.Singleline)]
     private static partial Regex CleanExit();
 
+    /// <summary>The results of a project without tests.</summary>
+    public const string Empty = "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results /></TestRun>";
+
     public static TrxReport Load(string path) => Parse(File.ReadAllText(path));
 
     public static TrxReport Parse(string xml)
@@ -203,13 +206,10 @@ public static class Results
         foreach (var final in schedule.FinalAttempts(plan))
         {
             var attempts = schedule.Attempts.Where(a => a.Shard.Id == final.Shard.Id).ToList();
-            string? error = null;
-            if (final.TrxPath is not null && File.Exists(final.TrxPath))
-            {
-                try { Trx.Load(final.TrxPath); }
-                catch (Exception ex) { error = $"unreadable TRX: {ex.Message}"; }
-            }
-            var results = MergedResults(attempts);
+            var (results, error) = (MergedResults(attempts), Unreadable(final));
+            var unproven = Unproven(attempts, results);
+            error = unproven ?? error;
+            var outcome = unproven is null ? final.Outcome : AttemptOutcome.Failed;
 
             if (final.Outcome == AttemptOutcome.Cancelled)
                 error ??= "cancelled";
@@ -218,21 +218,49 @@ public static class Results
                 error ??= string.IsNullOrWhiteSpace(final.Output) ? $"exit code {final.ExitCode?.ToString() ?? "?"}, no failed tests reported" : final.Output.Trim();
 
             shards.Add(new ShardSummary(
-                final.Shard.Id, final.Shard.Project, final.Host, final.Outcome.ToString().ToLowerInvariant(), attempts.Count,
+                final.Shard.Id, final.Shard.Project, final.Host, outcome.ToString().ToLowerInvariant(), attempts.Count,
                 Math.Round(attempts.Sum(a => a.Duration.TotalSeconds), 1), results?.Passed ?? 0, results?.Failed ?? 0, results?.Skipped ?? 0,
                 final.ExitCode, final.TrxPath is null ? null : Path.GetRelativePath(resultsDirectory, final.TrxPath), error,
                 results?.Flaky.Count() ?? 0, final.RetriedTests?.Count));
 
-            if (results is not null && final.Outcome != AttemptOutcome.Passed)
+            if (results is not null && outcome != AttemptOutcome.Passed)
                 failedTests.AddRange(results.Failures.Select(t => new FailedTest(final.Shard.Id, final.Host, t.Name, t.Message, t.ClassName)));
             if (results is not null)
                 flakyTests.AddRange(results.Flaky.Select(t => new FlakyTest(final.Shard.Id, t.Name, t.ClassName)));
         }
 
-        var success = schedule.AllPassed(plan);
+        var success = schedule.AllPassed(plan) && shards.All(s => s.Outcome == "passed");
         return new RunSummary(runId, commit, success, success ? 0 : 1, schedule.Cancelled,
             Math.Round(duration.TotalSeconds, 1), hosts, shards, schedule.NotRun.Select(s => s.Id).ToList(), failedTests,
             resultsDirectory, flakyTests);
+    }
+
+    private static string? Unreadable(ShardAttempt a)
+    {
+        if (a.TrxPath is null || !File.Exists(a.TrxPath))
+            return null;
+        try { Trx.Load(a.TrxPath); return null; }
+        catch (Exception ex) { return $"unreadable TRX: {ex.Message}"; }
+    }
+
+    /// <summary>
+    /// Why a shard that is said to have passed cannot count as passed, or null: the results of an attempt it rests on are not here
+    /// or cannot be read (the last one, and for a retry of the failed tests also the one before that ran them all), or a test failed
+    /// and no later attempt passed it (one whose name changes with every run: the retry ran its method, perhaps not that case).
+    /// </summary>
+    private static string? Unproven(IReadOnlyList<ShardAttempt> attempts, ShardResults? results)
+    {
+        if (attempts[^1].Outcome != AttemptOutcome.Passed)
+            return null;
+        var whole = attempts.LastOrDefault(a => a.RetriedTests is null && a.Outcome is AttemptOutcome.Passed or AttemptOutcome.Failed);
+        foreach (var a in new[] { whole, attempts[^1] }.OfType<ShardAttempt>().Distinct())
+        {
+            if (a.TrxPath is null || !File.Exists(a.TrxPath))
+                return $"attempt {a.Attempt} ended on {a.Host}, but its results are not here, so nobody knows which tests ran";
+            if (Unreadable(a) is { } why)
+                return $"attempt {a.Attempt} ended on {a.Host}, but its results cannot be read: {why}";
+        }
+        return results is { Failed: > 0 and var n } ? $"{Scheduler.Plural(n, "test")} failed, and the retry passed without a test of the same name" : null;
     }
 
     /// <summary>
@@ -296,7 +324,12 @@ public static class Results
                 continue;
             }
             if (final.Outcome == AttemptOutcome.Passed)
+            {
+                var attempts = schedule.Attempts.Where(a => a.Shard.Id == shard.Id).ToList();
+                if (Unproven(attempts, MergedResults(attempts)) is not null)
+                    shards.Add(shard);
                 continue;
+            }
             // As for a partial retry: only when the last attempt failed cleanly (not aborted, a readable TRX naming its
             // failures); after a crash the tests that never ran would be left out.
             var failed = Retry.FailedTests(final);
@@ -352,14 +385,6 @@ public static class Results
             w.WriteLine($"{string.Join(", ", g.Select(x => x.Id))} on {g.Key.Host}:");
             foreach (var line in g.Key.Error!.Split('\n').TakeLast(30))
                 w.WriteLine($"  {line.TrimEnd()}");
-        }
-
-        // The exit code says passed, so it is; but a count without their tests must not look complete.
-        var uncounted = s.Shards.Where(x => x is { Outcome: "passed", Trx: null }).Select(x => x.Id).ToList();
-        if (uncounted.Count > 0)
-        {
-            w.WriteLine();
-            w.WriteLine($"warning: no test results from {string.Join(", ", uncounted.Take(10))}{(uncounted.Count > 10 ? $" and {uncounted.Count - 10} more" : "")}: they passed but wrote no TRX file, so their tests are not counted below");
         }
 
         w.WriteLine();

@@ -24,7 +24,8 @@ public static class RunSettings
         XDocument doc;
         try
         {
-            doc = XDocument.Parse(string.IsNullOrWhiteSpace(baseXml) ? Minimal : baseXml, LoadOptions.PreserveWhitespace);
+            doc = XDocument.Parse(string.IsNullOrWhiteSpace(baseXml) ? Minimal : baseXml.TrimStart('\uFEFF'), // Visual Studio writes a byte order mark
+                LoadOptions.PreserveWhitespace);
         }
         catch (System.Xml.XmlException ex)
         {

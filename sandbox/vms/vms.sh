@@ -118,7 +118,7 @@ up() {
     stop "$vm"
     rm -rf "${state:?}/$vm"
     mkdir -p "$state/$vm"
-    qemu-img create -q -f qcow2 -b "$state/base${image_url[$vm]:+-$vm}.img" -F qcow2 "$state/$vm/disk.qcow2" 30G
+    qemu-img create -q -f qcow2 -b "$state/base${image_url[$vm]:+-$vm}.img" -F qcow2 "$state/$vm/disk.qcow2" "${VM_DISK:-30G}"
     seed "$vm"
     start "$vm"
   done

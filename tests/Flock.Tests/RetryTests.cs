@@ -266,14 +266,62 @@ public sealed class PartialRetrySchedulerTests : IDisposable
         Assert.True(summary.Success);
     }
 
+    private RunSummary Summarize(ScheduleResult schedule) => Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []);
+
     [Fact(Timeout = TestTimeout.Ms)]
-    public async Task A_shard_that_passes_without_a_results_file_is_said_to_be_uncounted()
+    public async Task A_pass_whose_results_are_missing_or_unreadable_does_not_count()
     {
-        var schedule = await new Scheduler([new FakeHost((_, _, _) => new ShardExecution(0, null, null))]).RunAsync([Shop], Ct);
-        var table = new StringWriter();
-        Results.PrintTable(Results.Summarize("r", "c", [Shop], schedule, TimeSpan.FromSeconds(9), _dir.Path, []), table);
-        Assert.Contains($"warning: no test results from {Shop.Id}: they passed but wrote no TRX file", table.ToString());
-        Assert.Contains("PASSED: 0 passed", table.ToString());
+        // Exit code 0, but the file never arrived (its machine went away) or is cut off.
+        File.WriteAllText(_dir.Combine("cut.trx"), "<TestRun xmlns=");
+        foreach (var (trx, why) in new[] { ((string?)null, "its results are not here"), (_dir.Combine("gone.trx"), "its results are not here"), (_dir.Combine("cut.trx"), "cannot be read") })
+        {
+            var schedule = await new Scheduler([new FakeHost((_, _, _) => new ShardExecution(0, trx, null))]).RunAsync([Shop], Ct);
+            var summary = Summarize(schedule);
+            Assert.False(summary.Success);
+            Assert.Equal((1, "failed"), (summary.ExitCode, summary.Shards[0].Outcome));
+            Assert.Contains(why, summary.Shards[0].Error);
+            Assert.Equal([Shop], Results.RerunPlan(new TestPlan("r", null, [Shop], null), schedule)!.Shards);
+            var table = new StringWriter();
+            Results.PrintTable(summary, table);
+            Assert.Contains("FAILED: 1 shard did not run to the end; 0 passed, 0 failed", table.ToString());
+        }
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_run_without_a_results_file_is_repeated()
+    {
+        var host = new FakeHost((_, attempt, name) => attempt == 1
+            ? new ShardExecution(0, null, RemoteHostExecutor.NoResultsFile) { ResultsMissing = true }
+            : new ShardExecution(0, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "One")]), null));
+        var summary = Summarize(await new Scheduler([host]).RunAsync([Shop], Ct));
+        Assert.True(summary.Success);
+        Assert.Equal((2, 1), (summary.Shards[0].Attempts, summary.Shards[0].Passed));
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_retry_of_the_failed_tests_does_not_count_when_the_results_of_the_others_are_missing()
+    {
+        var host = new FakeHost((_, attempt, name) => attempt == 1
+            ? new ShardExecution(1, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "Passes"), TrxFile.Fail("Ns.A", "Flaky")]), "x")
+            : new ShardExecution(0, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "Flaky")]), null));
+        var schedule = await new Scheduler([host]).RunAsync([Shop], Ct);
+        File.Delete(schedule.Attempts[0].TrxPath!);
+        var summary = Summarize(schedule);
+        Assert.False(summary.Success);
+        Assert.Contains("attempt 1 ended on local, but its results are not here", summary.Shards[0].Error);
+    }
+
+    [Fact(Timeout = TestTimeout.Ms)]
+    public async Task A_failed_case_that_the_retry_did_not_run_by_that_name_stays_failed()
+    {
+        // Theory data made up on every run: the retry runs the method, but not the case that failed.
+        var host = new FakeHost((_, attempt, name) => attempt == 1
+            ? new ShardExecution(1, TrxFile.Write(_dir.Combine(name), [TrxFile.Fail("Ns.A", "Case", "seed: 17"), TrxFile.Pass("Ns.A", "Other")]), "x")
+            : new ShardExecution(0, TrxFile.Write(_dir.Combine(name), [TrxFile.Pass("Ns.A", "Case", "seed: 99")]), null));
+        var summary = Summarize(await new Scheduler([host]).RunAsync([Shop], Ct));
+        Assert.False(summary.Success);
+        Assert.Equal(["Ns.A.Case(seed: 17)"], summary.FailedTests.Select(t => t.Name));
+        Assert.Equal("1 test failed, and the retry passed without a test of the same name", summary.Shards[0].Error);
     }
 
     [Fact(Timeout = TestTimeout.Ms)]

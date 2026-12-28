@@ -16,6 +16,9 @@ public sealed record FleetRunResult(ScheduleResult? Schedule, List<HostSummary> 
 /// </summary>
 public static class FleetRun
 {
+    /// <summary>How long a finished run waits for results on a machine that does not answer: an agent is back sooner after a restart.</summary>
+    private static readonly TimeSpan ResultsWait = TimeSpan.FromSeconds(90);
+
     public static async Task<FleetRunResult> ExecuteAsync(RunContext run, string planJson, RunEventLog events, FleetConfig cfg,
         FleetTls tls, TestRunOptions o, SchedulerOptions scheduling, Action<string> log, CancellationToken ct)
     {
@@ -90,23 +93,49 @@ public static class FleetRun
                 catch (OperationCanceledException) { return; }
             }
         }
+        var owed = new Dictionary<string, (string Machine, string Id)>(StringComparer.Ordinal);
         async Task<string?> FetchResultAsync(string machine, string id, string name)
         {
             // Names come from agents: only plain file and machine names become paths.
             if (!PlanParser.SafeName().IsMatch(name) || !PlanParser.SafeName().IsMatch(machine) || !ContentId.IsValid(id))
                 return null;
+            var path = Path.Combine(run.LocalRunDir, machine, name);
+            if (await TryFetchAsync(machine, id, path) is not { } error)
+                return name;
+            // Its agent restarts, or the machine went away: the results are in its store, so once more at the end. A pass without
+            // them does not count (Results.Summarize).
+            if (!ct.IsCancellationRequested)
+            {
+                log($"[{machine}] could not get {name} from it yet: {error}");
+                owed[path] = (machine, id);
+            }
+            return name;
+        }
+        async Task<string?> TryFetchAsync(string machine, string id, string path)
+        {
             try
             {
-                var path = Path.Combine(run.LocalRunDir, machine, name);
                 await ContentDistribution.FetchAsync(grains.GetGrain<IContentGrain>(machine), id, path, ct);
-                return name;
-            }
-            catch (Exception ex)
-            {
-                // The machine went away, Ctrl+C, a full disk: the attempt counts without its TRX.
-                if (!ct.IsCancellationRequested)
-                    log($"[{machine}] could not get {name} from it: {AgentCommand.FirstLine(ex)}");
                 return null;
+            }
+            catch (Exception ex) { return AgentCommand.FirstLine(ex); }
+        }
+        async Task FetchOwedAsync()
+        {
+            var sw = Stopwatch.StartNew();
+            while (owed.Count > 0 && !ct.IsCancellationRequested)
+            {
+                foreach (var (path, (machine, id)) in owed.ToList())
+                {
+                    if (await TryFetchAsync(machine, id, path) is not { } error)
+                        owed.Remove(path);
+                    else if (sw.Elapsed > ResultsWait)
+                    {
+                        log($"[{machine}] could not get {Path.GetFileName(path)} from it: {error}");
+                        owed.Remove(path);
+                    }
+                }
+                try { await Task.Delay(TimeSpan.FromSeconds(owed.Count > 0 ? 2 : 0), ct); } catch (OperationCanceledException) { }
             }
         }
 
@@ -254,6 +283,7 @@ public static class FleetRun
             }
         }
 
+        await FetchOwedAsync();
         await syncCt.CancelAsync();
         Task[] pending;
         lock (syncs)

@@ -164,6 +164,10 @@ public sealed class RunSettingsTests
     }
 
     [Fact]
+    public void Reads_a_file_with_a_byte_order_mark() =>
+        Assert.Contains("<TestCaseFilter>A=1</TestCaseFilter>", RunSettings.WithFilter("\uFEFF" + BaseRunsettings, "A=1").Replace("&amp;", "&"));
+
+    [Fact]
     public void Adds_RunConfiguration_when_the_base_has_none()
     {
         var doc = XDocument.Parse(RunSettings.WithFilter("<RunSettings><MSTest /></RunSettings>", "A=1"));

@@ -35,6 +35,8 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
     /// <summary>By project, when the repository runs its tests on Microsoft.Testing.Platform; null: VSTest.</summary>
     private IReadOnlyDictionary<string, TestApp>? _testApps;
     private readonly Dictionary<(string Project, string? Framework), string> _notBuilt = [];
+    /// <summary>What each project's own run settings say, asked once, when its first shard with a filter starts.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Project, string? Framework), Lazy<Task<string?>>> _ownRunsettings = new();
     private readonly Dictionary<string, int> _shardIndex = run.Plan.Shards
         .Select((s, i) => (s.Id, i)).ToDictionary(x => x.Id, x => x.i, StringComparer.Ordinal);
 
@@ -321,9 +323,12 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
         IReadOnlyDictionary<string, string>? files;
         try
         {
+            var settings = run.BaseRunsettings;
+            if (run.Plan.Runsettings is null && shard.Filter is not null && app is null) // Microsoft.Testing.Platform does not look at them
+                settings = await OwnRunsettingsAsync(shard.Project, shard.Framework, ct);
             (command, files) = app is null
-                ? ShardCommand(shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings)
-                : TestingPlatform.ShardCommand(app, shard, job, trx, run.Plan.Runsettings, run.BaseRunsettings);
+                ? ShardCommand(shard, job, trx, run.Plan.Runsettings, settings)
+                : TestingPlatform.ShardCommand(app, shard, job, trx, run.Plan.Runsettings, settings);
         }
         catch (PlanException ex)
         {
@@ -343,7 +348,59 @@ public sealed class RemoteHostExecutor(Remote remote, RunContext run, Action<str
             : await remote.FetchAsync(run.RunId, trx, localTrx, ct);
         if (result.ExitCode != 0 && MissingRuntime.Describe(result.OutputTail) is { } missing && NoResults(fetched ? localTrx : null))
             return new ShardExecution(result.ExitCode, null, missing) { CannotRunHere = true };
-        return new ShardExecution(result.ExitCode, fetched ? localTrx : null, result.ExitCode == 0 ? null : result.OutputTail);
+        if (result.ExitCode == 0 && !fetched && !(app is null && await NothingToTestAsync(job, localTrx, ct)))
+            return new ShardExecution(0, null, NoResultsFile) { ResultsMissing = true };
+        return new ShardExecution(result.ExitCode, fetched || result.ExitCode == 0 ? localTrx : null, result.ExitCode == 0 ? null : result.OutputTail);
+    }
+
+    /// <summary>Why a shard is no pass although <c>dotnet test</c> ended with 0.</summary>
+    public const string NoResultsFile = "dotnet test ended with exit code 0, but there is no results file, so nobody knows which tests ran";
+
+    /// <summary>
+    /// VSTest writes a results file even when a project has no tests. There is none only when <c>dotnet test</c> did not start it,
+    /// because the project is no test project after all in a Release build: then there are no tests, and an empty file says so.
+    /// </summary>
+    private async Task<bool> NothingToTestAsync(string job, string localTrx, CancellationToken ct)
+    {
+        var console = localTrx + ".log";
+        if (!await remote.FetchAsync(run.RunId, $"{job}.log", console, ct))
+            return false;
+        var output = await File.ReadAllTextAsync(console, ct);
+        File.Delete(console);
+        if (output.Contains("Test run for ", StringComparison.Ordinal) || output.Contains("test files matched", StringComparison.Ordinal))
+            return false;
+        await File.WriteAllTextAsync(localTrx, Trx.Empty, ct);
+        return true;
+    }
+
+    /// <summary>
+    /// The run settings a project names itself (<c>RunSettingsFilePath</c>, in it or in a Directory.Build.props), or null.
+    /// <c>dotnet test</c> uses them by itself, but not next to the settings file that carries a shard's filter: that one has to
+    /// contain them, or a project would run with them whole and without them once it is split.
+    /// </summary>
+    private async Task<string?> OwnRunsettingsAsync(string project, string? framework, CancellationToken ct)
+    {
+        var asked = _ownRunsettings.GetOrAdd((project, framework), _ => new(async () =>
+        {
+            var script = remote.NewScript().Var("WORKDIR", WorkDir).Var("PROJECT", project)
+                .Array("MORE", framework is null ? [] : [$"-p:TargetFramework={framework}"]).Line("""
+                cd "$FLOCK_HOME/$WORKDIR" || exit 1
+                FILE="$(dotnet msbuild "$PROJECT" -nologo -p:Configuration=Release ${MORE[@]+"${MORE[@]}"} -getProperty:RunSettingsFilePath)" || { echo "$FILE" >&2; exit 1; }
+                [ -n "$FILE" ] || exit 0
+                case "$FILE" in /*) ;; *) FILE="$(dirname -- "$PROJECT")/$FILE" ;; esac
+                cat -- "$FILE"
+                """);
+            var r = await remote.RunScriptAsync(script, ct);
+            if (!r.Ok)
+                throw new PlanException($"could not read the run settings {project} names (RunSettingsFilePath): {Tail(r.ErrorText, 3)}");
+            return string.IsNullOrWhiteSpace(r.StdOut) ? null : r.StdOut;
+        }));
+        try { return await asked.Value.WaitAsync(ct); }
+        catch
+        {
+            _ownRunsettings.TryRemove((project, framework), out _); // a cancelled or failed answer is not kept
+            throw;
+        }
     }
 
     private static bool NoResults(string? trx)

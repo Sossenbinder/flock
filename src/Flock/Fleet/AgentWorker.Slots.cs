@@ -257,6 +257,8 @@ public sealed partial class AgentWorker
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     logger.LogWarning("[{Name}] could not keep {File} for the client: {Error}", Name, Path.GetFileName(trx), ex.Message);
+                    if (outcome == Outcomes.Passed) // without its results it is no pass; it runs again, on another machine if there is one
+                        (outcome, output) = (Outcomes.Failed, $"the tests passed, but {Name} could not store their results: {ex.Message}");
                 }
             }
             if (output is { Length: > 4000 })
