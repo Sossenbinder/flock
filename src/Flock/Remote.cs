@@ -472,7 +472,7 @@ public sealed class Remote
           while IFS= read -r LEFT; do
             [ -e "$LEFT" ] || [ -L "$LEFT" ] || continue
             [ -w "${LEFT%/*}" ] || chmod u+rwx "${LEFT%/*}"
-            [ -L "$LEFT" ] || [ ! -d "$LEFT" ] || find "$LEFT" -type d ! -perm -700 -exec chmod u+rwx {} \;
+            [ -L "$LEFT" ] || [ ! -d "$LEFT" ] || { chmod u+rwx "$LEFT"; find "$LEFT" -type d ! -perm -700 -exec chmod u+rwx {} \;; }
             rm -rf -- "$LEFT"
           done < "$1" 2>/dev/null
           :
